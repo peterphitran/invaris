@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding, estimate_tokens
 
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
@@ -35,7 +36,10 @@ CREATE TABLE IF NOT EXISTS runs (
     verdict TEXT NOT NULL,
     stopped_at_gate INTEGER NOT NULL,
     elapsed_ms INTEGER NOT NULL,
+    tool_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+    invaris_overhead_ms INTEGER NOT NULL DEFAULT 0,
     raw_bytes_suppressed INTEGER NOT NULL,
+    raw_output_tokens_est INTEGER NOT NULL DEFAULT 0,
     returned_tokens_est INTEGER NOT NULL,
     cache_hits INTEGER NOT NULL DEFAULT 0,
     tests_skipped INTEGER NOT NULL DEFAULT 0
@@ -75,6 +79,16 @@ CREATE TABLE IF NOT EXISTS test_impact_map (
     last_updated_sha TEXT NOT NULL,
     PRIMARY KEY (test_node_id, covered_file)
 );
+
+CREATE TABLE IF NOT EXISTS follow_up_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    query_type TEXT NOT NULL,
+    returned_tokens_est INTEGER NOT NULL,
+    elapsed_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -98,9 +112,18 @@ class EvidenceDB:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
-        if "tests_skipped" not in cols:
+        for col, ddl in (
+            ("tests_skipped", "INTEGER NOT NULL DEFAULT 0"),
+            ("raw_output_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+            ("tool_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("invaris_overhead_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+        if "raw_output_tokens_est" not in cols:
             self._conn.execute(
-                "ALTER TABLE runs ADD COLUMN tests_skipped INTEGER NOT NULL DEFAULT 0"
+                "UPDATE runs SET raw_output_tokens_est = (raw_bytes_suppressed + 3) / 4 "
+                "WHERE raw_output_tokens_est = 0 AND raw_bytes_suppressed > 0"
             )
         self._conn.commit()
 
@@ -197,14 +220,17 @@ class EvidenceDB:
         returned_tokens_est: int,
         cache_hits: int,
         tests_skipped: int = 0,
+        raw_output_tokens_est: int = 0,
+        tool_elapsed_ms: int = 0,
+        invaris_overhead_ms: int = 0,
     ) -> None:
         self._conn.execute(
             """
             INSERT OR REPLACE INTO runs
                 (run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
-                 elapsed_ms, raw_bytes_suppressed, returned_tokens_est, cache_hits,
-                 tests_skipped)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 elapsed_ms, tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
+                 raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -214,11 +240,33 @@ class EvidenceDB:
                 verdict,
                 stopped_at_gate,
                 elapsed_ms,
+                tool_elapsed_ms,
+                invaris_overhead_ms,
                 raw_bytes_suppressed,
+                raw_output_tokens_est,
                 returned_tokens_est,
                 cache_hits,
                 tests_skipped,
             ),
+        )
+        self._conn.commit()
+
+    def record_follow_up(
+        self,
+        *,
+        run_id: str,
+        tool_name: str,
+        query_type: str,
+        returned_tokens_est: int,
+        elapsed_ms: int,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO follow_up_events
+                (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, _utc_now()),
         )
         self._conn.commit()
 
@@ -348,11 +396,23 @@ class EvidenceDB:
             SELECT
                 COUNT(*) AS total_runs,
                 COALESCE(SUM(raw_bytes_suppressed), 0) AS total_raw_bytes_suppressed,
+                COALESCE(SUM(raw_output_tokens_est), 0) AS total_raw_output_tokens_est,
                 COALESCE(SUM(returned_tokens_est), 0) AS total_returned_tokens_est,
                 COALESCE(SUM(cache_hits), 0) AS total_cache_hits,
                 COALESCE(SUM(tests_skipped), 0) AS total_tests_skipped,
-                COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms
+                COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms,
+                COALESCE(SUM(tool_elapsed_ms), 0) AS total_tool_elapsed_ms,
+                COALESCE(SUM(invaris_overhead_ms), 0) AS total_invaris_overhead_ms
             FROM runs
+            """
+        ).fetchone()
+        fu = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_calls,
+                COALESCE(SUM(returned_tokens_est), 0) AS total_tokens,
+                COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms
+            FROM follow_up_events
             """
         ).fetchone()
         verdicts = {
@@ -381,7 +441,8 @@ class EvidenceDB:
             for r in self._conn.execute(
                 """
                 SELECT run_id, timestamp, verdict, stopped_at_gate, elapsed_ms,
-                       raw_bytes_suppressed, returned_tokens_est, cache_hits, tests_skipped
+                       tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
+                       raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped
                 FROM runs
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT 5
@@ -390,8 +451,16 @@ class EvidenceDB:
         ]
         total_runs = int(agg["total_runs"])
         raw_bytes = int(agg["total_raw_bytes_suppressed"])
+        raw_tokens = int(agg["total_raw_output_tokens_est"])
         returned_tokens = int(agg["total_returned_tokens_est"])
         total_elapsed = int(agg["total_elapsed_ms"])
+        tool_elapsed = int(agg["total_tool_elapsed_ms"])
+        overhead_elapsed = int(agg["total_invaris_overhead_ms"])
+        fu_calls = int(fu["total_calls"])
+        fu_tokens = int(fu["total_tokens"])
+        failed_runs = int(verdicts.get("FAIL", 0))
+        net_returned = returned_tokens + fu_tokens
+        comp_ratio = round(raw_tokens / net_returned, 2) if net_returned > 0 else 0.0
         return {
             "db_path": str(self.db_path),
             "total_runs": total_runs,
@@ -400,9 +469,18 @@ class EvidenceDB:
             "total_cache_hits": int(agg["total_cache_hits"]),
             "tests_skipped_by_impact_or_cache": int(agg["total_tests_skipped"]),
             "total_raw_bytes_suppressed": raw_bytes,
+            "total_raw_output_tokens_est": raw_tokens,
             "total_returned_tokens_est": returned_tokens,
-            "estimated_tokens_saved": max(0, (raw_bytes // 4) - returned_tokens),
+            "follow_up_calls_total": fu_calls,
+            "follow_up_calls_per_failed_run": (
+                round(fu_calls / failed_runs, 2) if failed_runs > 0 else 0.0
+            ),
+            "follow_up_tokens_est": fu_tokens,
+            "token_compression_ratio": comp_ratio,
+            "estimated_tokens_saved": max(0, raw_tokens - net_returned),
             "total_elapsed_ms": total_elapsed,
+            "total_tool_elapsed_ms": tool_elapsed,
+            "total_invaris_overhead_ms": overhead_elapsed,
             "avg_elapsed_ms": round(total_elapsed / total_runs, 1) if total_runs else 0.0,
             "findings_by_gate": by_gate,
             "findings_by_kind": by_kind,
@@ -483,11 +561,15 @@ class EvidenceDB:
                                     rec.get("root_cause_hash") == row["root_cause_hash"]
                                     or rec.get("finding_id") == finding_id
                                 ):
-                                    extra = {
-                                        k: v
-                                        for k, v in rec.items()
-                                        if k not in ("longrepr_sample", "unified_diff")
-                                    }
+                                    extra = {}
+                                    for k, v in rec.items():
+                                        if k in ("longrepr_sample", "unified_diff"):
+                                            continue
+                                        if isinstance(v, list) and len(v) > 10:
+                                            extra[k] = v[:10]
+                                            extra[f"{k}_total"] = len(v)
+                                        else:
+                                            extra[k] = v
                                     details_text = str(
                                         rec.get("longrepr_sample")
                                         or rec.get("unified_diff")
@@ -549,6 +631,7 @@ class EvidenceDB:
                     f"no matching mutant for finding_id={finding_id!r}, mutant_id={mutant_id!r}"
                 )
             diff_text = str(matched.get("unified_diff") or "")
+            raw_impacted = list(matched.get("impacted_tests") or [])
             return {
                 "query_type": query_type,
                 "run_id": run_id,
@@ -560,7 +643,8 @@ class EvidenceDB:
                 "status": matched.get("status", ""),
                 "original_snippet": matched.get("original_snippet", ""),
                 "mutated_snippet": matched.get("mutated_snippet", ""),
-                "impacted_tests": matched.get("impacted_tests", []),
+                "impacted_tests_total": len(raw_impacted),
+                "impacted_tests": raw_impacted[:10],
                 "unified_diff": diff_text[:capped_chars],
                 "truncated": len(diff_text) > capped_chars,
             }
@@ -605,12 +689,29 @@ class EvidenceDB:
         }
 
 
-def query_evidence(repo_root: Path, query_type: str, **kwargs: object) -> dict:
-    """Read-only entrypoint for CLI (`invaris query`) and MCP (`query_evidence`)."""
+def query_evidence(
+    repo_root: Path,
+    query_type: str,
+    *,
+    tool_name: str = "query_evidence",
+    **kwargs: object,
+) -> dict:
+    """Read-only entrypoint for CLI (`invaris query`) and MCP (`query_evidence`), with logging."""
     root = repo_root.resolve()
     if not (root / DB_REL_PATH).is_file():
         if query_type == "list_runs":
             return {"query_type": "list_runs", "count": 0, "runs": []}
         raise EvidenceQueryError(f"no evidence database at {root / DB_REL_PATH}")
+    t0 = time.monotonic()
     with EvidenceDB(root) as db:
-        return db.query(query_type, **kwargs)  # type: ignore[arg-type]
+        result = db.query(query_type, **kwargs)  # type: ignore[arg-type]
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        toks = estimate_tokens(json.dumps(result, separators=(",", ":")))
+        db.record_follow_up(
+            run_id=str(kwargs.get("run_id") or ""),
+            tool_name=tool_name,
+            query_type=query_type,
+            returned_tokens_est=toks,
+            elapsed_ms=elapsed_ms,
+        )
+        return result

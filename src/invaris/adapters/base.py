@@ -186,6 +186,7 @@ def inconclusive_outcome(
         status=CHECK_INCONCLUSIVE,
         decisive=True,
         elapsed_ms=res.elapsed_ms,
+        tool_elapsed_ms=res.elapsed_ms,
         tool_version=tool_version,
         reason=summary[:160],
         findings=[finding],

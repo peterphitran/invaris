@@ -26,6 +26,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
 class BaselineAttributionResult:
     attributions: dict[str, str]  # nodeid -> "pre_existing" | "patch_introduced" | "unknown"
     elapsed_ms: int
+    tool_elapsed_ms: int = 0
     worktree_error: str = ""
     raw_output: str = ""
 
@@ -95,6 +96,7 @@ def attribute_failures(
     attributions: dict[str, str] = {}
     worktree_created = False
     raw_logs: list[str] = []
+    tool_ms = 0
 
     try:
         add_res = _git_cmd(repo_root, "worktree", "add", "--detach", str(wt_dir), base_sha)
@@ -141,9 +143,12 @@ def attribute_failures(
             "invaris_gate1_plugin",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "no:tach",
             *sorted(candidate_files),
         ]
         col_res = run_command(col_cmd, cwd=wt_dir, timeout_s=collect_timeout, env=col_env)
+        tool_ms += col_res.elapsed_ms
         raw_logs.append(
             f"=== HEAD collect (rc={col_res.returncode}) ===\n{col_res.combined_output}"
         )
@@ -160,6 +165,7 @@ def attribute_failures(
             return BaselineAttributionResult(
                 attributions=attributions,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms,
                 worktree_error=err,
                 raw_output="\n".join(raw_logs),
             )
@@ -189,6 +195,7 @@ def attribute_failures(
             return BaselineAttributionResult(
                 attributions=attributions,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms,
                 raw_output="\n".join(raw_logs),
             )
 
@@ -204,9 +211,12 @@ def attribute_failures(
             "invaris_gate1_plugin",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "no:tach",
             *to_run_on_head,
         ]
         run_res = run_command(run_cmd, cwd=wt_dir, timeout_s=remaining, env=run_env)
+        tool_ms += run_res.elapsed_ms
         raw_logs.append(f"=== HEAD pytest (rc={run_res.returncode}) ===\n{run_res.combined_output}")
 
         if (
@@ -225,6 +235,7 @@ def attribute_failures(
             return BaselineAttributionResult(
                 attributions=attributions,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms,
                 worktree_error=err,
                 raw_output="\n".join(raw_logs),
             )
@@ -256,6 +267,7 @@ def attribute_failures(
         return BaselineAttributionResult(
             attributions=attributions,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms,
             raw_output="\n".join(raw_logs),
         )
     except Exception as exc:  # noqa: BLE001
@@ -264,6 +276,7 @@ def attribute_failures(
         return BaselineAttributionResult(
             attributions=attributions,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms,
             worktree_error=f"HEAD baseline attribution error: {exc}",
             raw_output="\n".join(raw_logs),
         )

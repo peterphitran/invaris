@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from invaris.contract import matches_any_glob
+from invaris.verdict import estimate_tokens
 
 RUNTIME_IGNORE_GLOBS = (
     ".invaris/evidence.db",
@@ -66,6 +67,7 @@ class Snapshot:
     candidate_hash: str  # "sha256:<hex>"
     changes: list[FileChange] = field(default_factory=list)
     diff_bytes: int = 0
+    diff_tokens_est: int = 0
 
     @property
     def changed_paths(self) -> list[str]:
@@ -172,9 +174,14 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         )
         cand.update(f"{st}\0{rel}\0{work_h or 'DELETED'}\n".encode())
 
-    # Capture diff size (bytes) as telemetry context (never printed inline)
+    # Capture diff size (bytes + same-unit token estimate) as telemetry context
     diff_raw = _git(root, "diff", base_ref, text=False)
     diff_bytes = len(diff_raw.stdout) if diff_raw.returncode == 0 else 0
+    diff_tokens_est = (
+        estimate_tokens(diff_raw.stdout.decode("utf-8", "replace"))
+        if diff_raw.returncode == 0 and diff_raw.stdout
+        else 0
+    )
 
     return Snapshot(
         repo_root=root,
@@ -183,6 +190,7 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         candidate_hash=f"sha256:{cand.hexdigest()}",
         changes=changes,
         diff_bytes=diff_bytes,
+        diff_tokens_est=diff_tokens_est,
     )
 
 

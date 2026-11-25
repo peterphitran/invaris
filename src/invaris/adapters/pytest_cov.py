@@ -30,6 +30,7 @@ from invaris.verdict import (
     CHECK_PASS,
     CheckOutcome,
     Finding,
+    estimate_tokens,
 )
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "_plugins"
@@ -48,7 +49,9 @@ class Gate1Result:
     cache_hits: int = 0
     diff_branch_cov_pct: float | None = None
     raw_bytes_suppressed: int = 0
+    raw_tokens_est: int = 0
     elapsed_ms: int = 0
+    tool_elapsed_ms: int = 0
     findings_details_path: str = ""
 
     @property
@@ -242,8 +245,8 @@ def _probe_gate1_tools(
     repo_root: Path,
     timeout_s: float,
     env: Mapping[str, str] | None,
-) -> tuple[str | None, str, str]:
-    """Return `(tool_version, error_rule, error_summary)` verifying pytest + coverage exist."""
+) -> tuple[str | None, str, str, int]:
+    """Return `(tool_version, error_rule, error_summary, elapsed_ms)` verifying pytest+coverage."""
     code = (
         "import importlib.util, sys\n"
         "missing = [m for m in ('pytest', 'coverage') if importlib.util.find_spec(m) is None]\n"
@@ -256,10 +259,11 @@ def _probe_gate1_tools(
     res = run_command(
         [python_exe, "-c", code], cwd=repo_root, timeout_s=min(10.0, timeout_s), env=env
     )
+    ms = res.elapsed_ms
     if res.missing_binary:
-        return None, "tool_missing", f"Python interpreter not found: {python_exe}"
+        return None, "tool_missing", f"Python interpreter not found: {python_exe}", ms
     if res.timed_out:
-        return None, "timeout", f"Tool probe timed out ({python_exe})"
+        return None, "timeout", f"Tool probe timed out ({python_exe})", ms
     if res.returncode == 10 or "MISSING:" in res.stdout:
         missing = res.stdout.strip().removeprefix("MISSING:")
         return (
@@ -267,12 +271,18 @@ def _probe_gate1_tools(
             "tool_missing",
             f"Required Gate 1 module(s) missing in `{python_exe}`: {missing}. "
             f"Install {missing} in the target environment.",
+            ms,
         )
     if res.returncode != 0:
         msg = res.combined_output.strip()[:180]
-        return None, "tool_error", f"Gate 1 environment probe failed (rc={res.returncode}): {msg}"
+        return (
+            None,
+            "tool_error",
+            f"Gate 1 environment probe failed (rc={res.returncode}): {msg}",
+            ms,
+        )
     ver = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "pytest+coverage"
-    return ver, "", ""
+    return ver, "", "", ms
 
 
 def _extra_pytest_args(test_cmd: Sequence[str] | None) -> list[str]:
@@ -394,10 +404,13 @@ def _inconclusive_gate1(
     db: EvidenceDB,
     elapsed_ms: int,
     *,
+    tool_elapsed_ms: int = 0,
     gap: str = "",
     tool_version: str = "",
 ) -> Gate1Result:
-    art_rel, art_bytes = db.write_artifact(run_id, "gate1.error.log", raw_output or summary + "\n")
+    text = raw_output or summary + "\n"
+    art_rel, art_bytes = db.write_artifact(run_id, "gate1.error.log", text)
+    raw_toks = estimate_tokens(text)
     finding = Finding(
         gate=1,
         kind="tool_error",
@@ -412,17 +425,21 @@ def _inconclusive_gate1(
         status=CHECK_INCONCLUSIVE,
         decisive=True,
         elapsed_ms=elapsed_ms,
+        tool_elapsed_ms=tool_elapsed_ms,
         tool_version=tool_version,
         reason=summary[:160],
         findings=[finding],
         raw_bytes=art_bytes,
+        raw_tokens_est=raw_toks,
         artifact_path=art_rel,
     )
     return Gate1Result(
         outcomes=[outcome],
         gaps=[gap] if gap else [],
         raw_bytes_suppressed=art_bytes,
+        raw_tokens_est=raw_toks,
         elapsed_ms=elapsed_ms,
+        tool_elapsed_ms=tool_elapsed_ms,
     )
 
 
@@ -441,6 +458,8 @@ def run_gate1(
     timeout_s = contract.budgets.gate1_timeout_s
     deadline = t0 + timeout_s
     raw_bytes_total = 0
+    raw_tokens_total = 0
+    tool_ms_total = 0
     gaps: list[str] = []
 
     if contract.tools.test is None:
@@ -455,7 +474,8 @@ def run_gate1(
         )
 
     python_exe = resolve_repo_python(root, contract)
-    tool_ver, err_rule, err_msg = _probe_gate1_tools(python_exe, root, timeout_s, env)
+    tool_ver, err_rule, err_msg, probe_ms = _probe_gate1_tools(python_exe, root, timeout_s, env)
+    tool_ms_total += probe_ms
     if tool_ver is None:
         return _inconclusive_gate1(
             err_rule,
@@ -464,6 +484,7 @@ def run_gate1(
             run_id,
             db,
             int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms_total,
             gap=err_msg,
         )
 
@@ -490,12 +511,13 @@ def run_gate1(
             "invaris_gate1_plugin",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "no:tach",
         ]
         col_res = run_command(col_cmd, cwd=root, timeout_s=col_remaining, env=col_env)
-        col_art, col_bytes = db.write_artifact(
-            run_id, "gate1.collect.log", col_res.combined_output or "(empty)\n"
-        )
-        raw_bytes_total += col_bytes
+        tool_ms_total += col_res.elapsed_ms
+        col_text = col_res.combined_output or "(empty)\n"
+        col_art, _col_bytes = db.write_artifact(run_id, "gate1.collect.log", col_text)
 
         if col_res.timed_out:
             return _inconclusive_gate1(
@@ -505,6 +527,7 @@ def run_gate1(
                 run_id,
                 db,
                 int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms_total,
                 tool_version=tool_ver,
             )
         if col_res.missing_binary or col_res.error or not collect_json.is_file():
@@ -515,6 +538,7 @@ def run_gate1(
                 run_id,
                 db,
                 int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms_total,
                 tool_version=tool_ver,
             )
 
@@ -532,6 +556,7 @@ def run_gate1(
                 run_id,
                 db,
                 int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms_total,
                 tool_version=tool_ver,
             )
 
@@ -544,6 +569,7 @@ def run_gate1(
                 run_id,
                 db,
                 int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms_total,
                 gap="Add pytest tests before Gate 1 can award PASS.",
                 tool_version=tool_ver,
             )
@@ -642,7 +668,9 @@ def run_gate1(
                     cached_tests += len(fnodes)
                     for raw_f in hit["summary"].get("failures", []):
                         cached_failures.append(TestFailure.from_plugin_dict(raw_f))
-                    raw_bytes_total += int(hit["summary"].get("raw_bytes", 0))
+                    raw_b = int(hit["summary"].get("raw_bytes", 0))
+                    raw_bytes_total += raw_b
+                    raw_tokens_total += int(hit["summary"].get("raw_tokens", raw_b // 4))
                 else:
                     nodes_to_run.extend(fnodes)
         elif warm and not collect_failures:
@@ -660,7 +688,9 @@ def run_gate1(
                     cached_tests += len(fnodes)
                     for raw_f in hit["summary"].get("failures", []):
                         cached_failures.append(TestFailure.from_plugin_dict(raw_f))
-                    raw_bytes_total += int(hit["summary"].get("raw_bytes", 0))
+                    raw_b = int(hit["summary"].get("raw_bytes", 0))
+                    raw_bytes_total += raw_b
+                    raw_tokens_total += int(hit["summary"].get("raw_tokens", raw_b // 4))
                 else:
                     all_hit = False
                     if no_cache:
@@ -685,11 +715,15 @@ def run_gate1(
                     run_id,
                     db,
                     int((time.monotonic() - t0) * 1000),
+                    tool_elapsed_ms=tool_ms_total,
                     tool_version=tool_ver,
                 )
 
             cov_data_file = tmp_dir / ".coverage"
             cov_json_file = tmp_dir / "cov.json"
+            cov_rc_file = tmp_dir / ".invaris_coveragerc"
+            # Isolate from repo `.coveragerc` settings like `parallel = true` or custom `include`.
+            cov_rc_file.write_text("[run]\nbranch = True\nparallel = False\n", encoding="utf-8")
             run_report_json = tmp_dir / "run.json"
             source_arg = "src" if (root / "src").is_dir() else "."
             omit_arg = "*/.venv/*,*/venv/*,*/.invaris/*,*/site-packages/*,*/dist-packages/*"
@@ -699,6 +733,7 @@ def run_gate1(
                 "-m",
                 "coverage",
                 "run",
+                f"--rcfile={cov_rc_file}",
                 "--branch",
                 f"--data-file={cov_data_file}",
                 f"--source={source_arg}",
@@ -709,15 +744,21 @@ def run_gate1(
                 "invaris_gate1_plugin",
                 "-p",
                 "no:cacheprovider",
+                "-p",
+                "no:tach",
                 "--no-header",
                 *extra_args,
                 *nodes_to_run,
             ]
             run_res = run_command(run_cmd, cwd=root, timeout_s=run_remaining, env=run_env)
+            tool_ms_total += run_res.elapsed_ms
+            pytest_text = run_res.combined_output or "(empty)\n"
             pytest_art_rel, pytest_bytes = db.write_artifact(
-                run_id, "gate1.pytest.log", run_res.combined_output or "(empty)\n"
+                run_id, "gate1.pytest.log", pytest_text
             )
+            pytest_tokens = estimate_tokens(pytest_text)
             raw_bytes_total += pytest_bytes
+            raw_tokens_total += pytest_tokens
 
             if run_res.timed_out:
                 return _inconclusive_gate1(
@@ -727,6 +768,7 @@ def run_gate1(
                     run_id,
                     db,
                     int((time.monotonic() - t0) * 1000),
+                    tool_elapsed_ms=tool_ms_total,
                     tool_version=tool_ver,
                 )
             if run_res.missing_binary or run_res.error or not run_report_json.is_file():
@@ -737,6 +779,7 @@ def run_gate1(
                     run_id,
                     db,
                     int((time.monotonic() - t0) * 1000),
+                    tool_elapsed_ms=tool_ms_total,
                     tool_version=tool_ver,
                 )
 
@@ -757,6 +800,7 @@ def run_gate1(
                     run_id,
                     db,
                     int((time.monotonic() - t0) * 1000),
+                    tool_elapsed_ms=tool_ms_total,
                     tool_version=tool_ver,
                 )
 
@@ -768,6 +812,7 @@ def run_gate1(
                         "-m",
                         "coverage",
                         "json",
+                        f"--rcfile={cov_rc_file}",
                         "--show-contexts",
                         f"--data-file={cov_data_file}",
                         "-o",
@@ -777,10 +822,12 @@ def run_gate1(
                     timeout_s=min(15.0, max(3.0, deadline - time.monotonic())),
                     env=env,
                 )
+                tool_ms_total += cj_res.elapsed_ms
                 if cj_res.returncode == 0 and cov_json_file.is_file():
                     cov_text = cov_json_file.read_text(encoding="utf-8")
-                    _cov_art, cov_bytes = db.write_artifact(run_id, "gate1.coverage.json", cov_text)
-                    raw_bytes_total += cov_bytes
+                    # Persist coverage JSON for query_evidence, but do NOT count internal
+                    # machine-only JSON toward raw_bytes_suppressed / raw_tokens_est.
+                    db.write_artifact(run_id, "gate1.coverage.json", cov_text)
                     cov_obj = json.loads(cov_text)
                     raw_files = cov_obj.get("files") or {}
                     for raw_p, fdata in raw_files.items():
@@ -798,21 +845,29 @@ def run_gate1(
                 for raw_f in run_data.get("failures") or []:
                     tf = str(raw_f.get("nodeid", "")).split("::", 1)[0]
                     fail_by_file.setdefault(tf, []).append(raw_f)
+                n_ran_total = max(1, len(nodes_to_run))
                 for tfile, fnodes in ran_by_file.items():
                     if not fail_by_file.get(tfile):
                         chash = _test_file_closure_hash(tfile, fnodes)
+                        share_b = max(1, (pytest_bytes * len(fnodes)) // n_ran_total)
+                        share_t = max(1, (pytest_tokens * len(fnodes)) // n_ran_total)
                         db.store_cache(
                             f"gate1.pytest:{tfile}",
                             chash,
                             tool_ver,
                             CHECK_PASS,
-                            {"failures": [], "raw_bytes": pytest_bytes},
+                            {
+                                "failures": [],
+                                "raw_bytes": share_b,
+                                "raw_tokens": share_t,
+                            },
                             pytest_art_rel,
                         )
         else:
             ran_by_file = {}
             fail_by_file = {}
             pytest_bytes = 0
+            pytest_tokens = 0
 
         # --- Step 5: Isolated HEAD baseline attribution & root-cause deduplication ---
         # Reuse cached attributions only when the cached failure was attributed against the
@@ -839,11 +894,13 @@ def run_gate1(
                     attr_budget,
                     env=env,
                 )
+                tool_ms_total += attr_res.tool_elapsed_ms
                 if attr_res.raw_output:
                     _hb_art, hb_bytes = db.write_artifact(
                         run_id, "gate1.head_baseline.log", attr_res.raw_output
                     )
                     raw_bytes_total += hb_bytes
+                    raw_tokens_total += estimate_tokens(attr_res.raw_output)
                 if attr_res.worktree_error:
                     gaps.append(f"head_baseline_error: {attr_res.worktree_error[:160]}")
                 for f in need_attr:
@@ -851,6 +908,7 @@ def run_gate1(
 
             # Cache failing test files now that HEAD attribution is known (never cache "unknown").
             attr_by_node = {f.nodeid: f.attribution for f in all_failures}
+            n_ran_total = max(1, len(nodes_to_run))
             for tfile, fnodes in ran_by_file.items():
                 t_fails = fail_by_file.get(tfile)
                 if not t_fails:
@@ -866,12 +924,18 @@ def run_gate1(
                     for rf in t_fails
                 ]
                 chash = _test_file_closure_hash(tfile, fnodes)
+                share_b = max(1, (pytest_bytes * len(fnodes)) // n_ran_total)
+                share_t = max(1, (pytest_tokens * len(fnodes)) // n_ran_total)
                 db.store_cache(
                     f"gate1.pytest:{tfile}",
                     chash,
                     tool_ver,
                     CHECK_FAIL,
-                    {"failures": enriched, "raw_bytes": pytest_bytes},
+                    {
+                        "failures": enriched,
+                        "raw_bytes": share_b,
+                        "raw_tokens": share_t,
+                    },
                     pytest_art_rel,
                 )
 
@@ -900,12 +964,12 @@ def run_gate1(
                 else:
                     patch_findings.append(finding)
 
-            findings_details_path, det_bytes = db.write_artifact(
+            det_text = json.dumps(detail_records, indent=2) + "\n"
+            findings_details_path, _det_bytes = db.write_artifact(
                 run_id,
                 "gate1.findings.json",
-                json.dumps(detail_records, indent=2) + "\n",
+                det_text,
             )
-            raw_bytes_total += det_bytes
 
         # --- Step 6: Diff line & branch coverage on changed source files ---
         diff_cov_findings: list[Finding] = []
@@ -1000,10 +1064,8 @@ def run_gate1(
         )
         dc_art_rel = ""
         if diff_cov_records:
-            dc_art_rel, dc_bytes = db.write_artifact(
-                run_id, "gate1.diff_coverage.json", json.dumps(diff_cov_records, indent=2) + "\n"
-            )
-            raw_bytes_total += dc_bytes
+            dc_text = json.dumps(diff_cov_records, indent=2) + "\n"
+            dc_art_rel, _dc_bytes = db.write_artifact(run_id, "gate1.diff_coverage.json", dc_text)
 
         # --- Step 7: Assemble Gate 1 CheckOutcomes ---
         outcomes: list[CheckOutcome] = []
@@ -1066,6 +1128,8 @@ def run_gate1(
             cache_hits=cache_hits,
             diff_branch_cov_pct=diff_cov_pct,
             raw_bytes_suppressed=raw_bytes_total,
+            raw_tokens_est=raw_tokens_total,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms_total,
             findings_details_path=findings_details_path,
         )

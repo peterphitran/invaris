@@ -44,6 +44,7 @@ from invaris.verdict import (
     CHECK_PASS,
     CheckOutcome,
     Finding,
+    estimate_tokens,
     make_root_cause_hash,
 )
 
@@ -110,7 +111,9 @@ class Gate2Result:
     cache_hits: int = 0
     gaps: list[str] = field(default_factory=list)
     raw_bytes_suppressed: int = 0
+    raw_tokens_est: int = 0
     elapsed_ms: int = 0
+    tool_elapsed_ms: int = 0
     mutants_artifact_path: str = ""
 
     def summary_line(self, gate_verdict: str) -> str:
@@ -533,6 +536,44 @@ def _mirror_ignore(directory: str, names: list[str]) -> set[str]:
     return ignored
 
 
+def _copy_repo_to_mirror(root: Path, mirror_root: Path) -> int:
+    """Copy repo files to an isolated mirror, respecting `.gitignore` via `git ls-files`.
+
+    Copying only tracked + non-ignored untracked files avoids duplicating gigabytes of
+    gitignored build/data/results directories while preserving every source, config, and
+    test file needed by pytest. Falls back to `shutil.copytree` outside Git repos.
+    """
+    files = list_repo_files(root)
+    if not files:
+        shutil.copytree(root, mirror_root, ignore=_mirror_ignore)
+        return sum(1 for p in mirror_root.rglob("*") if p.is_file())
+
+    mirror_root.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    created_dirs: set[Path] = {mirror_root}
+    for rel in files:
+        parts = Path(rel).parts
+        if any(part in _MIRROR_IGNORE_NAMES for part in parts):
+            continue
+        if rel.endswith((".pyc", ".pyo")) or Path(rel).name.startswith(".coverage"):
+            continue
+        src_p = root / rel
+        if not src_p.exists() and not src_p.is_symlink():
+            continue
+        dst_p = mirror_root / rel
+        parent = dst_p.parent
+        if parent not in created_dirs:
+            parent.mkdir(parents=True, exist_ok=True)
+            created_dirs.add(parent)
+        if src_p.is_symlink():
+            os.symlink(os.readlink(src_p), dst_p)
+            copied += 1
+        elif src_p.is_file():
+            shutil.copy2(src_p, dst_p)
+            copied += 1
+    return copied
+
+
 def _mirror_env(mirror_root: Path, base_env: Mapping[str, str] | None) -> dict[str, str]:
     env = dict(base_env) if base_env is not None else dict(os.environ)
     py_paths: list[str] = []
@@ -651,15 +692,18 @@ def run_gate2(
     python_exe = resolve_repo_python(root, contract)
 
     # Probe pytest version once for cache keying
+    tool_ms_total = 0
     ver_res = run_command(
         [python_exe, "-c", "import pytest; print(pytest.__version__)"],
         cwd=root,
         timeout_s=5.0,
         env=env,
     )
+    tool_ms_total += ver_res.elapsed_ms
     if ver_res.missing_binary or ver_res.timed_out or ver_res.returncode != 0:
         err = ver_res.error or f"pytest unavailable in `{python_exe}`"
         art_rel, art_bytes = db.write_artifact(run_id, "gate2.error.log", err + "\n")
+        art_toks = estimate_tokens(err + "\n")
         return Gate2Result(
             outcomes=[
                 CheckOutcome(
@@ -668,6 +712,7 @@ def run_gate2(
                     status=CHECK_INCONCLUSIVE,
                     decisive=True,
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    tool_elapsed_ms=tool_ms_total,
                     tool_version=MUTATOR_VERSION,
                     reason=err[:160],
                     findings=[
@@ -681,11 +726,14 @@ def run_gate2(
                         )
                     ],
                     raw_bytes=art_bytes,
+                    raw_tokens_est=art_toks,
                     artifact_path=art_rel,
                 )
             ],
             raw_bytes_suppressed=art_bytes,
+            raw_tokens_est=art_toks,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms_total,
         )
     tool_ver = f"{MUTATOR_VERSION}+pytest-{ver_res.stdout.strip()}"
 
@@ -755,6 +803,7 @@ def run_gate2(
     blocking_findings: list[Finding] = []
     uncached_plan: list[tuple[FileChange, str, bool, list[str], list[MutantSpec], str]] = []
     raw_bytes_total = 0
+    raw_tokens_total = 0
 
     for item in plan:
         ch, tier, blocking, impacted_nodes, muts, chash = item
@@ -766,7 +815,9 @@ def run_gate2(
             killed += int(s.get("killed", 0))
             survived += int(s.get("survived", 0))
             timeouts += int(s.get("timeouts", 0))
-            raw_bytes_total += int(s.get("raw_bytes", 0))
+            raw_b = int(s.get("raw_bytes", 0))
+            raw_bytes_total += raw_b
+            raw_tokens_total += int(s.get("raw_tokens", raw_b // 4))
             gaps.extend(s.get("gaps", []))
             for rec in s.get("records", []):
                 all_mutant_records.append(rec)
@@ -793,7 +844,7 @@ def run_gate2(
         tmp_parent = Path(tempfile.mkdtemp(prefix="invaris-mut-"))
         mirror_root = tmp_parent / "repo"
         try:
-            shutil.copytree(root, mirror_root, ignore=_mirror_ignore)
+            _copy_repo_to_mirror(root, mirror_root)
             menv = _mirror_env(mirror_root, env)
 
             # Baseline check inside isolated copy across all impacted tests (never mutate if broken)
@@ -812,12 +863,15 @@ def run_gate2(
                         "--no-header",
                         "-p",
                         "no:cacheprovider",
+                        "-p",
+                        "no:tach",
                         *all_impacted,
                     ],
                     cwd=mirror_root,
                     timeout_s=rem,
                     env=menv,
                 )
+                tool_ms_total += b_res.elapsed_ms
                 baseline_s = max(0.1, time.monotonic() - b_t0)
                 raw_log_lines.append(
                     f"=== mirror baseline (rc={b_res.returncode}, {baseline_s:.2f}s) ===\n"
@@ -949,6 +1003,8 @@ def run_gate2(
                                     "--no-header",
                                     "-p",
                                     "no:cacheprovider",
+                                    "-p",
+                                    "no:tach",
                                     *impacted_nodes,
                                 ],
                                 cwd=mirror_root,
@@ -957,6 +1013,8 @@ def run_gate2(
                             )
                         finally:
                             target_mirror_file.write_bytes(orig_bytes)
+
+                        tool_ms_total += m_res.elapsed_ms
 
                         if m_res.timed_out:
                             m_status = "timeout"
@@ -1006,6 +1064,7 @@ def run_gate2(
                                 )
 
                     if file_complete and f_errors == 0:
+                        rec_json = json.dumps(file_records)
                         db.store_cache(
                             f"gate2.mutation:{ch.path}",
                             chash,
@@ -1017,7 +1076,8 @@ def run_gate2(
                                 "timeouts": f_timeouts,
                                 "gaps": file_gaps,
                                 "records": file_records,
-                                "raw_bytes": len(json.dumps(file_records).encode("utf-8")),
+                                "raw_bytes": len(rec_json.encode("utf-8")),
+                                "raw_tokens": estimate_tokens(rec_json),
                             },
                             f".invaris/runs/{run_id}/gate2.mutants.json",
                         )
@@ -1033,20 +1093,20 @@ def run_gate2(
             f"mutants (max_mutants_per_run={max_muts}, timeout={t_cap}s)."
         )
 
-    # Persist artifacts (unified diffs + runner log)
-    log_art, log_bytes = db.write_artifact(
-        run_id, "gate2.mutation.log", "\n".join(raw_log_lines) + "\n"
-    )
+    # Persist artifacts: count only human-readable mutation runner log (not internal JSON)
+    log_text = "\n".join(raw_log_lines) + "\n"
+    log_art, log_bytes = db.write_artifact(run_id, "gate2.mutation.log", log_text)
     raw_bytes_total += log_bytes
+    raw_tokens_total += estimate_tokens(log_text)
 
-    mut_art, mut_bytes = db.write_artifact(
-        run_id, "gate2.mutants.json", json.dumps(all_mutant_records, indent=2) + "\n"
-    )
-    raw_bytes_total += mut_bytes
+    mut_text = json.dumps(all_mutant_records, indent=2) + "\n"
+    mut_art, _mut_bytes = db.write_artifact(run_id, "gate2.mutants.json", mut_text)
 
     if baseline_inconclusive is not None:
         baseline_inconclusive.artifact_path = log_art
         baseline_inconclusive.raw_bytes = raw_bytes_total
+        baseline_inconclusive.raw_tokens_est = raw_tokens_total
+        baseline_inconclusive.tool_elapsed_ms = tool_ms_total
         return Gate2Result(
             outcomes=[baseline_inconclusive],
             killed=killed,
@@ -1057,7 +1117,9 @@ def run_gate2(
             cache_hits=cache_hits,
             gaps=gaps,
             raw_bytes_suppressed=raw_bytes_total,
+            raw_tokens_est=raw_tokens_total,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms_total,
             mutants_artifact_path=mut_art,
         )
 
@@ -1088,10 +1150,12 @@ def run_gate2(
         decisive=True,
         cached=bool(cached_files and not uncached_plan),
         elapsed_ms=int((time.monotonic() - t0) * 1000),
+        tool_elapsed_ms=tool_ms_total,
         tool_version=tool_ver,
         reason=reason,
         findings=blocking_findings,
         raw_bytes=raw_bytes_total,
+        raw_tokens_est=raw_tokens_total,
         artifact_path=mut_art,
     )
     return Gate2Result(
@@ -1104,6 +1168,8 @@ def run_gate2(
         cache_hits=cache_hits,
         gaps=gaps,
         raw_bytes_suppressed=raw_bytes_total,
+        raw_tokens_est=raw_tokens_total,
         elapsed_ms=int((time.monotonic() - t0) * 1000),
+        tool_elapsed_ms=tool_ms_total,
         mutants_artifact_path=mut_art,
     )

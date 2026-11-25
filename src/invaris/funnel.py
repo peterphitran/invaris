@@ -17,7 +17,7 @@ from invaris.adapters.base import (
     inconclusive_outcome,
     resolve_command,
 )
-from invaris.adapters.pytest_cov import Gate1Result, run_gate1
+from invaris.adapters.pytest_cov import Gate1Result, _bfs, build_import_graph, run_gate1
 from invaris.adapters.ruff import run_ruff_format, run_ruff_lint
 from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
@@ -30,7 +30,7 @@ from invaris.snapshot import (
     SnapshotError,
     capture_snapshot,
     compute_closure_hash,
-    python_and_config_files,
+    list_repo_files,
     sha256_file,
 )
 from invaris.verdict import (
@@ -41,6 +41,7 @@ from invaris.verdict import (
     CheckOutcome,
     Finding,
     aggregate_verdict,
+    estimate_tokens,
 )
 
 MAX_INLINE_FINDINGS = 5
@@ -53,7 +54,7 @@ def _new_run_id() -> str:
 
 def _estimate_tokens(payload: dict) -> int:
     text = json.dumps(payload, separators=(",", ":"))
-    return max(1, (len(text) + 3) // 4)
+    return estimate_tokens(text)
 
 
 def _binary_exists(cmd: Sequence[str], env: Mapping[str, str] | None = None) -> bool:
@@ -65,6 +66,53 @@ def _binary_exists(cmd: Sequence[str], env: Mapping[str, str] | None = None) -> 
         return Path(exe).is_file() and os.access(exe, os.X_OK)
     search_path = env.get("PATH") if env is not None and "PATH" in env else os.environ.get("PATH")
     return shutil.which(exe, path=search_path) is not None
+
+
+def _cached_tool_version(
+    cmd: Sequence[str],
+    root: Path,
+    db: EvidenceDB,
+    env: Mapping[str, str] | None,
+) -> str:
+    """Cache `<binary> --version` in SQLite keyed by `(resolved_path, mtime_ns, size)`."""
+    resolved = resolve_command(cmd, env=env)
+    if not resolved:
+        return "unknown"
+    exe = resolved[0]
+    p = Path(exe)
+    if not p.is_file():
+        found = shutil.which(exe)
+        if found:
+            p = Path(found)
+    try:
+        st = p.stat()
+        sig = f"{p.resolve()}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return get_tool_version(cmd, root, env=env)
+    hit = db.lookup_cache("tool.version", sig, "v1")
+    if hit is not None and isinstance(hit["summary"].get("version"), str):
+        return str(hit["summary"]["version"])
+    ver = get_tool_version(cmd, root, env=env)
+    if ver != "unknown":
+        db.store_cache("tool.version", sig, "v1", CHECK_PASS, {"version": ver}, "")
+    return ver
+
+
+def _hash_from_precomputed(
+    file_hashes: Mapping[str, str],
+    cfg_names: Sequence[str],
+    extra_tokens: Sequence[str],
+) -> str:
+    import hashlib
+
+    cfg_set = set(cfg_names)
+    h = hashlib.sha256()
+    for tok in extra_tokens:
+        h.update(f"tok:{tok}\0".encode())
+    for rel in sorted(file_hashes):
+        if rel.endswith((".py", ".pyi")) or rel in cfg_set or Path(rel).name in cfg_set:
+            h.update(f"file:{rel}\0{file_hashes[rel]}\n".encode())
+    return h.hexdigest()
 
 
 def _integrity_closure_hash(
@@ -102,6 +150,7 @@ def _outcome_from_cache(
         art_file = repo_root / art_rel
         if art_file.is_file():
             raw_bytes = art_file.stat().st_size
+    raw_tokens = int(summary.get("raw_tokens", raw_bytes // 4))
     return CheckOutcome(
         check_id=check_id,
         gate=gate,
@@ -109,10 +158,12 @@ def _outcome_from_cache(
         decisive=True,
         cached=True,
         elapsed_ms=0,
+        tool_elapsed_ms=0,
         tool_version=tool_version,
         reason=str(summary.get("reason", "cached")),
         findings=findings,
         raw_bytes=raw_bytes,
+        raw_tokens_est=raw_tokens,
         artifact_path=art_rel,
     )
 
@@ -143,15 +194,21 @@ def _error_verdict(
         summary=summary[:240],
         reproducer=f"invaris repro {run_id} f_01",
     )
-    art_rel, raw_bytes = ("", len(summary.encode("utf-8", "replace")))
+    art_text = summary + "\n"
+    art_rel, raw_bytes = ("", len(art_text.encode("utf-8", "replace")))
+    raw_tokens = estimate_tokens(art_text)
     if db is not None:
-        art_rel, raw_bytes = db.write_artifact(run_id, "error.log", summary + "\n")
-    telemetry: dict[str, int] = {
+        art_rel, raw_bytes = db.write_artifact(run_id, "error.log", art_text)
+    telemetry: dict[str, int | float] = {
         "raw_output_bytes_suppressed": raw_bytes,
+        "raw_output_tokens_est": raw_tokens,
         "returned_tokens_est": 0,
+        "token_compression_ratio": 0.0,
         "cache_hits": 0,
         "tests_skipped_by_impact_or_cache": 0,
         "elapsed_ms": elapsed_ms,
+        "tool_elapsed_ms": 0,
+        "invaris_overhead_ms": elapsed_ms,
     }
     payload: dict[str, object] = {
         "run_id": run_id,
@@ -167,6 +224,7 @@ def _error_verdict(
     }
     toks = _estimate_tokens(payload)
     telemetry["returned_tokens_est"] = toks
+    telemetry["token_compression_ratio"] = round(raw_tokens / toks, 2) if toks else 0.0
     if db is not None:
         db.write_artifact(run_id, "verdict.json", json.dumps(payload, indent=2) + "\n")
         db.record_run(
@@ -177,8 +235,11 @@ def _error_verdict(
             stopped_at_gate=0,
             elapsed_ms=elapsed_ms,
             raw_bytes_suppressed=raw_bytes,
+            raw_output_tokens_est=raw_tokens,
             returned_tokens_est=toks,
             cache_hits=0,
+            tool_elapsed_ms=0,
+            invaris_overhead_ms=elapsed_ms,
         )
         db.record_findings(run_id, [(finding, art_rel)])
     return payload
@@ -242,7 +303,10 @@ def verify_patch(
 
     outcomes: list[CheckOutcome] = []
     gaps: list[str] = []
-    raw_bytes_suppressed = snapshot.diff_bytes
+    # Count ONLY raw stdout/stderr from verification tools that an agent would otherwise read
+    # in a raw verification loop (never pad with internal JSON artifacts or git diff).
+    raw_bytes_suppressed = 0
+    raw_tokens_suppressed = 0
     t_gate0 = time.monotonic()
     gate0_deadline = t_gate0 + contract.budgets.gate0_timeout_s
 
@@ -256,17 +320,16 @@ def verify_patch(
             integ_outcome = _outcome_from_cache(
                 INTEGRITY_CHECK_ID, 0, cached, INTEGRITY_VERSION, root
             )
-            raw_bytes_suppressed += integ_outcome.raw_bytes
         else:
             integ_outcome = check_integrity(
                 snapshot, contract, allow_protected_edits=allow_protected_edits
             )
-            art_rel, art_bytes = db.write_artifact(
-                run_id, f"{INTEGRITY_CHECK_ID}.json", integ_outcome.raw_output + "\n"
-            )
+            integ_text = integ_outcome.raw_output + "\n"
+            art_rel, art_bytes = db.write_artifact(run_id, f"{INTEGRITY_CHECK_ID}.json", integ_text)
+            art_tokens = estimate_tokens(integ_text)
             integ_outcome.artifact_path = art_rel
             integ_outcome.raw_bytes = art_bytes
-            raw_bytes_suppressed += art_bytes
+            integ_outcome.raw_tokens_est = art_tokens
             db.store_cache(
                 INTEGRITY_CHECK_ID,
                 integ_hash,
@@ -275,6 +338,7 @@ def verify_patch(
                 {
                     "reason": integ_outcome.reason,
                     "raw_bytes": art_bytes,
+                    "raw_tokens": art_tokens,
                     "findings": [f.to_cache_dict() for f in integ_outcome.findings],
                 },
                 art_rel,
@@ -326,14 +390,34 @@ def verify_patch(
             ),
         ]
 
+        gate0_pre_existing: list[tuple[Finding, str]] = []
         if not halt_gate0:
+            # Precompute repo file hashes and import graph ONCE for all Gate 0 static checks.
+            all_cfg = {name for _, _, _, cnames in static_specs for name in cnames}
+            repo_files = list_repo_files(root)
+            file_hashes: dict[str, str] = {}
+            for rel in repo_files:
+                if rel.endswith((".py", ".pyi")) or rel in all_cfg or Path(rel).name in all_cfg:
+                    file_hashes[rel] = sha256_file(root / rel) or "MISSING"
+
+            changed_set = set(snapshot.changed_paths)
+            changed_py = [p for p in snapshot.changed_paths if p.endswith((".py", ".pyi"))]
+            typecheck_affected: set[str] | None = None
+            if changed_set and not (
+                changed_set
+                & {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
+            ):
+                _imp, importers_of = build_import_graph(root, repo_files)
+                typecheck_affected = _bfs(changed_py, importers_of) | changed_set
+
             for check_id, cmd, adapter_fn, cfg_names in static_specs:
                 if cmd is None:
                     continue
                 bin_ok = _binary_exists(cmd, env=env)
-                tool_ver = get_tool_version(cmd, root, env=env) if bin_ok else "missing"
-                closure_files = python_and_config_files(root, cfg_names)
-                closure_h = compute_closure_hash(root, closure_files, extra_tokens=[check_id, *cmd])
+                tool_ver = _cached_tool_version(cmd, root, db, env) if bin_ok else "missing"
+                closure_h = _hash_from_precomputed(
+                    file_hashes, cfg_names, extra_tokens=[check_id, *cmd]
+                )
                 cached = (
                     None
                     if (no_cache or not bin_ok)
@@ -342,54 +426,87 @@ def verify_patch(
                 if cached is not None:
                     out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
                     raw_bytes_suppressed += out.raw_bytes
-                    outcomes.append(out)
-                    continue
-
-                remaining = gate0_deadline - time.monotonic()
-                if remaining <= 0.0:
-                    empty_res = CommandResult(
-                        command=list(cmd),
-                        returncode=None,
-                        stdout="",
-                        stderr="",
-                        elapsed_ms=0,
-                        timed_out=True,
-                        error=f"gate0 budget ({contract.budgets.gate0_timeout_s}s) exhausted",
-                    )
-                    out = inconclusive_outcome(
-                        check_id,
-                        0,
-                        "timeout",
-                        empty_res.error,
-                        empty_res,
-                        tool_version=tool_ver,
-                    )
+                    raw_tokens_suppressed += out.raw_tokens_est
                 else:
-                    out = adapter_fn(cmd, root, remaining, env=env)
+                    remaining = gate0_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        empty_res = CommandResult(
+                            command=list(cmd),
+                            returncode=None,
+                            stdout="",
+                            stderr="",
+                            elapsed_ms=0,
+                            timed_out=True,
+                            error=f"gate0 budget ({contract.budgets.gate0_timeout_s}s) exhausted",
+                        )
+                        out = inconclusive_outcome(
+                            check_id,
+                            0,
+                            "timeout",
+                            empty_res.error,
+                            empty_res,
+                            tool_version=tool_ver,
+                        )
+                    else:
+                        out = adapter_fn(cmd, root, remaining, env=env)
 
-                art_text = (
-                    out.raw_output
-                    if out.raw_output
-                    else f"[{check_id}] {out.status}: {out.reason}\n"
-                )
-                art_rel, art_bytes = db.write_artifact(run_id, f"{check_id}.log", art_text)
-                out.artifact_path = art_rel
-                out.raw_bytes = art_bytes
-                raw_bytes_suppressed += art_bytes
-
-                if out.status in (CHECK_PASS, CHECK_FAIL):
-                    db.store_cache(
-                        check_id,
-                        closure_h,
-                        out.tool_version or tool_ver,
-                        out.status,
-                        {
-                            "reason": out.reason,
-                            "raw_bytes": art_bytes,
-                            "findings": [f.to_cache_dict() for f in out.findings],
-                        },
-                        art_rel,
+                    art_text = (
+                        out.raw_output
+                        if out.raw_output
+                        else f"[{check_id}] {out.status}: {out.reason}\n"
                     )
+                    art_rel, art_bytes = db.write_artifact(run_id, f"{check_id}.log", art_text)
+                    art_tokens = estimate_tokens(art_text)
+                    out.artifact_path = art_rel
+                    out.raw_bytes = art_bytes
+                    out.raw_tokens_est = art_tokens
+                    raw_bytes_suppressed += art_bytes
+                    raw_tokens_suppressed += art_tokens
+
+                    if out.status in (CHECK_PASS, CHECK_FAIL):
+                        db.store_cache(
+                            check_id,
+                            closure_h,
+                            out.tool_version or tool_ver,
+                            out.status,
+                            {
+                                "reason": out.reason,
+                                "raw_bytes": art_bytes,
+                                "raw_tokens": art_tokens,
+                                "findings": [f.to_cache_dict() for f in out.findings],
+                            },
+                            art_rel,
+                        )
+
+                # Brownfield safety: when verifying a non-empty patch whose tool configs were not
+                # edited, static errors strictly in unrelated untouched files are pre-existing.
+                cfg_edited = bool(changed_set & set(cfg_names))
+                if (
+                    out.status == CHECK_FAIL
+                    and changed_set
+                    and not cfg_edited
+                    and not contract.gate1.fail_on_pre_existing
+                ):
+                    affected = typecheck_affected if check_id == "gate0.typecheck" else changed_set
+                    if affected is not None:
+                        kept: list[Finding] = []
+                        moved: list[Finding] = []
+                        for f in out.findings:
+                            if not f.file_path or f.file_path in affected:
+                                kept.append(f)
+                            else:
+                                f.attribution = "pre_existing"
+                                moved.append(f)
+                        if moved:
+                            for mf in moved:
+                                gate0_pre_existing.append((mf, out.artifact_path))
+                            out.findings = kept
+                            if not kept:
+                                out.status = CHECK_PASS
+                                out.reason = (
+                                    f"clean on patch ({len(moved)} pre-existing in untouched files)"
+                                )
+
                 outcomes.append(out)
 
         gate0_sec = time.monotonic() - t_gate0
@@ -423,6 +540,7 @@ def verify_patch(
             pre_existing_objs.extend(g1_result.pre_existing_findings)
             gaps.extend(g1_result.gaps)
             raw_bytes_suppressed += g1_result.raw_bytes_suppressed
+            raw_tokens_suppressed += g1_result.raw_tokens_est
 
         # --- Gate 2: Diff-scoped AST mutation on eligible high/medium changed hunks ---
         g2_result: Gate2Result | None = None
@@ -448,6 +566,7 @@ def verify_patch(
                 all_outcomes.extend(g2_result.outcomes)
                 gaps.extend(g2_result.gaps)
                 raw_bytes_suppressed += g2_result.raw_bytes_suppressed
+                raw_tokens_suppressed += g2_result.raw_tokens_est
 
         verdict, _reason = aggregate_verdict(all_outcomes)
 
@@ -463,10 +582,17 @@ def verify_patch(
 
         pre_existing_records: list[tuple[Finding, str]] = []
         pe_art = g1_result.findings_details_path if g1_result is not None else ""
-        for pe_idx, pf in enumerate(pre_existing_objs, start=1):
+        pe_idx = 1
+        for pf, pf_art in gate0_pre_existing:
+            pf.id = f"pe_{pe_idx:02d}"
+            pf.reproducer = f"invaris repro {run_id} {pf.id}"
+            pre_existing_records.append((pf, pf_art))
+            pe_idx += 1
+        for pf in pre_existing_objs:
             pf.id = f"pe_{pe_idx:02d}"
             pf.reproducer = f"invaris repro {run_id} {pf.id}"
             pre_existing_records.append((pf, pe_art))
+            pe_idx += 1
 
         inline_findings = [f.to_compact_dict() for f, _ in all_findings[:MAX_INLINE_FINDINGS]]
         if len(all_findings) > MAX_INLINE_FINDINGS:
@@ -486,13 +612,24 @@ def verify_patch(
         )
         tests_skipped = g1_result.tests_skipped_by_impact_or_cache if g1_result is not None else 0
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
+        tool_elapsed_ms = min(
+            elapsed_ms,
+            sum(o.tool_elapsed_ms for o in outcomes)
+            + (g1_result.tool_elapsed_ms if g1_result is not None else 0)
+            + (g2_result.tool_elapsed_ms if g2_result is not None else 0),
+        )
+        invaris_overhead_ms = max(0, elapsed_ms - tool_elapsed_ms)
 
-        telemetry: dict[str, int] = {
+        telemetry: dict[str, int | float] = {
             "raw_output_bytes_suppressed": raw_bytes_suppressed,
+            "raw_output_tokens_est": raw_tokens_suppressed,
             "returned_tokens_est": 0,
+            "token_compression_ratio": 0.0,
             "cache_hits": cache_hits,
             "tests_skipped_by_impact_or_cache": tests_skipped,
             "elapsed_ms": elapsed_ms,
+            "tool_elapsed_ms": tool_elapsed_ms,
+            "invaris_overhead_ms": invaris_overhead_ms,
         }
         payload: dict[str, object] = {
             "run_id": run_id,
@@ -508,6 +645,9 @@ def verify_patch(
         }
         toks = _estimate_tokens(payload)
         telemetry["returned_tokens_est"] = toks
+        telemetry["token_compression_ratio"] = (
+            round(raw_tokens_suppressed / toks, 2) if toks > 0 else 0.0
+        )
 
         db.write_artifact(run_id, "verdict.json", json.dumps(payload, indent=2) + "\n")
         db.record_run(
@@ -518,9 +658,12 @@ def verify_patch(
             stopped_at_gate=stopped_at_gate,
             elapsed_ms=elapsed_ms,
             raw_bytes_suppressed=raw_bytes_suppressed,
+            raw_output_tokens_est=raw_tokens_suppressed,
             returned_tokens_est=toks,
             cache_hits=cache_hits,
             tests_skipped=tests_skipped,
+            tool_elapsed_ms=tool_elapsed_ms,
+            invaris_overhead_ms=invaris_overhead_ms,
         )
         db.record_findings(run_id, [*all_findings, *pre_existing_records])
 

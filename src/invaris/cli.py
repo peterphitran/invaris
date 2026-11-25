@@ -88,10 +88,18 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             "verdicts": {},
             "cache_entries": 0,
             "total_cache_hits": 0,
+            "tests_skipped_by_impact_or_cache": 0,
             "total_raw_bytes_suppressed": 0,
+            "total_raw_output_tokens_est": 0,
             "total_returned_tokens_est": 0,
+            "follow_up_calls_total": 0,
+            "follow_up_calls_per_failed_run": 0.0,
+            "follow_up_tokens_est": 0,
+            "token_compression_ratio": 0.0,
             "estimated_tokens_saved": 0,
             "total_elapsed_ms": 0,
+            "total_tool_elapsed_ms": 0,
+            "total_invaris_overhead_ms": 0,
             "avg_elapsed_ms": 0.0,
             "findings_by_gate": {},
             "findings_by_kind": {},
@@ -109,13 +117,20 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     else:
         print(f"Invaris ROI stats ({stats['total_runs']} run(s), {stats['verdicts']})")
         print(
-            f"  raw bytes suppressed: {stats['total_raw_bytes_suppressed']:,}  "
+            f"  raw tokens est: {stats['total_raw_output_tokens_est']:,}  "
             f"returned tokens est: {stats['total_returned_tokens_est']:,}  "
-            f"est tokens saved: {stats['estimated_tokens_saved']:,}"
+            f"follow-up tokens: {stats['follow_up_tokens_est']:,}  "
+            f"compression: {stats['token_compression_ratio']}x"
         )
         print(
-            f"  cache hits: {stats['total_cache_hits']} ({stats['cache_entries']} entries)  "
-            f"avg elapsed: {stats['avg_elapsed_ms']}ms"
+            f"  follow-up calls: {stats['follow_up_calls_total']} "
+            f"({stats['follow_up_calls_per_failed_run']}/failed run)  "
+            f"cache hits: {stats['total_cache_hits']} ({stats['cache_entries']} entries)"
+        )
+        print(
+            f"  elapsed: {stats['total_elapsed_ms']}ms "
+            f"(tools: {stats['total_tool_elapsed_ms']}ms, "
+            f"invaris overhead: {stats['total_invaris_overhead_ms']}ms)"
         )
         if stats["findings_by_kind"]:
             print(f"  findings by kind: {stats['findings_by_kind']}")
@@ -126,10 +141,13 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     import os
     import shlex
     import subprocess
+    import time
 
     from invaris.contract import ContractError, load_contract, resolve_repo_python
     from invaris.evidence_db import DB_REL_PATH, EvidenceDB
+    from invaris.verdict import estimate_tokens
 
+    t0 = time.monotonic()
     root = Path(args.repo).resolve()
     if not (root / DB_REL_PATH).is_file():
         print(f"error: no evidence database at {root / DB_REL_PATH}", file=sys.stderr)
@@ -162,7 +180,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                 pass
     row["minimal_command"] = minimal_cmd
     if nodeids:
-        row["nodeids"] = nodeids
+        row["nodeids_total"] = len(nodeids)
+        row["nodeids"] = nodeids[:10]
     if unified_diff:
         row["unified_diff"] = unified_diff
 
@@ -184,27 +203,50 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         if env.get("PYTHONPATH"):
             py_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(py_paths)
-        proc = subprocess.run(argv, cwd=root, env=env, check=False)
+        proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, check=False)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        with EvidenceDB(root) as db:
+            db.record_follow_up(
+                run_id=args.run_id,
+                tool_name="cli.repro",
+                query_type="repro_exec",
+                returned_tokens_est=estimate_tokens(proc.stdout + proc.stderr),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+            )
         return int(proc.returncode)
 
     if args.json:
-        print(json.dumps(row, indent=2))
+        out_text = json.dumps(row, indent=2)
     else:
         loc = f"{row['file_path']}:{row['line_no']}" if row["line_no"] else row["file_path"]
-        print(f"[{row['finding_id']}] gate={row['gate']} kind={row['kind']} ({row['attribution']})")
+        lines = [
+            f"[{row['finding_id']}] gate={row['gate']} kind={row['kind']} ({row['attribution']})"
+        ]
         if loc:
-            print(f"  location: {loc}")
-        print(f"  summary:  {row['summary']}")
+            lines.append(f"  location: {loc}")
+        lines.append(f"  summary:  {row['summary']}")
         if minimal_cmd:
-            print(f"  command:  {minimal_cmd}")
+            lines.append(f"  command:  {minimal_cmd}")
         if nodeids:
-            print(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
+            lines.append(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
         if unified_diff:
-            print("  mutant diff:")
-            for ln in unified_diff.rstrip().splitlines():
-                print(f"    {ln}")
+            lines.append("  mutant diff:")
+            lines.extend(f"    {ln}" for ln in unified_diff.rstrip().splitlines())
         if row["details_path"]:
-            print(f"  artifact: {row['details_path']}")
+            lines.append(f"  artifact: {row['details_path']}")
+        out_text = "\n".join(lines)
+    print(out_text)
+    with EvidenceDB(root) as db:
+        db.record_follow_up(
+            run_id=args.run_id,
+            tool_name="cli.repro",
+            query_type="repro",
+            returned_tokens_est=estimate_tokens(out_text),
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
     return 0
 
 
@@ -261,6 +303,7 @@ def _cmd_query(args: argparse.Namespace) -> int:
         res = query_evidence(
             Path(args.repo),
             args.query_type,
+            tool_name="cli.query",
             run_id=args.run_id,
             finding_id=args.finding_id,
             mutant_id=args.mutant_id,

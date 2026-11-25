@@ -439,6 +439,24 @@ def _detect_typecheck_cmd(source_root: str) -> tuple[str, ...]:
     return ("pyright", "--outputjson")
 
 
+def _detect_test_globs(repo_root: Path) -> tuple[str, ...]:
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            tp = (data.get("tool", {}).get("pytest", {}).get("ini_options", {}) or {}).get(
+                "testpaths"
+            )
+            if isinstance(tp, list) and tp and all(isinstance(x, str) and x for x in tp):
+                return tuple(f"{x.rstrip('/')}/**/*.py" for x in tp)
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    for dirname in ("tests", "testing", "test"):
+        if (repo_root / dirname).is_dir():
+            return (f"{dirname}/**/*.py",)
+    return ("tests/**/*.py",)
+
+
 def init_repo(
     repo_root: Path,
     *,
@@ -454,15 +472,22 @@ def init_repo(
     name, pyver = _detect_project_meta(root)
     src_root = _detect_source_root(root)
     typecheck_cmd = _detect_typecheck_cmd(src_root)
+    test_globs = _detect_test_globs(root)
+
+    tach_path = root / "tach.toml"
+    tach_available = _which_tool("tach") is not None
+    will_have_tach = tach_path.exists() or (scaffold_tach and tach_available)
+    arch_cmd: tuple[str, ...] | None = ("tach", "check") if will_have_tach else None
 
     medium_glob = "src/**" if src_root == "src" else "**/*.py"
     contract = Contract(
         project=ProjectConfig(name=name, ecosystem="python", python_version=pyver),
+        integrity=IntegrityConfig(protected_test_globs=test_globs),
         tools=ToolsConfig(
             lint=("ruff", "check", "--output-format=json"),
             format=("ruff", "format", "--check"),
             typecheck=typecheck_cmd,
-            architecture=("tach", "check"),
+            architecture=arch_cmd,
             test=("pytest", "-q"),
         ),
         risk_tiers=RiskTiersConfig(high=(), medium=(medium_glob,), low=("scripts/**", "docs/**")),
@@ -477,8 +502,7 @@ def init_repo(
 
     created = [str(contract_path.relative_to(root)), str(gitignore_path.relative_to(root))]
 
-    tach_path = root / "tach.toml"
-    if scaffold_tach and not tach_path.exists():
+    if scaffold_tach and tach_available and not tach_path.exists():
         tach_path.write_text(f'source_roots = ["{src_root}"]\n', encoding="utf-8")
         created.append("tach.toml")
 

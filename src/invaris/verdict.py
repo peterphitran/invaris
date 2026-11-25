@@ -30,6 +30,13 @@ CHECK_NA = "na"
 VALID_CHECK_STATUSES = frozenset({CHECK_PASS, CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_NA})
 
 
+def estimate_tokens(text: str) -> int:
+    """Deterministic ~4-chars/token estimator used identically for raw logs and returned JSON."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
 def make_root_cause_hash(*parts: str) -> str:
     h = hashlib.sha256()
     for part in parts:
@@ -109,18 +116,23 @@ class CheckOutcome:
     decisive: bool = True
     cached: bool = False
     elapsed_ms: int = 0
+    tool_elapsed_ms: int = 0
     tool_version: str = ""
     reason: str = ""
     findings: list[Finding] = field(default_factory=list)
     raw_output: str = ""
     raw_bytes: int = 0
+    raw_tokens_est: int = 0
     artifact_path: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in VALID_CHECK_STATUSES:
             raise ValueError(f"invalid check status {self.status!r}")
-        if self.raw_output and not self.raw_bytes:
-            self.raw_bytes = len(self.raw_output.encode("utf-8", "replace"))
+        if self.raw_output:
+            if not self.raw_bytes:
+                self.raw_bytes = len(self.raw_output.encode("utf-8", "replace"))
+            if not self.raw_tokens_est:
+                self.raw_tokens_est = estimate_tokens(self.raw_output)
 
 
 def verdict_from_statuses(statuses: Sequence[str]) -> str:
