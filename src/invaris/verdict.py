@@ -1,0 +1,159 @@
+"""Deterministic PASS / FAIL / INCONCLUSIVE verdict engine for Invaris v1.
+
+Core invariant (ported from Phase 2.3 `verdict_a1`):
+- A reproduced decisive violation (`fail` / `violated`) ALWAYS yields `FAIL`.
+- Any tool error, timeout, missing binary, broken config, or unexecuted decisive check yields
+  `INCONCLUSIVE` (unless a decisive violation was already reproduced).
+- If zero applicable decisive checks completed successfully (e.g. empty list or all `na`), the
+  verdict MUST be `INCONCLUSIVE`, never `PASS`.
+- `PASS` requires at least one applicable decisive check to pass, with zero decisive failures
+  and zero decisive inconclusive outcomes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+
+# Top-level verdicts
+PASS = "PASS"
+FAIL = "FAIL"
+INCONCLUSIVE = "INCONCLUSIVE"
+
+# Per-check statuses
+CHECK_PASS = "pass"
+CHECK_FAIL = "fail"
+CHECK_INCONCLUSIVE = "inconclusive"
+CHECK_NA = "na"
+
+VALID_CHECK_STATUSES = frozenset({CHECK_PASS, CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_NA})
+
+
+def make_root_cause_hash(*parts: str) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(part.encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+@dataclass
+class Finding:
+    gate: int
+    kind: str  # tamper | lint | format | typecheck | architecture | tool_error | ...
+    attribution: str  # patch_introduced | pre_existing | environment
+    location: str  # "path/to/file.py:42" or "path/to/file.py" or ""
+    rule: str
+    summary: str
+    id: str = ""
+    reproducer: str = ""
+    file_path: str = ""
+    line_no: int | None = None
+    root_cause_hash: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.file_path and self.location:
+            if ":" in self.location:
+                fp, _, rest = self.location.rpartition(":")
+                if rest.isdigit():
+                    self.file_path = fp
+                    if self.line_no is None:
+                        self.line_no = int(rest)
+                else:
+                    self.file_path = self.location
+            else:
+                self.file_path = self.location
+        if not self.location and self.file_path:
+            self.location = (
+                f"{self.file_path}:{self.line_no}" if self.line_no is not None else self.file_path
+            )
+        if not self.root_cause_hash:
+            self.root_cause_hash = make_root_cause_hash(
+                str(self.gate), self.kind, self.rule, self.file_path, self.summary
+            )
+
+    def to_compact_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "gate": self.gate,
+            "kind": self.kind,
+            "attribution": self.attribution,
+            "location": self.location,
+            "rule": self.rule,
+            "summary": self.summary,
+            "reproducer": self.reproducer,
+        }
+
+    def to_cache_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_cache_dict(cls, data: dict) -> Finding:
+        return cls(**data)
+
+
+@dataclass
+class CheckOutcome:
+    check_id: str
+    gate: int
+    status: str  # CHECK_PASS | CHECK_FAIL | CHECK_INCONCLUSIVE | CHECK_NA
+    decisive: bool = True
+    cached: bool = False
+    elapsed_ms: int = 0
+    tool_version: str = ""
+    reason: str = ""
+    findings: list[Finding] = field(default_factory=list)
+    raw_output: str = ""
+    raw_bytes: int = 0
+    artifact_path: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_CHECK_STATUSES:
+            raise ValueError(f"invalid check status {self.status!r}")
+        if self.raw_output and not self.raw_bytes:
+            self.raw_bytes = len(self.raw_output.encode("utf-8", "replace"))
+
+
+def verdict_from_statuses(statuses: Sequence[str]) -> str:
+    """Pure status aggregator matching Phase 2.3 `verdict_a1` semantics.
+
+    Accepts both Phase 2.3 tokens (`holds`, `violated`, `na`, `error`, `unexecuted`) and v1
+    check tokens (`pass`, `fail`, `inconclusive`, `na`).
+    """
+    norm = [s.lower() for s in statuses]
+    if any(s in ("violated", CHECK_FAIL) for s in norm):
+        return FAIL
+    if any(s in ("error", "timeout", "unexecuted", CHECK_INCONCLUSIVE) for s in norm):
+        return INCONCLUSIVE
+    if not any(s in ("holds", CHECK_PASS) for s in norm):
+        return INCONCLUSIVE
+    return PASS
+
+
+def aggregate_verdict(outcomes: Sequence[CheckOutcome]) -> tuple[str, str]:
+    """Aggregate CheckOutcomes into (verdict, reason).
+
+    Non-decisive (advisory) checks never determine the verdict.
+    """
+    decisive = [o for o in outcomes if o.decisive]
+    if not decisive:
+        return INCONCLUSIVE, "no decisive checks configured or executed"
+
+    failed = [o for o in decisive if o.status == CHECK_FAIL]
+    if failed:
+        ids = ", ".join(o.check_id for o in failed)
+        return FAIL, f"decisive check(s) failed: {ids}"
+
+    inconclusive = [o for o in decisive if o.status == CHECK_INCONCLUSIVE]
+    if inconclusive:
+        details = "; ".join(
+            f"{o.check_id} ({o.reason})" if o.reason else o.check_id for o in inconclusive
+        )
+        return INCONCLUSIVE, f"decisive check(s) inconclusive: {details}"
+
+    passed = [o for o in decisive if o.status == CHECK_PASS]
+    if not passed:
+        return INCONCLUSIVE, "no applicable decisive check completed successfully"
+
+    return PASS, f"all {len(passed)} applicable decisive check(s) passed"

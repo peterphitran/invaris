@@ -28,6 +28,9 @@ htmlcov/
 
 # Verification & evaluation outputs
 results/
+.invaris/evidence.db
+.invaris/evidence.db-*
+.invaris/runs/
 
 # Experiment outputs (keep configs, not results)
 experiments/**/runs/
