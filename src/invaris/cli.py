@@ -65,6 +65,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             print(f"  [{f['id']}] ({f['kind']}/{f['rule']}){loc}: {f['summary']}")
             if f["reproducer"]:
                 print(f"         repro: {f['reproducer']}")
+        for pf in payload["pre_existing_failures"]:
+            loc = f" {pf['location']}" if pf["location"] else ""
+            print(f"  [pre-existing {pf['id']}]{loc}: {pf['summary']}")
         for g in payload["gaps"]:
             print(f"  gap: {g}")
     if payload["verdict"] == PASS:
@@ -120,6 +123,11 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_repro(args: argparse.Namespace) -> int:
+    import os
+    import shlex
+    import subprocess
+
+    from invaris.contract import ContractError, load_contract, resolve_repo_python
     from invaris.evidence_db import DB_REL_PATH, EvidenceDB
 
     root = Path(args.repo).resolve()
@@ -131,6 +139,48 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     if row is None:
         print(f"error: finding {args.finding_id} not found in {args.run_id}", file=sys.stderr)
         return 1
+
+    # Enrich Gate 1 findings with minimal command & affected test nodeids from details artifact
+    minimal_cmd = ""
+    nodeids: list[str] = []
+    if row["details_path"] and row["details_path"].endswith(".json"):
+        dpath = root / row["details_path"]
+        if dpath.is_file():
+            try:
+                details = json.loads(dpath.read_text(encoding="utf-8"))
+                if isinstance(details, list):
+                    for rec in details:
+                        if rec.get("root_cause_hash") == row["root_cause_hash"]:
+                            minimal_cmd = str(rec.get("minimal_command") or "")
+                            nodeids = list(rec.get("nodeids") or [])
+                            break
+            except (OSError, json.JSONDecodeError):
+                pass
+    row["minimal_command"] = minimal_cmd
+    if nodeids:
+        row["nodeids"] = nodeids
+
+    if args.exec:
+        if not minimal_cmd:
+            print("error: no executable minimal command recorded for this finding", file=sys.stderr)
+            return 1
+        argv = shlex.split(minimal_cmd)
+        py_exe = sys.executable
+        try:
+            py_exe = resolve_repo_python(root, load_contract(root))
+        except ContractError:
+            pass
+        if argv and Path(argv[0]).name.startswith("pytest"):
+            argv = [py_exe, "-m", "pytest", *argv[1:]]
+        env = dict(os.environ)
+        py_paths = [str(root / "src")] if (root / "src").is_dir() else []
+        py_paths.append(str(root))
+        if env.get("PYTHONPATH"):
+            py_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+        proc = subprocess.run(argv, cwd=root, env=env, check=False)
+        return int(proc.returncode)
+
     if args.json:
         print(json.dumps(row, indent=2))
     else:
@@ -139,6 +189,10 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         if loc:
             print(f"  location: {loc}")
         print(f"  summary:  {row['summary']}")
+        if minimal_cmd:
+            print(f"  command:  {minimal_cmd}")
+        if nodeids:
+            print(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
         if row["details_path"]:
             print(f"  artifact: {row['details_path']}")
     return 0
@@ -149,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="invaris",
         description=(
             "Invaris: portable, local-first behavioral verification gateway for coding agents "
-            "(v1 Milestone 1)."
+            "(v1 Milestone 2)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -170,8 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-gate",
         type=int,
         choices=[0, 1, 2],
-        default=0,
-        help="highest verification gate to run (default: 0 in Milestone 1)",
+        default=1,
+        help="highest verification gate to run (default: 1)",
     )
     p.add_argument("--json", action="store_true", help="emit compact structured JSON verdict")
     p.add_argument("--no-cache", action="store_true", help="bypass SQLite edit-loop cache")
@@ -183,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--all-gates",
         action="store_true",
-        help="do not halt Gate 0 early on tamper failure",
+        help="do not halt early on Gate 0 failure",
     )
     p.set_defaults(func=_cmd_verify)
 
@@ -192,10 +246,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_stats)
 
-    p = sub.add_parser("repro", help="inspect a recorded finding and its artifact path")
+    p = sub.add_parser("repro", help="inspect or execute a recorded finding reproducer")
     p.add_argument("run_id")
     p.add_argument("finding_id")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument("--exec", action="store_true", help="execute the minimal reproducer command")
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_repro)
 

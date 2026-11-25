@@ -1,4 +1,4 @@
-"""Fail-fast verification funnel orchestrator (Milestone 1: Gate 0 anti-tamper & static)."""
+"""Fail-fast verification funnel orchestrator (Gate 0 static/tamper -> Gate 1 impact/coverage)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from invaris.adapters.base import (
     inconclusive_outcome,
     resolve_command,
 )
+from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.adapters.ruff import run_ruff_format, run_ruff_lint
 from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
@@ -186,7 +187,7 @@ def verify_patch(
     repo_root: Path,
     *,
     base_ref: str = "HEAD",
-    max_gate: int = 0,
+    max_gate: int = 1,
     allow_protected_edits: bool = False,
     all_gates: bool = False,
     no_cache: bool = False,
@@ -390,22 +391,60 @@ def verify_patch(
                 outcomes.append(out)
 
         gate0_sec = time.monotonic() - t_gate0
-        verdict, _reason = aggregate_verdict(outcomes)
+        gate0_verdict, _g0_reason = aggregate_verdict(outcomes)
+        gate0_cache_hits = sum(1 for o in outcomes if o.cached)
 
-        if max_gate > 0 and verdict == PASS:
+        gates: dict[str, str] = {
+            "gate0_static_integrity": _gate0_summary_line(outcomes, gate0_verdict, gate0_sec),
+        }
+        stopped_at_gate = 0
+        all_outcomes: list[CheckOutcome] = list(outcomes)
+        pre_existing_objs: list[Finding] = []
+        g1_result: Gate1Result | None = None
+
+        # --- Gate 1: Impact-selected pytest, diff branch coverage, dedup, HEAD attribution ---
+        should_run_gate1 = max_gate >= 1 and (gate0_verdict == PASS or all_gates)
+        if should_run_gate1:
+            stopped_at_gate = 1
+            g1_result = run_gate1(
+                snapshot,
+                contract,
+                db,
+                run_id,
+                no_cache=no_cache,
+                env=env,
+            )
+            g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
+            gates["gate1_behavior_coverage"] = g1_result.summary_line(g1_verdict)
+            all_outcomes.extend(g1_result.outcomes)
+            pre_existing_objs.extend(g1_result.pre_existing_findings)
+            gaps.extend(g1_result.gaps)
+            raw_bytes_suppressed += g1_result.raw_bytes_suppressed
+
+        verdict, _reason = aggregate_verdict(all_outcomes)
+
+        if max_gate > 1 and verdict == PASS:
             gaps.append(
-                f"Requested max_gate={max_gate}, but only Gate 0 is enabled in Milestone 1."
+                f"Requested max_gate={max_gate}, but Gate 2 (diff-scoped mutation) is scheduled "
+                "for Milestone 3."
             )
 
         # Assign sequential finding IDs and reproducer commands; persist all to SQLite.
         all_findings: list[tuple[Finding, str]] = []
         idx = 1
-        for o in outcomes:
+        for o in all_outcomes:
             for f in o.findings:
                 f.id = f"f_{idx:02d}"
                 f.reproducer = f"invaris repro {run_id} {f.id}"
                 all_findings.append((f, o.artifact_path))
                 idx += 1
+
+        pre_existing_records: list[tuple[Finding, str]] = []
+        pe_art = g1_result.findings_details_path if g1_result is not None else ""
+        for pe_idx, pf in enumerate(pre_existing_objs, start=1):
+            pf.id = f"pe_{pe_idx:02d}"
+            pf.reproducer = f"invaris repro {run_id} {pf.id}"
+            pre_existing_records.append((pf, pe_art))
 
         inline_findings = [f.to_compact_dict() for f, _ in all_findings[:MAX_INLINE_FINDINGS]]
         if len(all_findings) > MAX_INLINE_FINDINGS:
@@ -414,15 +453,19 @@ def verify_patch(
                 f"{omitted} additional finding(s) persisted in .invaris/evidence.db "
                 f"(run_id={run_id})."
             )
+        inline_pre_existing = [
+            f.to_compact_dict() for f, _ in pre_existing_records[:MAX_INLINE_FINDINGS]
+        ]
 
-        cache_hits = sum(1 for o in outcomes if o.cached)
+        cache_hits = gate0_cache_hits + (g1_result.cache_hits if g1_result is not None else 0)
+        tests_skipped = g1_result.tests_skipped_by_impact_or_cache if g1_result is not None else 0
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
 
         telemetry: dict[str, int] = {
             "raw_output_bytes_suppressed": raw_bytes_suppressed,
             "returned_tokens_est": 0,
             "cache_hits": cache_hits,
-            "tests_skipped_by_impact_or_cache": 0,
+            "tests_skipped_by_impact_or_cache": tests_skipped,
             "elapsed_ms": elapsed_ms,
         }
         payload: dict[str, object] = {
@@ -430,13 +473,11 @@ def verify_patch(
             "candidate_hash": snapshot.candidate_hash,
             "base_sha": snapshot.base_sha[:12],
             "verdict": verdict,
-            "stopped_at_gate": 0,
-            "gates": {
-                "gate0_static_integrity": _gate0_summary_line(outcomes, verdict, gate0_sec),
-            },
+            "stopped_at_gate": stopped_at_gate,
+            "gates": gates,
             "findings": inline_findings,
             "gaps": gaps,
-            "pre_existing_failures": [],
+            "pre_existing_failures": inline_pre_existing,
             "telemetry": telemetry,
         }
         toks = _estimate_tokens(payload)
@@ -448,12 +489,12 @@ def verify_patch(
             base_sha=snapshot.base_sha,
             candidate_hash=snapshot.candidate_hash,
             verdict=verdict,
-            stopped_at_gate=0,
+            stopped_at_gate=stopped_at_gate,
             elapsed_ms=elapsed_ms,
             raw_bytes_suppressed=raw_bytes_suppressed,
             returned_tokens_est=toks,
             cache_hits=cache_hits,
         )
-        db.record_findings(run_id, all_findings)
+        db.record_findings(run_id, [*all_findings, *pre_existing_records])
 
         return payload

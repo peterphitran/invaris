@@ -41,8 +41,8 @@ def make_root_cause_hash(*parts: str) -> str:
 @dataclass
 class Finding:
     gate: int
-    kind: str  # tamper | lint | format | typecheck | architecture | tool_error | ...
-    attribution: str  # patch_introduced | pre_existing | environment
+    kind: str  # tamper | lint | format | typecheck | architecture | test_failure | diff_coverage
+    attribution: str  # patch_introduced | pre_existing | unknown | environment
     location: str  # "path/to/file.py:42" or "path/to/file.py" or ""
     rule: str
     summary: str
@@ -51,6 +51,9 @@ class Finding:
     file_path: str = ""
     line_no: int | None = None
     root_cause_hash: str = ""
+    affected_tests: int | None = None
+    sample_tests: list[str] = field(default_factory=list)
+    minimal_cmd: str = ""
 
     def __post_init__(self) -> None:
         if not self.file_path and self.location:
@@ -74,7 +77,7 @@ class Finding:
             )
 
     def to_compact_dict(self) -> dict:
-        return {
+        out: dict[str, object] = {
             "id": self.id,
             "gate": self.gate,
             "kind": self.kind,
@@ -84,6 +87,11 @@ class Finding:
             "summary": self.summary,
             "reproducer": self.reproducer,
         }
+        if self.affected_tests is not None:
+            out["affected_tests"] = self.affected_tests
+        if self.sample_tests:
+            out["sample_tests"] = list(self.sample_tests)
+        return out
 
     def to_cache_dict(self) -> dict:
         return asdict(self)

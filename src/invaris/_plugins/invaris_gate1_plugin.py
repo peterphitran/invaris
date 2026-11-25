@@ -1,0 +1,213 @@
+"""Self-contained pytest plugin injected via PYTHONPATH + `-p invaris_gate1_plugin`.
+
+Zero imports from `invaris` so it executes inside ANY target repository's Python environment.
+Controlled by environment variables:
+  - INVARIS_PYTEST_REPORT: path to write structured JSON session results.
+  - INVARIS_COVERAGE_CONTEXT: when "1", switches coverage.py context to `item.nodeid` per test.
+  - INVARIS_REPO_ROOT: repo root path for normalizing frame paths to repo-relative POSIX paths.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+_STATE: dict[str, Any] = {
+    "collected": [],
+    "passed": [],
+    "skipped": [],
+    "failures": [],
+    "exitstatus": None,
+}
+_EXC_BY_KEY: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _rel_path(path_str: str) -> str:
+    if not path_str:
+        return ""
+    repo_root = os.environ.get("INVARIS_REPO_ROOT", "")
+    p = Path(path_str)
+    if repo_root:
+        try:
+            root = Path(repo_root).resolve()
+            resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+            return resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            pass
+    return path_str.replace("\\", "/")
+
+
+def _switch_coverage_context(ctx: str) -> None:
+    if os.environ.get("INVARIS_COVERAGE_CONTEXT") != "1":
+        return
+    try:
+        import coverage  # noqa: PLC0415
+
+        cov = coverage.Coverage.current()
+        if cov is not None:
+            cov.switch_context(ctx)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _extract_from_excinfo(excinfo: Any) -> dict[str, Any]:
+    exc_type = getattr(getattr(excinfo, "type", None), "__name__", "Exception")
+    try:
+        exc_msg = str(excinfo.value).splitlines()[0][:240] if str(excinfo.value) else ""
+    except Exception:  # noqa: BLE001
+        exc_msg = ""
+    frames: list[dict[str, Any]] = []
+    tb = getattr(excinfo, "traceback", None)
+    if tb is not None:
+        for entry in tb:
+            raw_path = str(getattr(entry, "path", ""))
+            # pytest TracebackEntry.lineno is 0-based
+            raw_ln = getattr(entry, "lineno", None)
+            line_no = int(raw_ln) + 1 if isinstance(raw_ln, int) else None
+            func_name = str(getattr(entry, "name", "") or "")
+            frames.append(
+                {
+                    "file": _rel_path(raw_path),
+                    "raw_path": raw_path,
+                    "line": line_no,
+                    "func": func_name,
+                }
+            )
+    return {"exc_type": exc_type, "exc_message": exc_msg, "frames": frames}
+
+
+def _extract_from_longrepr(longrepr: Any) -> dict[str, Any]:
+    exc_type = "Error"
+    exc_msg = ""
+    frames: list[dict[str, Any]] = []
+    crash = getattr(longrepr, "reprcrash", None)
+    if crash is not None:
+        msg = str(getattr(crash, "message", "") or "")
+        if ":" in msg:
+            head, _, tail = msg.partition(":")
+            if head.strip().isidentifier():
+                exc_type = head.strip()
+                exc_msg = tail.strip()[:240]
+            else:
+                exc_msg = msg.strip()[:240]
+        else:
+            exc_msg = msg.strip()[:240]
+        cpath = str(getattr(crash, "path", "") or "")
+        cln = getattr(crash, "lineno", None)
+        if cpath:
+            frames.append(
+                {
+                    "file": _rel_path(cpath),
+                    "raw_path": cpath,
+                    "line": int(cln) if isinstance(cln, int) else None,
+                    "func": "",
+                }
+            )
+    tb = getattr(longrepr, "reprtraceback", None)
+    entries = getattr(tb, "reprentries", None) if tb is not None else None
+    if entries:
+        tb_frames: list[dict[str, Any]] = []
+        for entry in entries:
+            floc = getattr(entry, "reprfileloc", None)
+            if floc is None:
+                continue
+            fpath = str(getattr(floc, "path", "") or "")
+            fln = getattr(floc, "lineno", None)
+            tb_frames.append(
+                {
+                    "file": _rel_path(fpath),
+                    "raw_path": fpath,
+                    "line": int(fln) if isinstance(fln, int) else None,
+                    "func": "",
+                }
+            )
+        if tb_frames:
+            frames = tb_frames
+    if not exc_msg and isinstance(longrepr, str):
+        lines = [ln.strip() for ln in longrepr.splitlines() if ln.strip()]
+        if lines:
+            last = lines[-1]
+            if ":" in last:
+                head, _, tail = last.partition(":")
+                if head.strip().isidentifier():
+                    exc_type = head.strip()
+                    exc_msg = tail.strip()[:240]
+                else:
+                    exc_msg = last[:240]
+            else:
+                exc_msg = last[:240]
+    return {"exc_type": exc_type, "exc_message": exc_msg, "frames": frames}
+
+
+def pytest_collection_modifyitems(items: list[Any]) -> None:
+    _STATE["collected"] = [str(item.nodeid) for item in items]
+
+
+def pytest_runtest_setup(item: Any) -> None:
+    _switch_coverage_context(str(item.nodeid))
+
+
+def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
+    _switch_coverage_context("")
+
+
+try:
+    import pytest as _pytest
+
+    @_pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(item: Any, call: Any):  # type: ignore[no-untyped-def]
+        outcome = yield
+        rep = outcome.get_result()
+        if call.excinfo is not None and rep.failed:
+            _EXC_BY_KEY[(str(rep.nodeid), str(rep.when))] = _extract_from_excinfo(call.excinfo)
+except Exception:  # noqa: BLE001
+    pass
+
+
+def pytest_collectreport(report: Any) -> None:
+    if report.failed:
+        info = _extract_from_longrepr(report.longrepr)
+        nodeid = str(getattr(report, "nodeid", "") or "")
+        _STATE["failures"].append(
+            {
+                "nodeid": nodeid,
+                "phase": "collect",
+                "exc_type": info["exc_type"],
+                "exc_message": info["exc_message"],
+                "frames": info["frames"],
+                "longrepr": str(getattr(report, "longreprtext", "") or report.longrepr)[:8000],
+            }
+        )
+
+
+def pytest_runtest_logreport(report: Any) -> None:
+    nodeid = str(report.nodeid)
+    when = str(report.when)
+    if report.failed:
+        info = _EXC_BY_KEY.pop((nodeid, when), None) or _extract_from_longrepr(report.longrepr)
+        _STATE["failures"].append(
+            {
+                "nodeid": nodeid,
+                "phase": when,
+                "exc_type": info["exc_type"],
+                "exc_message": info["exc_message"],
+                "frames": info["frames"],
+                "longrepr": str(getattr(report, "longreprtext", "") or report.longrepr)[:8000],
+            }
+        )
+    elif report.skipped:
+        if nodeid not in _STATE["skipped"]:
+            _STATE["skipped"].append(nodeid)
+    elif report.passed and when == "call":
+        if nodeid not in _STATE["passed"]:
+            _STATE["passed"].append(nodeid)
+
+
+def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+    _switch_coverage_context("")
+    _STATE["exitstatus"] = int(exitstatus)
+    report_path = os.environ.get("INVARIS_PYTEST_REPORT")
+    if report_path:
+        Path(report_path).write_text(json.dumps(_STATE, indent=1) + "\n", encoding="utf-8")

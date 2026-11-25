@@ -72,6 +72,23 @@ class BudgetsConfig:
     gate1_timeout_s: float = 60.0
     gate2_timeout_s: float = 90.0
     max_mutants_per_run: int = 25
+    cold_start_max_tests: int = 200
+
+
+@dataclass(frozen=True)
+class Gate1Config:
+    strict_diff_coverage: bool = True
+    fail_on_pre_existing: bool = False
+    high_min_branch_coverage: float = 90.0
+    medium_min_branch_coverage: float = 80.0
+    low_min_branch_coverage: float = 0.0
+
+    def min_coverage_for_tier(self, tier: str) -> float:
+        if tier == "high":
+            return self.high_min_branch_coverage
+        if tier == "medium":
+            return self.medium_min_branch_coverage
+        return self.low_min_branch_coverage
 
 
 @dataclass(frozen=True)
@@ -94,6 +111,7 @@ class ToolsConfig:
     typecheck: tuple[str, ...] | None = ("pyright", "--outputjson")
     architecture: tuple[str, ...] | None = ("tach", "check")
     test: tuple[str, ...] | None = ("pytest", "-q")
+    python: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +128,7 @@ class Contract:
     integrity: IntegrityConfig = field(default_factory=IntegrityConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     risk_tiers: RiskTiersConfig = field(default_factory=RiskTiersConfig)
+    gate1: Gate1Config = field(default_factory=Gate1Config)
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
@@ -143,6 +162,14 @@ class Contract:
             f"gate1_timeout_s = {_num(self.budgets.gate1_timeout_s)}",
             f"gate2_timeout_s = {_num(self.budgets.gate2_timeout_s)}",
             f"max_mutants_per_run = {self.budgets.max_mutants_per_run}",
+            f"cold_start_max_tests = {self.budgets.cold_start_max_tests}",
+            "",
+            "[gate1]",
+            f"strict_diff_coverage = {'true' if self.gate1.strict_diff_coverage else 'false'}",
+            f"fail_on_pre_existing = {'true' if self.gate1.fail_on_pre_existing else 'false'}",
+            f"high_min_branch_coverage = {_num(self.gate1.high_min_branch_coverage)}",
+            f"medium_min_branch_coverage = {_num(self.gate1.medium_min_branch_coverage)}",
+            f"low_min_branch_coverage = {_num(self.gate1.low_min_branch_coverage)}",
             "",
             "[integrity]",
             f"protected_paths = {_arr(self.integrity.protected_paths)}",
@@ -160,6 +187,8 @@ class Contract:
             cmd = getattr(self.tools, key)
             if cmd is not None:
                 lines.append(f"{key} = {_arr(cmd)}")
+        if self.tools.python is not None:
+            lines.append(f"python = {_q(self.tools.python)}")
         lines.extend(
             [
                 "",
@@ -216,11 +245,22 @@ def _pos_int(tbl: dict, key: str, default: int) -> int:
     return val
 
 
-def _bool(tbl: dict, key: str, default: bool) -> bool:
+def _bool(tbl: dict, key: str, default: bool, *, section: str = "integrity") -> bool:
     val = tbl.get(key, default)
     if not isinstance(val, bool):
-        raise ContractError(f"[integrity].{key} must be a boolean")
+        raise ContractError(f"[{section}].{key} must be a boolean")
     return val
+
+
+def _pct_float(tbl: dict, key: str, default: float, *, section: str = "gate1") -> float:
+    val = tbl.get(key, default)
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not (0.0 <= float(val) <= 100.0)
+    ):
+        raise ContractError(f"[{section}].{key} must be a number in [0, 100]")
+    return float(val)
 
 
 def parse_contract(text: str, source_path: Path | None = None) -> Contract:
@@ -246,6 +286,16 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         gate1_timeout_s=_pos_float(bud, "gate1_timeout_s", 60.0),
         gate2_timeout_s=_pos_float(bud, "gate2_timeout_s", 90.0),
         max_mutants_per_run=_pos_int(bud, "max_mutants_per_run", 25),
+        cold_start_max_tests=_pos_int(bud, "cold_start_max_tests", 200),
+    )
+
+    g1_raw = _req_dict(raw, "gate1")
+    gate1 = Gate1Config(
+        strict_diff_coverage=_bool(g1_raw, "strict_diff_coverage", True, section="gate1"),
+        fail_on_pre_existing=_bool(g1_raw, "fail_on_pre_existing", False, section="gate1"),
+        high_min_branch_coverage=_pct_float(g1_raw, "high_min_branch_coverage", 90.0),
+        medium_min_branch_coverage=_pct_float(g1_raw, "medium_min_branch_coverage", 80.0),
+        low_min_branch_coverage=_pct_float(g1_raw, "low_min_branch_coverage", 0.0),
     )
 
     integ = _req_dict(raw, "integrity")
@@ -264,12 +314,16 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     tools_raw = _req_dict(raw, "tools")
     if not tools_raw:
         raise ContractError("[tools] section must configure at least one verification tool")
+    py_override = tools_raw.get("python")
+    if py_override is not None and (not isinstance(py_override, str) or not py_override.strip()):
+        raise ContractError("[tools].python must be a non-empty string")
     tools = ToolsConfig(
         lint=_opt_cmd(tools_raw, "lint"),
         format=_opt_cmd(tools_raw, "format"),
         typecheck=_opt_cmd(tools_raw, "typecheck"),
         architecture=_opt_cmd(tools_raw, "architecture"),
         test=_opt_cmd(tools_raw, "test"),
+        python=py_override.strip() if isinstance(py_override, str) else None,
     )
 
     tiers = _req_dict(raw, "risk_tiers")
@@ -285,8 +339,25 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         integrity=integrity,
         tools=tools,
         risk_tiers=risk_tiers,
+        gate1=gate1,
         source_path=source_path,
     )
+
+
+def resolve_repo_python(repo_root: Path, contract: Contract) -> str:
+    """Choose the target repo's Python interpreter (configured > .venv > venv > sys.executable)."""
+    if contract.tools.python:
+        p = Path(contract.tools.python)
+        if not p.is_absolute():
+            candidate = repo_root / p
+            if candidate.exists():
+                return str(candidate.resolve())
+        return contract.tools.python
+    for rel in (Path(".venv") / "bin" / "python", Path("venv") / "bin" / "python"):
+        candidate = repo_root / rel
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
 
 
 def load_contract(repo_root: Path) -> Contract:

@@ -245,6 +245,81 @@ class EvidenceDB:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    # --- test_impact_map helpers (Gate 1) ---
+
+    def has_impact_map(self) -> bool:
+        row = self._conn.execute("SELECT 1 FROM test_impact_map LIMIT 1").fetchone()
+        return row is not None
+
+    def update_impact_map(
+        self,
+        mapping: dict[str, dict[str, list[int]]],
+        sha: str,
+    ) -> None:
+        """Replace coverage rows for each executed `test_node_id` in `mapping`."""
+        if not mapping:
+            return
+        for node_id, files_dict in mapping.items():
+            self._conn.execute(
+                "DELETE FROM test_impact_map WHERE test_node_id = ?",
+                (node_id,),
+            )
+            rows = [
+                (node_id, fpath, json.dumps(sorted(set(lines))), sha)
+                for fpath, lines in files_dict.items()
+                if lines
+            ]
+            if rows:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO test_impact_map
+                        (test_node_id, covered_file, covered_lines_json, last_updated_sha)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+        self._conn.commit()
+
+    def prune_impact_map(self, valid_node_ids: set[str]) -> None:
+        existing = {
+            r[0]
+            for r in self._conn.execute(
+                "SELECT DISTINCT test_node_id FROM test_impact_map"
+            ).fetchall()
+        }
+        stale = existing - valid_node_ids
+        if stale:
+            self._conn.executemany(
+                "DELETE FROM test_impact_map WHERE test_node_id = ?",
+                [(nid,) for nid in stale],
+            )
+            self._conn.commit()
+
+    def tests_impacted_by_files(self, rel_files: Sequence[str]) -> set[str]:
+        files = sorted(set(rel_files))
+        if not files:
+            return set()
+        placeholders = ",".join("?" for _ in files)
+        query = (
+            "SELECT DISTINCT test_node_id FROM test_impact_map "
+            f"WHERE covered_file IN ({placeholders})"
+        )
+        rows = self._conn.execute(query, files).fetchall()
+        return {str(r[0]) for r in rows}
+
+    def covered_files_for_test_file(self, test_file: str) -> set[str]:
+        """Return all source files historically covered by any test node inside `test_file`."""
+        prefix = f"{test_file}::%"
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT covered_file
+            FROM test_impact_map
+            WHERE test_node_id = ? OR test_node_id LIKE ?
+            """,
+            (test_file, prefix),
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+
     def get_stats(self) -> dict:
         agg = self._conn.execute(
             """

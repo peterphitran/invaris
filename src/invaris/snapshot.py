@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import subprocess
 from collections.abc import Sequence
@@ -14,6 +15,14 @@ RUNTIME_IGNORE_GLOBS = (
     ".invaris/evidence.db",
     ".invaris/evidence.db-*",
     ".invaris/runs/**",
+    ".mypy_cache/**",
+    ".ruff_cache/**",
+    ".pytest_cache/**",
+    ".coverage",
+    ".coverage.*",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/*.pyo",
 )
 
 
@@ -219,3 +228,19 @@ def python_and_config_files(repo_root: Path, config_names: Sequence[str]) -> lis
         if rel.endswith((".py", ".pyi")) or rel in cfg_set or Path(rel).name in cfg_set:
             selected.append(rel)
     return selected
+
+
+def changed_line_numbers(change: FileChange) -> set[int]:
+    """Return 1-based line numbers added or modified in `change.working_content`."""
+    if change.working_content is None:
+        return set()
+    work_lines = change.working_content.splitlines()
+    if change.base_content is None:
+        return set(range(1, len(work_lines) + 1))
+    base_lines = change.base_content.splitlines()
+    changed: set[int] = set()
+    sm = difflib.SequenceMatcher(None, base_lines, work_lines)
+    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if tag in ("insert", "replace"):
+            changed.update(range(j1 + 1, j2 + 1))
+    return changed
