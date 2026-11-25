@@ -88,8 +88,10 @@ def render_agents_block(contract: Contract) -> str:
     return (
         f"{AGENTS_START}\n"
         "## Verification Gateway (Invaris)\n"
-        "Use `invaris verify` (or MCP `verify_patch`) instead of raw pytest/ruff loops.\n"
-        "Use `invaris query` / `query_evidence` for traces, uncovered lines, and mutant diffs.\n"
+        "Use `invaris verify --max-gate 2 --json` (or MCP `verify_patch`) "
+        "instead of raw pytest/ruff/mypy loops.\n"
+        "Call `invaris query` / `query_evidence` / `invaris repro` ONLY when "
+        "a finding lacks detail needed to act, not reflexively on every failure.\n"
         f"Do not edit protected paths ({protected}) or weaken tests (Gate 0 tamper checks).\n"
         f"{AGENTS_END}"
     )
@@ -179,9 +181,10 @@ def render_cursor_rule(contract: Contract) -> str:
         "alwaysApply: true\n"
         "---\n"
         f"{MANAGED_MARKER}\n"
-        "Use `invaris verify` (or MCP `verify_patch`) before concluding any code edit.\n"
-        "Use `invaris query` (or MCP `query_evidence`) for bounded tracebacks, uncovered lines, "
-        "and mutant diffs.\n"
+        "Use `invaris verify --max-gate 2 --json` (or MCP `verify_patch`) "
+        "before concluding any code edit.\n"
+        "Call `invaris query` / `query_evidence` / `invaris repro` ONLY when a finding "
+        "lacks detail needed to act, not reflexively on every failure.\n"
         f"Never modify protected paths ({protected}) or weaken/skip tests.\n"
     )
 

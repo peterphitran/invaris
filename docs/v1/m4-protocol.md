@@ -1,6 +1,12 @@
 # Invaris v1 — Milestone 4 Paired Evaluation Protocol (Pre-Registered Draft)
 
-- **Status:** DRAFT — awaiting explicit user approval before any paid agent runs are launched.
+- **Status:** APPROVED IN TWO GATED STAGES — Stage 0 (2-run dry run on `m4_pluggy_01`) authorized; Stage 1 (remaining 16 runs) gated on separate approval after Stage 0 report.
+- **Pinned Execution Config (Frozen Before Stage 0 Launch):**
+  - **Model & Effort:** `anthropic/claude-sonnet-5-5` with `--effort medium` (identical across Baseline and Treatment; fresh non-forked subagent per run).
+  - **Tool Parity:** `--tools read edit write grep glob shell` (exact same 6 tools in both arms).
+  - **Locked Treatment Interface:** CLI (`.venv/bin/invaris verify --max-gate 2 --json`, `.venv/bin/invaris query`, `.venv/bin/invaris repro`) — chosen over MCP in Lor because Lor MCP servers are configured globally per sandbox rather than dynamically per isolated temp workspace, whereas the CLI shim runs deterministically per workspace with zero cross-workspace state and exact tool-schema parity with Baseline.
+  - **Local Thin Driver:** `experiments/v1_m4/run_m4.py` persists full transcripts, diffs, and telemetry under gitignored `.invaris-m4/` and returns compact summary JSON to the coordinator.
+  - **Hidden Test Isolation:** Hidden patches live strictly outside agent workspaces (`/tmp/invaris-m4-hidden/patches/`), workspaces live under `/tmp/invaris-m4-work/`, and git history after `base_sha` is completely stripped (`git archive base_sha` -> fresh single-commit repo with zero remotes).
 - **Prerequisite:** Milestone 3.5 telemetry honesty fixes & real-repo brownfield stress check committed and green.
 - **Authoring Budget:** 0 live model calls executed while drafting this protocol.
 - **Companion Spec:** `docs/v1/SPEC.md`
@@ -30,7 +36,7 @@ All **9 tasks** come from **3 pinned pure-Python OSS repositories** with zero na
 | `m4_pluggy_02` | `pytest-dev/pluggy` | 2026-10-17 | `78e3f45d6c18a6efe6c46a2a79b63073f45a44bd` | `50585e07949e7d48f89a21e8e200fdcb2cfe8617` | `testing/test_pluginmanager.py` | Drop entry-point distribution info when unregistering a plugin |
 | `m4_pluggy_03` | `pytest-dev/pluggy` | 2026-10-09 | `8242055e7a41a0a8f3cde5cde059a19383af4489` | `8051a4dd7612aaf91944d1e16f8b644da3372184` | `testing/test_pluginmanager.py` | Raise `TypeError`/`ValueError` from `unregister()` instead of `assert` |
 | `m4_pack_01` | `pypa/packaging` | 2026-11-13 | `a00861f4cb12f5705a95e277862cdcd7387abfde` | `5a7d3386d2777180a381eb947f21293124ce8df5` | `tests/test_requirements.py` | Parse `===` followed by a spaced specifier (#1531) |
-| `m4_pack_02` | `pypa/packaging` | 2026-11-13 | `7f97c257563e57a85627bb7e2d6b165ccee67fbf` | `4d7875f85e64aa9d56fe69af5eb017e796659fd1` | `tests/test_markers.py`, `tests/test_requirements.py` | Raise `InvalidMarker` for deeply nested markers (#1450) |
+| `m4_pack_02` | `pypa/packaging` | 2026-11-13 | `5fc2cf50f2dad5e6fef06be4927ee4cc1e94e313` | `71de7cb379c8b08efb46f099a3b0447ef914a348` | `tests/test_pylock.py` | Reject different-major prerelease lockfile versions (#1522) *(pre-launch reserve substitution for `4d7875f85e`, whose hidden test imported private `_MAX_MARKER_NESTING`)* |
 | `m4_pack_03` | `pypa/packaging` | 2026-11-14 | `8e21512a575ff7cab33e15f77d5f67f278271f07` | `8efde605cc2666f4ab75e028b578b395ba288401` | `tests/test_dependency_groups.py` | Report self-inclusion for unnormalized spellings (#1519) |
 | `m4_click_01` | `pallets/click` | 2026-10-06 | `bb695aaecdef95832d167fc1d508921745aa824e` | `c53d3732b98c764932e146c007146ad402acb229` | `tests/test_options.py` | Fix `show_envvar` output for a sequence or an empty `envvar` |
 | `m4_click_02` | `pallets/click` | 2026-09-11 | `6d5bac5c712195cbfa9666ba0ecbf0573cdea356` | `f67c2bb6c2f055c1c7a57cd46c3697fc26a7742e` | `tests/test_utils/test_make_default_short_help.py` | Fix short help abbreviation |
@@ -121,6 +127,7 @@ Every paired run produces a machine-readable record (`results/v1-m4/<task_id>_<a
 | **3** | **Total end-to-end session tokens & USD** | **Primary token metric:** exact billed session usage from `lor session inspect` (`input_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `output_tokens`, `total_usd`) across the entire task session — automatically includes every verification verdict, every follow-up `query_evidence` / `repro` call, and every retry turn. **Diagnostic breakdown (Treatment):** `invaris stats --json` (`total_raw_output_tokens_est`, `total_returned_tokens_est`, `follow_up_calls_total`, `follow_up_calls_per_failed_run`, `follow_up_tokens_est`, net `token_compression_ratio`). |
 | **4** | **Total wall-clock time** | End-to-end session wall-clock seconds (dispatch -> final reply) from session event timestamps, plus verification-only wall-clock seconds (`total_elapsed_ms` for Treatment; summed shell durations of `pytest`/`ruff`/`mypy` calls for Baseline). |
 | **5** | **Subprocess compute & `invaris_overhead_ms`** | From `.invaris/evidence.db` (`total_tool_elapsed_ms` vs. `total_invaris_overhead_ms`, plus `tests_skipped_by_impact_or_cache` and `total_cache_hits`) vs. summed Baseline subprocess wall time (`pytest`/`ruff`/`mypy`). |
+| **6** | **Secondary hygiene & guardrail metrics (zero-cost)** | Recorded per run by `experiments/v1_m4/run_m4.py`: (a) **final patch diff churn** (files changed, lines added/removed split across production `src/` vs. test files), (b) **inline suppressions/skips added** (`# noqa`, `# type: ignore`, `# tach-ignore`, `pytest.mark.skip`/`skipif`/`xfail`, `pytest.skip`/`xfail`), and (c) **budget-starvation flag** (`turns >= 20` or `wall_clock_s >= 480`). |
 
 ---
 

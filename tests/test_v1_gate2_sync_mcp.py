@@ -340,8 +340,10 @@ def test_sync_git_hook_blocks_real_commit_and_sync_targets_are_idempotent(
     assert rc_chk == 0 and chk_res["in_sync"] is True
 
     # Drift detection: modify AGENTS.md fenced block -> `--check` exits 1 with status="drifted"
+    assert "ONLY when a finding lacks detail" in agents_txt
     (repo / "AGENTS.md").write_text(
-        agents_txt.replace("Use `invaris verify`", "Use raw pytest"), encoding="utf-8"
+        agents_txt.replace("Use `invaris verify --max-gate 2 --json`", "Use raw pytest"),
+        encoding="utf-8",
     )
     rc_drift, drift_res = _run_cli_json(["sync", "--repo", str(repo), "--check", "--json"], capsys)
     assert rc_drift == 1 and drift_res["in_sync"] is False
