@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from invaris.contract import matches_any_glob
-from invaris.verdict import estimate_tokens
 
 RUNTIME_IGNORE_GLOBS = (
     ".invaris/evidence.db",
@@ -117,14 +116,20 @@ def _read_working_file(path: Path) -> tuple[str | None, str | None]:
 def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
     """Pin `base_sha` and SHA-256 hashes of all modified and relevant untracked files."""
     root = repo_root.resolve()
-    top = _git(root, "rev-parse", "--show-toplevel", text=True)
-    if top.returncode != 0:
-        raise SnapshotError(f"{root} is not inside a Git repository: {top.stderr.strip()}")
-
-    rev = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}", text=True)
+    rev = _git(
+        root, "rev-parse", "--show-toplevel", "--verify", f"{base_ref}^{{commit}}", text=True
+    )
     if rev.returncode != 0:
-        raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {rev.stderr.strip()}")
-    base_sha = rev.stdout.strip()
+        err = rev.stderr.strip()
+        if "not a git repository" in err.lower():
+            raise SnapshotError(f"{root} is not inside a Git repository: {err}")
+        raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
+    rev_lines = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
+    if len(rev_lines) < 2:
+        raise SnapshotError(
+            f"cannot resolve base_ref {base_ref!r}: unexpected git rev-parse output"
+        )
+    base_sha = rev_lines[-1]
 
     # Tracked changes (staged + unstaged) relative to base_ref
     diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_ref, text=False)
@@ -174,14 +179,18 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         )
         cand.update(f"{st}\0{rel}\0{work_h or 'DELETED'}\n".encode())
 
-    # Capture diff size (bytes + same-unit token estimate) as telemetry context
-    diff_raw = _git(root, "diff", base_ref, text=False)
-    diff_bytes = len(diff_raw.stdout) if diff_raw.returncode == 0 else 0
-    diff_tokens_est = (
-        estimate_tokens(diff_raw.stdout.decode("utf-8", "replace"))
-        if diff_raw.returncode == 0 and diff_raw.stdout
-        else 0
-    )
+    # Estimate diff size directly from in-memory changes (avoids an extra `git diff` subprocess).
+    diff_bytes = 0
+    for ch in changes:
+        if ch.working_content is not None and ch.base_content is not None:
+            diff_bytes += abs(
+                len(ch.working_content.encode("utf-8")) - len(ch.base_content.encode("utf-8"))
+            )
+        elif ch.working_content is not None:
+            diff_bytes += len(ch.working_content.encode("utf-8"))
+        elif ch.base_content is not None:
+            diff_bytes += len(ch.base_content.encode("utf-8"))
+    diff_tokens_est = (diff_bytes + 3) // 4 if diff_bytes > 0 else 0
 
     return Snapshot(
         repo_root=root,
@@ -198,10 +207,8 @@ def list_repo_files(repo_root: Path) -> list[str]:
     """Return sorted POSIX relative paths of all existing tracked + non-ignored untracked files."""
     root = repo_root.resolve()
     paths: set[str] = set()
-    for args in (("ls-files", "-z"), ("ls-files", "--others", "--exclude-standard", "-z")):
-        res = _git(root, *args, text=False)
-        if res.returncode != 0:
-            continue
+    res = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", text=False)
+    if res.returncode == 0:
         for p_b in res.stdout.split(b"\x00"):
             if not p_b:
                 continue

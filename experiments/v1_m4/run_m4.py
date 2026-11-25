@@ -13,12 +13,14 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = REPO_ROOT / ".invaris-m4"
+M4_1_STATE_DIR = REPO_ROOT / ".invaris-m4" / "m4_1"
 HIDDEN_ROOT = Path("/tmp/invaris-m4-hidden")
 WORKSPACE_ROOT = Path("/tmp/invaris-m4-work")
 
@@ -691,17 +694,23 @@ def _cumulative_spent_usd(state: dict[str, Any]) -> float:
     return round(STAGE0_SPENT_USD + _stage1_spent_usd(state), 5)
 
 
-def cmd_launch(args: argparse.Namespace) -> int:
-    task_id = args.task
-    arm = args.arm
-    state = _load_state()
+def _launch_one(
+    task_id: str,
+    arm: str,
+    state: dict[str, Any],
+    *,
+    circuit_breaker_usd: float = CIRCUIT_BREAKER_USD,
+    hard_cap_usd: float = HARD_CAP_USD,
+    prior_spent_usd: float = STAGE0_SPENT_USD,
+    title_prefix: str = "M4-S1",
+) -> dict[str, Any]:
     if task_id not in state.get("tasks", {}):
         raise RuntimeError(f"Task {task_id} not prepared yet; run `prepare --task {task_id}` first")
-    cum_spent = _cumulative_spent_usd(state)
-    if cum_spent >= CIRCUIT_BREAKER_USD:
+    cum_spent = round(prior_spent_usd + _stage1_spent_usd(state), 5)
+    if cum_spent >= circuit_breaker_usd:
         raise RuntimeError(
-            f"Circuit breaker tripped: cumulative Stage 0+1 spend ${cum_spent:.4f} "
-            f">= ${CIRCUIT_BREAKER_USD:.2f} (hard cap ${HARD_CAP_USD:.2f})"
+            f"Circuit breaker tripped: cumulative spend ${cum_spent:.4f} "
+            f">= ${circuit_breaker_usd:.2f} (hard cap ${hard_cap_usd:.2f})"
         )
 
     tinfo = state["tasks"][task_id]
@@ -719,7 +728,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "--working-directory",
         ws,
         "--title",
-        f"M4-S1 {task_id} ({arm})",
+        f"{title_prefix} {task_id} ({arm})",
         "--task",
         f"@{prompt_file}",
     ]
@@ -753,22 +762,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "launched_at": datetime.now(UTC).isoformat(),
     }
     _save_state(state)
+    return {
+        "status": "launched",
+        "task_id": task_id,
+        "arm": arm,
+        "session_id": session_id,
+        "model": PINNED_MODEL,
+        "effort": PINNED_EFFORT,
+        "cumulative_spent_usd": cum_spent,
+        "circuit_breaker_usd": circuit_breaker_usd,
+    }
 
-    print(
-        json.dumps(
-            {
-                "status": "launched",
-                "task_id": task_id,
-                "arm": arm,
-                "session_id": session_id,
-                "model": PINNED_MODEL,
-                "effort": PINNED_EFFORT,
-                "cumulative_spent_usd": cum_spent,
-                "circuit_breaker_usd": CIRCUIT_BREAKER_USD,
-            },
-            indent=2,
-        )
-    )
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    state = _load_state()
+    info = _launch_one(args.task, args.arm, state)
+    print(json.dumps(info, indent=2))
     return 0
 
 
@@ -1283,8 +1292,13 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_summarize(args: argparse.Namespace) -> int:
-    state = _load_state()
+def _build_summary(
+    state: dict[str, Any],
+    *,
+    prior_spent_usd: float = STAGE0_SPENT_USD,
+    hard_cap_usd: float = HARD_CAP_USD,
+    circuit_breaker_usd: float = CIRCUIT_BREAKER_USD,
+) -> dict[str, Any]:
     per_task: list[dict[str, Any]] = []
     agg: dict[str, dict[str, Any]] = {}
     by_repo: dict[str, dict[str, Any]] = {}
@@ -1482,22 +1496,360 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             "treatment_overhead_pct_of_verif": overhead_pct_overall,
         },
         "spend": {
-            "stage0_subagent_usd": STAGE0_SPENT_USD,
-            "stage1_subagent_usd": _stage1_spent_usd(state),
-            "cumulative_subagent_usd": _cumulative_spent_usd(state),
-            "hard_cap_usd": HARD_CAP_USD,
-            "circuit_breaker_usd": CIRCUIT_BREAKER_USD,
+            "prior_subagent_usd": prior_spent_usd,
+            "batch_subagent_usd": _stage1_spent_usd(state),
+            "cumulative_subagent_usd": round(prior_spent_usd + _stage1_spent_usd(state), 5),
+            "hard_cap_usd": hard_cap_usd,
+            "circuit_breaker_usd": circuit_breaker_usd,
         },
         "per_task": per_task,
     }
     (STATE_DIR / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def cmd_summarize(args: argparse.Namespace) -> int:
+    state = _load_state()
+    summary = _build_summary(state)
     print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _is_session_running(session_id: str) -> bool | None:
+    """Return True/False from `lor session list`, or None if unavailable."""
+    parent_id = os.environ.get("LOR_SESSION_ID", "")
+    cmd = ["lor", "session", "list", "--json"]
+    if parent_id:
+        cmd.extend(["--parent-session-id", parent_id])
+    res = _run(cmd, check=False)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+        sessions = data.get("sessions", data) if isinstance(data, dict) else data
+        for s in sessions:
+            if (s.get("session_id") or s.get("id")) == session_id:
+                return bool(s.get("running"))
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    return None
+
+
+def _wait_for_session(session_id: str, *, timeout_s: float = MAX_WALL_S_CAP + 30.0) -> str:
+    """Wait for a subagent session to finish via `lor session watch --committed-only`."""
+    deadline = time.monotonic() + timeout_s
+    proc = subprocess.Popen(
+        ["lor", "session", "watch", "--session-id", session_id, "--committed-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    finish_reason = ""
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while time.monotonic() < deadline:
+            rem = max(0.2, min(5.0, deadline - time.monotonic()))
+            ready, _, _ = select.select([fd], [], [], rem)
+            if ready:
+                line = proc.stdout.readline()
+                if not line:
+                    # Stream closed — check running state
+                    running = _is_session_running(session_id)
+                    if running is False:
+                        return finish_reason or "stopped"
+                    break
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                inner = ev.get("event") or {}
+                fin = inner.get("finish")
+                if isinstance(fin, dict):
+                    reason = str(fin.get("reason") or "")
+                    if reason and reason != "FINISH_REASON_YIELDED":
+                        finish_reason = reason
+                        # Confirm no background tools keep the subagent running
+                        if _is_session_running(session_id) is False:
+                            return finish_reason
+                        time.sleep(1.0)
+                        if _is_session_running(session_id) is not True:
+                            return finish_reason
+            else:
+                # Periodic liveness check in case finish arrived before watch attached
+                if _is_session_running(session_id) is False:
+                    return finish_reason or "stopped"
+        # Timeout reached: stop runaway subagent cleanly so the batch never hangs
+        _run(["lor", "session", "stop", "--session-id", session_id], check=False)
+        return "timeout_stopped"
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:  # noqa: BLE001
+            proc.kill()
+
+
+def _compact_batch_table(
+    summary: dict[str, Any],
+    *,
+    state_dir: Path,
+    circuit_breaker_tripped: bool,
+    requested_tasks: list[str],
+) -> dict[str, Any]:
+    """Emit ONE compact JSON summary table suitable for a single coordinator read."""
+    rows = []
+    for item in summary.get("per_task", []):
+        b = item["baseline"]
+        t = item["treatment"]
+        inv = t.get("invaris") or {}
+        el = int(inv.get("total_elapsed_ms") or 0)
+        ov = int(inv.get("total_invaris_overhead_ms") or 0)
+        rows.append(
+            {
+                "task_id": item["task_id"],
+                "repo": item["repo"],
+                "baseline": {
+                    "hid_pass": b["hidden_acceptance_pass"],
+                    "reg": not b["existing_suite_pass"],
+                    "turns": b["turns"],
+                    "tokens": b["input_tokens"] + b["output_tokens"],
+                    "usd": b["billed_usd"],
+                    "wall_s": b["wall_clock_s"],
+                    "verif_ms": b["verif_shell_ms"],
+                    "suppr": b["suppressions_added_total"],
+                    "starved": b["budget_starved"],
+                },
+                "treatment": {
+                    "hid_pass": t["hidden_acceptance_pass"],
+                    "reg": not t["existing_suite_pass"],
+                    "turns": t["turns"],
+                    "tokens": t["input_tokens"] + t["output_tokens"],
+                    "usd": t["billed_usd"],
+                    "wall_s": t["wall_clock_s"],
+                    "invaris_verdicts": inv.get("verdicts", {}),
+                    "invaris_ms": el,
+                    "tool_ms": int(inv.get("total_tool_elapsed_ms") or 0),
+                    "overhead_ms": ov,
+                    "overhead_pct": round(ov / el * 100.0, 1) if el else 0.0,
+                    "tests_skipped": int(inv.get("tests_skipped") or 0),
+                    "follow_up_calls": int(inv.get("follow_up_calls_total") or 0),
+                    "follow_up_tokens": int(inv.get("follow_up_tokens_est") or 0),
+                    "suppr": t["suppressions_added_total"],
+                    "starved": t["budget_starved"],
+                },
+            }
+        )
+    agg_compact = {
+        arm: {k: v for k, v in vals.items() if k != "wall_clock_s_list"}
+        for arm, vals in summary.get("aggregate", {}).items()
+    }
+    return {
+        "status": "circuit_breaker_stopped" if circuit_breaker_tripped else "completed",
+        "state_dir": str(state_dir),
+        "requested_tasks": requested_tasks,
+        "completed_tasks": summary["completed_tasks"],
+        "circuit_breaker_tripped": circuit_breaker_tripped,
+        "paired_outcomes": summary["paired_outcomes"],
+        "comparisons": summary["comparisons"],
+        "by_repo": summary["by_repo"],
+        "spend": summary["spend"],
+        "aggregate": agg_compact,
+        "per_task_table": rows,
+        "summary_json_path": str(state_dir / "summary.json"),
+    }
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    global STATE_DIR  # noqa: PLW0603
+    target_dir = Path(args.state_dir).resolve() if args.state_dir else M4_1_STATE_DIR
+    STATE_DIR = target_dir
+
+    task_ids = ORDERED_TASK_IDS if args.run_all else list(args.tasks)
+    # Preserve deterministic protocol order
+    order_pos = {tid: i for i, tid in enumerate(ORDERED_TASK_IDS)}
+    task_ids = sorted(dict.fromkeys(task_ids), key=lambda tid: order_pos[tid])
+
+    cb_usd = float(args.circuit_breaker_usd)
+    cap_usd = float(args.hard_cap_usd)
+    prior_usd = float(args.prior_spent_usd)
+
+    if args.dry_run:
+        plan_rows = [
+            {
+                "task_id": tid,
+                "repo": TASKS[tid].repo_slug,
+                "arm_order": list(TASKS[tid].arm_order),
+            }
+            for tid in task_ids
+        ]
+        print(
+            json.dumps(
+                {
+                    "status": "dry_run",
+                    "state_dir": str(STATE_DIR),
+                    "model": PINNED_MODEL,
+                    "effort": PINNED_EFFORT,
+                    "treatment_interface": TREATMENT_INTERFACE,
+                    "tools": SUBAGENT_TOOLS,
+                    "prior_spent_usd": prior_usd,
+                    "circuit_breaker_usd": cb_usd,
+                    "hard_cap_usd": cap_usd,
+                    "task_count": len(plan_rows),
+                    "total_runs": len(plan_rows) * 2,
+                    "plan": plan_rows,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state = _load_state()
+    state["config"]["state_dir"] = str(STATE_DIR)
+    state["config"]["prior_spent_usd"] = prior_usd
+    state["config"]["circuit_breaker_usd"] = cb_usd
+    state["config"]["hard_cap_usd"] = cap_usd
+    _save_state(state)
+
+    circuit_breaker_tripped = False
+    for idx, tid in enumerate(task_ids, start=1):
+        state = _load_state()
+        cum_spent = round(prior_usd + _stage1_spent_usd(state), 5)
+        if cum_spent >= cb_usd:
+            print(
+                f"[m4-batch] circuit breaker reached before {tid}: "
+                f"${cum_spent:.4f} >= ${cb_usd:.2f}",
+                file=sys.stderr,
+                flush=True,
+            )
+            circuit_breaker_tripped = True
+            break
+
+        task = TASKS[tid]
+        if not args.skip_prepare or tid not in state.get("tasks", {}):
+            print(
+                f"[m4-batch] ({idx}/{len(task_ids)}) preparing {tid}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            _prepare_one(task, state)
+            _save_state(state)
+
+        for arm in task.arm_order:
+            state = _load_state()
+            info = _launch_one(
+                tid,
+                arm,
+                state,
+                circuit_breaker_usd=cb_usd,
+                hard_cap_usd=cap_usd,
+                prior_spent_usd=prior_usd,
+                title_prefix="M4.1",
+            )
+            sid = info["session_id"]
+            print(
+                f"[m4-batch] ({idx}/{len(task_ids)}) launched {tid}:{arm} ({sid}); waiting...",
+                file=sys.stderr,
+                flush=True,
+            )
+            reason = _wait_for_session(sid, timeout_s=MAX_WALL_S_CAP + 30.0)
+            print(
+                f"[m4-batch] ({idx}/{len(task_ids)}) finished {tid}:{arm} ({reason})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        # Evaluate completed pair without polluting stdout
+        print(
+            f"[m4-batch] ({idx}/{len(task_ids)}) evaluating {tid}...", file=sys.stderr, flush=True
+        )
+        eval_ns = argparse.Namespace(task=tid)
+        # Redirect evaluate stdout temporarily so batch mode emits ONE final compact JSON
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+            cmd_evaluate(eval_ns)
+        finally:
+            sys.stdout.close()
+            sys.stdout = orig_stdout
+
+        state = _load_state()
+        now_spent = round(prior_usd + _stage1_spent_usd(state), 5)
+        print(
+            f"[m4-batch] ({idx}/{len(task_ids)}) {tid} done; cumulative_usd=${now_spent:.4f}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    state = _load_state()
+    summary = _build_summary(
+        state,
+        prior_spent_usd=prior_usd,
+        hard_cap_usd=cap_usd,
+        circuit_breaker_usd=cb_usd,
+    )
+    compact_table = _compact_batch_table(
+        summary,
+        state_dir=STATE_DIR,
+        circuit_breaker_tripped=circuit_breaker_tripped,
+        requested_tasks=task_ids,
+    )
+    print(json.dumps(compact_table, indent=2))
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Invaris v1 Milestone 4 thin driver")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument(
+        "--run-all",
+        action="store_true",
+        help="Batch mode: sequentially run all 9 task pairs into .invaris-m4/m4_1/.",
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=ORDERED_TASK_IDS,
+        help="Batch mode: sequentially run the specified task IDs into .invaris-m4/m4_1/.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default="",
+        help="Override state/artifact directory (defaults to .invaris-m4/m4_1 in batch mode).",
+    )
+    parser.add_argument(
+        "--circuit-breaker-usd",
+        type=float,
+        default=CIRCUIT_BREAKER_USD,
+        help=(
+            f"Stop before launching next pair at or above this spend "
+            f"(default {CIRCUIT_BREAKER_USD})."
+        ),
+    )
+    parser.add_argument(
+        "--hard-cap-usd",
+        type=float,
+        default=HARD_CAP_USD,
+        help=f"Hard USD budget cap recorded in summary (default {HARD_CAP_USD}).",
+    )
+    parser.add_argument(
+        "--prior-spent-usd",
+        type=float,
+        default=0.0,
+        help="Prior subagent USD spend to include in circuit-breaker math (default 0.0 for M4.1).",
+    )
+    parser.add_argument(
+        "--skip-prepare",
+        action="store_true",
+        help="Reuse existing prepared workspaces in batch mode if already present in state.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Batch mode: print execution plan and exit without launching any subagents.",
+    )
+
+    sub = parser.add_subparsers(dest="cmd", required=False)
 
     p_prep = sub.add_parser("prepare")
     p_prep.add_argument("--task", choices=ORDERED_TASK_IDS)
@@ -1513,6 +1865,8 @@ def main() -> int:
     sub.add_parser("summarize")
 
     args = parser.parse_args()
+    if args.run_all or args.tasks:
+        return cmd_batch(args)
     if args.cmd == "prepare":
         if not args.all and not args.task:
             parser.error("prepare requires --task <id> or --all")
@@ -1523,6 +1877,9 @@ def main() -> int:
         return cmd_evaluate(args)
     if args.cmd == "summarize":
         return cmd_summarize(args)
+    parser.error(
+        "specify --run-all, --tasks <ids...>, or a subcommand (prepare/launch/evaluate/summarize)"
+    )
     return 1
 
 

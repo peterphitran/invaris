@@ -391,12 +391,14 @@ def verify_patch(
         ]
 
         gate0_pre_existing: list[tuple[Finding, str]] = []
+        shared_repo_files: list[str] | None = None
+        shared_import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
         if not halt_gate0:
-            # Precompute repo file hashes and import graph ONCE for all Gate 0 static checks.
+            # Precompute repo file hashes and import graph ONCE for all Gate 0/1/2 checks.
             all_cfg = {name for _, _, _, cnames in static_specs for name in cnames}
-            repo_files = list_repo_files(root)
+            shared_repo_files = list_repo_files(root)
             file_hashes: dict[str, str] = {}
-            for rel in repo_files:
+            for rel in shared_repo_files:
                 if rel.endswith((".py", ".pyi")) or rel in all_cfg or Path(rel).name in all_cfg:
                     file_hashes[rel] = sha256_file(root / rel) or "MISSING"
 
@@ -407,8 +409,8 @@ def verify_patch(
                 changed_set
                 & {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
             ):
-                _imp, importers_of = build_import_graph(root, repo_files)
-                typecheck_affected = _bfs(changed_py, importers_of) | changed_set
+                shared_import_graph = build_import_graph(root, shared_repo_files)
+                typecheck_affected = _bfs(changed_py, shared_import_graph[1]) | changed_set
 
             for check_id, cmd, adapter_fn, cfg_names in static_specs:
                 if cmd is None:
@@ -525,6 +527,10 @@ def verify_patch(
         g1_verdict = PASS
         should_run_gate1 = max_gate >= 1 and (gate0_verdict == PASS or all_gates)
         if should_run_gate1:
+            if shared_repo_files is None:
+                shared_repo_files = list_repo_files(root)
+            if shared_import_graph is None:
+                shared_import_graph = build_import_graph(root, shared_repo_files)
             stopped_at_gate = 1
             g1_result = run_gate1(
                 snapshot,
@@ -533,6 +539,8 @@ def verify_patch(
                 run_id,
                 no_cache=no_cache,
                 env=env,
+                repo_files=shared_repo_files,
+                import_graph=shared_import_graph,
             )
             g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
             gates["gate1_behavior_coverage"] = g1_result.summary_line(g1_verdict)
@@ -548,6 +556,10 @@ def verify_patch(
             (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
         )
         if should_run_gate2:
+            if shared_repo_files is None:
+                shared_repo_files = list_repo_files(root)
+            if shared_import_graph is None:
+                shared_import_graph = build_import_graph(root, shared_repo_files)
             g2_result = run_gate2(
                 snapshot,
                 contract,
@@ -556,6 +568,12 @@ def verify_patch(
                 target_paths=target_paths,
                 no_cache=no_cache,
                 env=env,
+                repo_files=shared_repo_files,
+                import_graph=shared_import_graph,
+                known_counts_by_file=(
+                    g1_result.collected_counts_by_file if g1_result is not None else None
+                ),
+                pytest_version=(g1_result.pytest_version if g1_result is not None else ""),
             )
             if g2_result.skipped:
                 gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)

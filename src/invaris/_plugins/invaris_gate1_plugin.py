@@ -5,6 +5,8 @@ Controlled by environment variables:
   - INVARIS_PYTEST_REPORT: path to write structured JSON session results.
   - INVARIS_COVERAGE_CONTEXT: when "1", switches coverage.py context to `item.nodeid` per test.
   - INVARIS_REPO_ROOT: repo root path for normalizing frame paths to repo-relative POSIX paths.
+  - INVARIS_NODEIDS_FILE: optional path to newline-delimited selectors (file paths, bare
+    class/function nodeids, or exact parametrized nodeids) filtered during collection.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from typing import Any
 
 _STATE: dict[str, Any] = {
     "collected": [],
+    "deselected_count": 0,
     "passed": [],
     "skipped": [],
     "failures": [],
@@ -141,7 +144,74 @@ def _extract_from_longrepr(longrepr: Any) -> dict[str, Any]:
     return {"exc_type": exc_type, "exc_message": exc_msg, "frames": frames}
 
 
-def pytest_collection_modifyitems(items: list[Any]) -> None:
+def _load_target_selectors(path_str: str) -> tuple[set[str], set[str], set[str]]:
+    """Parse `INVARIS_NODEIDS_FILE` into `(whole_files, exact_nodeids, bare_prefixes)`."""
+    whole_files: set[str] = set()
+    exact_nodeids: set[str] = set()
+    bare_prefixes: set[str] = set()
+    p = Path(path_str)
+    if not p.is_file():
+        return whole_files, exact_nodeids, bare_prefixes
+    for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        sel = raw_line.strip().replace("\\", "/")
+        if sel.startswith("./"):
+            sel = sel[2:]
+        if not sel:
+            continue
+        if "::" not in sel:
+            whole_files.add(sel)
+        else:
+            exact_nodeids.add(sel)
+            if "[" not in sel:
+                bare_prefixes.add(sel)
+    return whole_files, exact_nodeids, bare_prefixes
+
+
+def _matches_selector(
+    nodeid: str,
+    whole_files: set[str],
+    exact_nodeids: set[str],
+    bare_prefixes: set[str],
+) -> bool:
+    nid = nodeid.replace("\\", "/")
+    if nid.startswith("./"):
+        nid = nid[2:]
+    if nid in exact_nodeids:
+        return True
+    fpath = nid.split("::", 1)[0]
+    if fpath in whole_files:
+        return True
+    if not bare_prefixes:
+        return False
+    base_no_param = nid.split("[", 1)[0]
+    if base_no_param in bare_prefixes:
+        return True
+    # Support class/module prefixes like `tests/test_a.py::TestCls` matching `::TestCls::test_m[1]`.
+    parts = base_no_param.split("::")
+    prefix = parts[0]
+    for part in parts[1:-1]:
+        prefix = f"{prefix}::{part}"
+        if prefix in bare_prefixes:
+            return True
+    return False
+
+
+def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+    targets_file = os.environ.get("INVARIS_NODEIDS_FILE", "")
+    if targets_file:
+        whole_files, exact_nodeids, bare_prefixes = _load_target_selectors(targets_file)
+        if whole_files or exact_nodeids or bare_prefixes:
+            selected: list[Any] = []
+            deselected: list[Any] = []
+            for item in items:
+                if _matches_selector(str(item.nodeid), whole_files, exact_nodeids, bare_prefixes):
+                    selected.append(item)
+                else:
+                    deselected.append(item)
+            if deselected:
+                items[:] = selected
+                config.hook.pytest_deselected(items=deselected)
+            _STATE["deselected_count"] = len(deselected)
     _STATE["collected"] = [str(item.nodeid) for item in items]
 
 

@@ -31,6 +31,11 @@ from invaris.adapters.pytest_cov import (
 )
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
 from invaris.evidence_db import EvidenceDB
+from invaris.pytest_targets import (
+    PytestTargetPlan,
+    assert_safe_pytest_argv,
+    build_pytest_target_plan,
+)
 from invaris.snapshot import (
     FileChange,
     Snapshot,
@@ -49,6 +54,7 @@ from invaris.verdict import (
 )
 
 MUTATOR_VERSION = "invaris-mutator/1"
+PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
 
 _MIRROR_IGNORE_NAMES = frozenset(
     {
@@ -536,14 +542,19 @@ def _mirror_ignore(directory: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def _copy_repo_to_mirror(root: Path, mirror_root: Path) -> int:
+def _copy_repo_to_mirror(
+    root: Path,
+    mirror_root: Path,
+    *,
+    repo_files: Sequence[str] | None = None,
+) -> int:
     """Copy repo files to an isolated mirror, respecting `.gitignore` via `git ls-files`.
 
     Copying only tracked + non-ignored untracked files avoids duplicating gigabytes of
     gitignored build/data/results directories while preserving every source, config, and
     test file needed by pytest. Falls back to `shutil.copytree` outside Git repos.
     """
-    files = list_repo_files(root)
+    files = list(repo_files) if repo_files is not None else list_repo_files(root)
     if not files:
         shutil.copytree(root, mirror_root, ignore=_mirror_ignore)
         return sum(1 for p in mirror_root.rglob("*") if p.is_file())
@@ -574,17 +585,51 @@ def _copy_repo_to_mirror(root: Path, mirror_root: Path) -> int:
     return copied
 
 
-def _mirror_env(mirror_root: Path, base_env: Mapping[str, str] | None) -> dict[str, str]:
+def _mirror_env(
+    mirror_root: Path,
+    base_env: Mapping[str, str] | None,
+    *,
+    nodeids_file: Path | None = None,
+) -> dict[str, str]:
     env = dict(base_env) if base_env is not None else dict(os.environ)
     py_paths: list[str] = []
     if (mirror_root / "src").is_dir():
         py_paths.append(str(mirror_root / "src"))
     py_paths.append(str(mirror_root))
+    if nodeids_file is not None:
+        py_paths.append(str(PLUGIN_DIR))
     if env.get("PYTHONPATH"):
         py_paths.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("INVARIS_PYTEST_REPORT", None)
+    env["INVARIS_COVERAGE_CONTEXT"] = "0"
+    env["INVARIS_REPO_ROOT"] = str(mirror_root)
+    if nodeids_file is not None:
+        env["INVARIS_NODEIDS_FILE"] = str(nodeids_file)
+    else:
+        env.pop("INVARIS_NODEIDS_FILE", None)
     return env
+
+
+def _build_mirror_pytest_cmd(python_exe: str, plan: PytestTargetPlan) -> list[str]:
+    cmd = [
+        python_exe,
+        "-m",
+        "pytest",
+        "-x",
+        "-q",
+        "--no-header",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "no:tach",
+    ]
+    if plan.needs_plugin:
+        cmd.extend(["-p", "invaris_gate1_plugin"])
+    cmd.extend(plan.argv_targets)
+    assert_safe_pytest_argv(cmd)
+    return cmd
 
 
 def _load_uncovered_by_file(db: EvidenceDB, run_id: str) -> dict[str, set[int]]:
@@ -647,6 +692,10 @@ def run_gate2(
     target_paths: Sequence[str] | None = None,
     no_cache: bool = False,
     env: Mapping[str, str] | None = None,
+    repo_files: Sequence[str] | None = None,
+    import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
+    known_counts_by_file: Mapping[str, int] | None = None,
+    pytest_version: str = "",
 ) -> Gate2Result:
     """Run diff-scoped AST mutation on eligible changed hunks in an isolated working-tree copy."""
     t0 = time.monotonic()
@@ -684,66 +733,72 @@ def run_gate2(
         )
 
     # 2. Compute impacted tests & candidate mutants per eligible file
-    repo_files = list_repo_files(root)
-    repo_file_set = set(repo_files)
-    imports_of, importers_of = build_import_graph(root, repo_files)
+    repo_file_list = list(repo_files) if repo_files is not None else list_repo_files(root)
+    repo_file_set = set(repo_file_list)
+    imports_of, importers_of = (
+        import_graph if import_graph is not None else build_import_graph(root, repo_file_list)
+    )
     pytest_cfg_present = [f for f in PYTEST_CONFIG_FILES if f in repo_file_set]
     uncovered_by_file = _load_uncovered_by_file(db, run_id)
     python_exe = resolve_repo_python(root, contract)
 
-    # Probe pytest version once for cache keying
+    # Probe pytest version once for cache keying (reuse Gate 1 probe when already known)
     tool_ms_total = 0
-    ver_res = run_command(
-        [python_exe, "-c", "import pytest; print(pytest.__version__)"],
-        cwd=root,
-        timeout_s=5.0,
-        env=env,
-    )
-    tool_ms_total += ver_res.elapsed_ms
-    if ver_res.missing_binary or ver_res.timed_out or ver_res.returncode != 0:
-        err = ver_res.error or f"pytest unavailable in `{python_exe}`"
-        art_rel, art_bytes = db.write_artifact(run_id, "gate2.error.log", err + "\n")
-        art_toks = estimate_tokens(err + "\n")
-        return Gate2Result(
-            outcomes=[
-                CheckOutcome(
-                    check_id="gate2.mutation",
-                    gate=2,
-                    status=CHECK_INCONCLUSIVE,
-                    decisive=True,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
-                    tool_elapsed_ms=tool_ms_total,
-                    tool_version=MUTATOR_VERSION,
-                    reason=err[:160],
-                    findings=[
-                        Finding(
-                            gate=2,
-                            kind="tool_error",
-                            attribution="environment",
-                            location="",
-                            rule="tool_missing" if ver_res.missing_binary else "tool_error",
-                            summary=err[:240],
-                        )
-                    ],
-                    raw_bytes=art_bytes,
-                    raw_tokens_est=art_toks,
-                    artifact_path=art_rel,
-                )
-            ],
-            raw_bytes_suppressed=art_bytes,
-            raw_tokens_est=art_toks,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
-            tool_elapsed_ms=tool_ms_total,
+    if pytest_version:
+        tool_ver = f"{MUTATOR_VERSION}+pytest-{pytest_version}"
+    else:
+        ver_res = run_command(
+            [python_exe, "-c", "import pytest; print(pytest.__version__)"],
+            cwd=root,
+            timeout_s=5.0,
+            env=env,
         )
-    tool_ver = f"{MUTATOR_VERSION}+pytest-{ver_res.stdout.strip()}"
+        tool_ms_total += ver_res.elapsed_ms
+        if ver_res.missing_binary or ver_res.timed_out or ver_res.returncode != 0:
+            err = ver_res.error or f"pytest unavailable in `{python_exe}`"
+            art_rel, art_bytes = db.write_artifact(run_id, "gate2.error.log", err + "\n")
+            art_toks = estimate_tokens(err + "\n")
+            return Gate2Result(
+                outcomes=[
+                    CheckOutcome(
+                        check_id="gate2.mutation",
+                        gate=2,
+                        status=CHECK_INCONCLUSIVE,
+                        decisive=True,
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        tool_elapsed_ms=tool_ms_total,
+                        tool_version=MUTATOR_VERSION,
+                        reason=err[:160],
+                        findings=[
+                            Finding(
+                                gate=2,
+                                kind="tool_error",
+                                attribution="environment",
+                                location="",
+                                rule="tool_missing" if ver_res.missing_binary else "tool_error",
+                                summary=err[:240],
+                            )
+                        ],
+                        raw_bytes=art_bytes,
+                        raw_tokens_est=art_toks,
+                        artifact_path=art_rel,
+                    )
+                ],
+                raw_bytes_suppressed=art_bytes,
+                raw_tokens_est=art_toks,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms_total,
+            )
+        tool_ver = f"{MUTATOR_VERSION}+pytest-{ver_res.stdout.strip()}"
 
-    plan: list[tuple[FileChange, str, bool, list[str], list[MutantSpec], str]] = []
+    plan: list[tuple[FileChange, str, bool, list[str], bool, list[MutantSpec], str]] = []
     for ch, tier, blocking in eligible:
         changed_l = changed_line_numbers(ch)
         affected = _bfs([ch.path], importers_of)
         from_map = db.tests_impacted_by_files(sorted(affected))
         # Filter map entries to existing test files; fall back to AST-imported test files.
         impacted_nodes = sorted(nid for nid in from_map if nid.split("::", 1)[0] in repo_file_set)
+        from_ast_fallback = False
         if not impacted_nodes:
             impacted_nodes = sorted(
                 f
@@ -751,6 +806,7 @@ def run_gate2(
                 if f in repo_file_set
                 and matches_any_glob(f, contract.integrity.protected_test_globs)
             )
+            from_ast_fallback = True
         # Skip uncovered lines ONLY when impacted tests exist (otherwise unexecuted high-risk
         # files still generate mutants so they cannot false-PASS!).
         uncov = uncovered_by_file.get(ch.path, set()) if impacted_nodes else set()
@@ -776,7 +832,7 @@ def run_gate2(
                 *impacted_nodes,
             ],
         )
-        plan.append((ch, tier, blocking, impacted_nodes, muts, chash))
+        plan.append((ch, tier, blocking, impacted_nodes, from_ast_fallback, muts, chash))
 
     if not plan:
         reason = (
@@ -801,12 +857,12 @@ def run_gate2(
     gaps: list[str] = []
     all_mutant_records: list[dict] = []
     blocking_findings: list[Finding] = []
-    uncached_plan: list[tuple[FileChange, str, bool, list[str], list[MutantSpec], str]] = []
+    uncached_plan: list[tuple[FileChange, str, bool, list[str], bool, list[MutantSpec], str]] = []
     raw_bytes_total = 0
     raw_tokens_total = 0
 
     for item in plan:
-        ch, tier, blocking, impacted_nodes, muts, chash = item
+        ch, tier, blocking, impacted_nodes, _from_ast, muts, chash = item
         hit = None if no_cache else db.lookup_cache(f"gate2.mutation:{ch.path}", chash, tool_ver)
         if hit is not None:
             cached_files += 1
@@ -837,39 +893,36 @@ def run_gate2(
     baseline_inconclusive: CheckOutcome | None = None
     max_muts = contract.budgets.max_mutants_per_run
     evaluated_so_far = 0
-    total_candidates = sum(len(x[4]) for x in uncached_plan)
+    total_candidates = sum(len(x[5]) for x in uncached_plan)
     raw_log_lines: list[str] = []
 
     if uncached_plan:
         tmp_parent = Path(tempfile.mkdtemp(prefix="invaris-mut-"))
         mirror_root = tmp_parent / "repo"
         try:
-            _copy_repo_to_mirror(root, mirror_root)
-            menv = _mirror_env(mirror_root, env)
+            _copy_repo_to_mirror(root, mirror_root, repo_files=repo_file_list)
 
             # Baseline check inside isolated copy across all impacted tests (never mutate if broken)
-            all_impacted = sorted({n for _, _, _, nodes, _, _ in uncached_plan for n in nodes})
+            all_impacted = sorted({n for _, _, _, nodes, _, _, _ in uncached_plan for n in nodes})
+            all_from_ast = all(fa for _, _, _, _, fa, _, _ in uncached_plan)
             baseline_s = 1.0
             if all_impacted:
                 rem = max(2.0, deadline - time.monotonic())
+                b_plan = build_pytest_target_plan(
+                    all_impacted,
+                    tmp_parent,
+                    known_counts_by_file=known_counts_by_file,
+                    from_file_level_ast=all_from_ast,
+                    tag="gate2_baseline",
+                )
+                b_env = _mirror_env(mirror_root, env, nodeids_file=b_plan.nodeids_file)
+                b_cmd = _build_mirror_pytest_cmd(python_exe, b_plan)
                 b_t0 = time.monotonic()
                 b_res = run_command(
-                    [
-                        python_exe,
-                        "-m",
-                        "pytest",
-                        "-x",
-                        "-q",
-                        "--no-header",
-                        "-p",
-                        "no:cacheprovider",
-                        "-p",
-                        "no:tach",
-                        *all_impacted,
-                    ],
+                    b_cmd,
                     cwd=mirror_root,
                     timeout_s=rem,
-                    env=menv,
+                    env=b_env,
                 )
                 tool_ms_total += b_res.elapsed_ms
                 baseline_s = max(0.1, time.monotonic() - b_t0)
@@ -909,7 +962,15 @@ def run_gate2(
                     else max(5.0, 3.0 * baseline_s)
                 )
 
-                for ch, tier, blocking, impacted_nodes, muts, chash in uncached_plan:
+                for file_idx, (
+                    ch,
+                    tier,
+                    blocking,
+                    impacted_nodes,
+                    from_ast_fallback,
+                    muts,
+                    chash,
+                ) in enumerate(uncached_plan):
                     file_records: list[dict] = []
                     file_gaps: list[str] = []
                     f_killed = 0
@@ -977,6 +1038,15 @@ def run_gate2(
 
                     target_mirror_file = mirror_root / ch.path
                     orig_bytes = target_mirror_file.read_bytes()
+                    m_plan = build_pytest_target_plan(
+                        impacted_nodes,
+                        tmp_parent,
+                        known_counts_by_file=known_counts_by_file,
+                        from_file_level_ast=from_ast_fallback,
+                        tag=f"gate2_f{file_idx}",
+                    )
+                    m_env = _mirror_env(mirror_root, env, nodeids_file=m_plan.nodeids_file)
+                    m_cmd = _build_mirror_pytest_cmd(python_exe, m_plan)
 
                     for m in muts:
                         if evaluated_so_far >= max_muts:
@@ -994,22 +1064,10 @@ def run_gate2(
                         try:
                             target_mirror_file.write_text(m.mutated_source, encoding="utf-8")
                             m_res = run_command(
-                                [
-                                    python_exe,
-                                    "-m",
-                                    "pytest",
-                                    "-x",
-                                    "-q",
-                                    "--no-header",
-                                    "-p",
-                                    "no:cacheprovider",
-                                    "-p",
-                                    "no:tach",
-                                    *impacted_nodes,
-                                ],
+                                m_cmd,
                                 cwd=mirror_root,
                                 timeout_s=step_timeout,
-                                env=menv,
+                                env=m_env,
                             )
                         finally:
                             target_mirror_file.write_bytes(orig_bytes)

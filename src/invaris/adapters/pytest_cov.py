@@ -17,6 +17,7 @@ from invaris.contract import Contract, matches_any_glob, resolve_repo_python
 from invaris.dedup import TestFailure, deduplicate_failures
 from invaris.evidence_db import EvidenceDB
 from invaris.head_baseline import attribute_failures
+from invaris.pytest_targets import assert_safe_pytest_argv, build_pytest_target_plan
 from invaris.snapshot import (
     FileChange,
     Snapshot,
@@ -53,6 +54,8 @@ class Gate1Result:
     elapsed_ms: int = 0
     tool_elapsed_ms: int = 0
     findings_details_path: str = ""
+    collected_counts_by_file: dict[str, int] = field(default_factory=dict)
+    pytest_version: str = ""
 
     @property
     def tests_skipped_by_impact_or_cache(self) -> int:
@@ -222,6 +225,7 @@ def _pytest_env(
     *,
     coverage_context: bool,
     base_env: Mapping[str, str] | None,
+    nodeids_file: Path | None = None,
 ) -> dict[str, str]:
     env = dict(base_env) if base_env is not None else dict(os.environ)
     py_paths: list[str] = []
@@ -237,6 +241,10 @@ def _pytest_env(
     env["INVARIS_COVERAGE_CONTEXT"] = "1" if coverage_context else "0"
     env["INVARIS_REPO_ROOT"] = str(repo_root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if nodeids_file is not None:
+        env["INVARIS_NODEIDS_FILE"] = str(nodeids_file)
+    else:
+        env.pop("INVARIS_NODEIDS_FILE", None)
     return env
 
 
@@ -451,6 +459,8 @@ def run_gate1(
     *,
     no_cache: bool = False,
     env: Mapping[str, str] | None = None,
+    repo_files: Sequence[str] | None = None,
+    import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
 ) -> Gate1Result:
     """Execute Gate 1 (impact selection, pytest+coverage, dedup, HEAD attribution, diff cov)."""
     t0 = time.monotonic()
@@ -488,9 +498,11 @@ def run_gate1(
             gap=err_msg,
         )
 
-    repo_files = list_repo_files(root)
-    repo_file_set = set(repo_files)
-    imports_of, importers_of = build_import_graph(root, repo_files)
+    repo_file_list = list(repo_files) if repo_files is not None else list_repo_files(root)
+    repo_file_set = set(repo_file_list)
+    imports_of, importers_of = (
+        import_graph if import_graph is not None else build_import_graph(root, repo_file_list)
+    )
     pytest_cfg_present = [f for f in PYTEST_CONFIG_FILES if f in repo_file_set]
     extra_args = _extra_pytest_args(contract.tools.test)
 
@@ -514,6 +526,7 @@ def run_gate1(
             "-p",
             "no:tach",
         ]
+        assert_safe_pytest_argv(col_cmd)
         col_res = run_command(col_cmd, cwd=root, timeout_s=col_remaining, env=col_env)
         tool_ms_total += col_res.elapsed_ms
         col_text = col_res.combined_output or "(empty)\n"
@@ -585,6 +598,7 @@ def run_gate1(
 
         warm = db.has_impact_map()
         seeding_run = False
+        from_file_level_ast = False
         collected_set = set(collected_nodeids)
 
         if not warm:
@@ -607,6 +621,7 @@ def run_gate1(
                     selected_nodes = collected_nodeids[: contract.budgets.cold_start_max_tests]
                 else:
                     selected_nodes = sorted(selected_set)
+                    from_file_level_ast = True
                 seeding_run = True
         else:
             db.prune_impact_map(collected_set)
@@ -727,7 +742,21 @@ def run_gate1(
             run_report_json = tmp_dir / "run.json"
             source_arg = "src" if (root / "src").is_dir() else "."
             omit_arg = "*/.venv/*,*/venv/*,*/.invaris/*,*/site-packages/*,*/dist-packages/*"
-            run_env = _pytest_env(root, run_report_json, coverage_context=True, base_env=env)
+            known_counts = {tf: len(ns) for tf, ns in nodes_by_file.items()}
+            target_plan = build_pytest_target_plan(
+                nodes_to_run,
+                tmp_dir,
+                known_counts_by_file=known_counts,
+                from_file_level_ast=from_file_level_ast,
+                tag="gate1",
+            )
+            run_env = _pytest_env(
+                root,
+                run_report_json,
+                coverage_context=True,
+                base_env=env,
+                nodeids_file=target_plan.nodeids_file,
+            )
             run_cmd = [
                 python_exe,
                 "-m",
@@ -748,8 +777,9 @@ def run_gate1(
                 "no:tach",
                 "--no-header",
                 *extra_args,
-                *nodes_to_run,
+                *target_plan.argv_targets,
             ]
+            assert_safe_pytest_argv(run_cmd)
             run_res = run_command(run_cmd, cwd=root, timeout_s=run_remaining, env=run_env)
             tool_ms_total += run_res.elapsed_ms
             pytest_text = run_res.combined_output or "(empty)\n"
@@ -1117,6 +1147,7 @@ def run_gate1(
                 )
             )
 
+        pytest_ver_only = tool_ver.split("+", 1)[0].removeprefix("pytest-")
         return Gate1Result(
             outcomes=outcomes,
             pre_existing_findings=pre_existing_findings,
@@ -1132,4 +1163,6 @@ def run_gate1(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             tool_elapsed_ms=tool_ms_total,
             findings_details_path=findings_details_path,
+            collected_counts_by_file={tf: len(ns) for tf, ns in nodes_by_file.items()},
+            pytest_version=pytest_ver_only,
         )
