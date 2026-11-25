@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -12,6 +13,18 @@ from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding
 
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
+VALID_QUERY_TYPES = (
+    "list_runs",
+    "finding_detail",
+    "uncovered_lines",
+    "mutant_diff",
+    "raw_log_slice",
+)
+
+
+class EvidenceQueryError(ValueError):
+    """Raised on invalid or unsafe read-only evidence queries."""
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -24,7 +37,8 @@ CREATE TABLE IF NOT EXISTS runs (
     elapsed_ms INTEGER NOT NULL,
     raw_bytes_suppressed INTEGER NOT NULL,
     returned_tokens_est INTEGER NOT NULL,
-    cache_hits INTEGER NOT NULL DEFAULT 0
+    cache_hits INTEGER NOT NULL DEFAULT 0,
+    tests_skipped INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS check_cache (
@@ -83,6 +97,11 @@ class EvidenceDB:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "tests_skipped" not in cols:
+            self._conn.execute(
+                "ALTER TABLE runs ADD COLUMN tests_skipped INTEGER NOT NULL DEFAULT 0"
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -177,13 +196,15 @@ class EvidenceDB:
         raw_bytes_suppressed: int,
         returned_tokens_est: int,
         cache_hits: int,
+        tests_skipped: int = 0,
     ) -> None:
         self._conn.execute(
             """
             INSERT OR REPLACE INTO runs
                 (run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
-                 elapsed_ms, raw_bytes_suppressed, returned_tokens_est, cache_hits)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 elapsed_ms, raw_bytes_suppressed, returned_tokens_est, cache_hits,
+                 tests_skipped)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -196,6 +217,7 @@ class EvidenceDB:
                 raw_bytes_suppressed,
                 returned_tokens_est,
                 cache_hits,
+                tests_skipped,
             ),
         )
         self._conn.commit()
@@ -328,6 +350,7 @@ class EvidenceDB:
                 COALESCE(SUM(raw_bytes_suppressed), 0) AS total_raw_bytes_suppressed,
                 COALESCE(SUM(returned_tokens_est), 0) AS total_returned_tokens_est,
                 COALESCE(SUM(cache_hits), 0) AS total_cache_hits,
+                COALESCE(SUM(tests_skipped), 0) AS total_tests_skipped,
                 COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms
             FROM runs
             """
@@ -358,7 +381,7 @@ class EvidenceDB:
             for r in self._conn.execute(
                 """
                 SELECT run_id, timestamp, verdict, stopped_at_gate, elapsed_ms,
-                       raw_bytes_suppressed, returned_tokens_est, cache_hits
+                       raw_bytes_suppressed, returned_tokens_est, cache_hits, tests_skipped
                 FROM runs
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT 5
@@ -375,6 +398,7 @@ class EvidenceDB:
             "verdicts": verdicts,
             "cache_entries": int(cache_entries),
             "total_cache_hits": int(agg["total_cache_hits"]),
+            "tests_skipped_by_impact_or_cache": int(agg["total_tests_skipped"]),
             "total_raw_bytes_suppressed": raw_bytes,
             "total_returned_tokens_est": returned_tokens,
             "estimated_tokens_saved": max(0, (raw_bytes // 4) - returned_tokens),
@@ -384,3 +408,209 @@ class EvidenceDB:
             "findings_by_kind": by_kind,
             "recent_runs": recent,
         }
+
+    # --- Bounded read-only Code-Mode `query_evidence` operations ---
+
+    def _safe_run_artifact(self, run_id: str, artifact: str) -> Path:
+        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            raise EvidenceQueryError(f"invalid run_id {run_id!r}")
+        if not artifact or "/" in artifact or "\\" in artifact or ".." in artifact:
+            raise EvidenceQueryError(f"invalid artifact name {artifact!r}")
+        base = (self.runs_dir / run_id).resolve()
+        target = (base / artifact).resolve()
+        if not target.is_relative_to(base):
+            raise EvidenceQueryError("artifact path escapes run directory")
+        return target
+
+    def query(
+        self,
+        query_type: str,
+        *,
+        run_id: str | None = None,
+        finding_id: str | None = None,
+        mutant_id: str | None = None,
+        file_path: str | None = None,
+        artifact: str | None = None,
+        start_line: int = 1,
+        end_line: int = 80,
+        pattern: str | None = None,
+        limit: int = 10,
+        max_chars: int = 2000,
+    ) -> dict:
+        if query_type not in VALID_QUERY_TYPES:
+            raise EvidenceQueryError(
+                f"unknown query_type {query_type!r}; expected one of {VALID_QUERY_TYPES}"
+            )
+        capped_chars = max(100, min(int(max_chars), 8000))
+
+        if query_type == "list_runs":
+            lim = max(1, min(int(limit), 50))
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT run_id, timestamp, base_sha, verdict, stopped_at_gate, elapsed_ms,
+                           raw_bytes_suppressed, returned_tokens_est, cache_hits, tests_skipped
+                    FROM runs
+                    ORDER BY timestamp DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                )
+            ]
+            return {"query_type": query_type, "count": len(rows), "runs": rows}
+
+        if not run_id:
+            raise EvidenceQueryError(f"query_type {query_type!r} requires `run_id`")
+
+        if query_type == "finding_detail":
+            if not finding_id:
+                raise EvidenceQueryError("finding_detail requires `finding_id`")
+            row = self.get_finding(run_id, finding_id)
+            if row is None:
+                raise EvidenceQueryError(f"finding {finding_id!r} not found in run {run_id!r}")
+            details_text = ""
+            extra: dict = {}
+            dpath = self.repo_root / row["details_path"] if row["details_path"] else None
+            if dpath is not None and dpath.is_file():
+                raw = dpath.read_text(encoding="utf-8", errors="replace")
+                if dpath.suffix == ".json":
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, list):
+                            for rec in parsed:
+                                if isinstance(rec, dict) and (
+                                    rec.get("root_cause_hash") == row["root_cause_hash"]
+                                    or rec.get("finding_id") == finding_id
+                                ):
+                                    extra = {
+                                        k: v
+                                        for k, v in rec.items()
+                                        if k not in ("longrepr_sample", "unified_diff")
+                                    }
+                                    details_text = str(
+                                        rec.get("longrepr_sample")
+                                        or rec.get("unified_diff")
+                                        or json.dumps(rec, indent=2)
+                                    )
+                                    break
+                    except json.JSONDecodeError:
+                        details_text = raw
+                if not details_text:
+                    details_text = raw
+            truncated = len(details_text) > capped_chars
+            return {
+                "query_type": query_type,
+                "finding": row,
+                "metadata": extra,
+                "details": details_text[:capped_chars],
+                "truncated": truncated,
+            }
+
+        if query_type == "uncovered_lines":
+            dc_path = self._safe_run_artifact(run_id, "gate1.diff_coverage.json")
+            if not dc_path.is_file():
+                return {
+                    "query_type": query_type,
+                    "run_id": run_id,
+                    "files": [],
+                    "note": "no diff coverage artifact recorded for this run",
+                }
+            records = json.loads(dc_path.read_text(encoding="utf-8"))
+            if file_path:
+                norm = file_path.replace("\\", "/").lstrip("./")
+                records = [r for r in records if r.get("file") == norm]
+            return {"query_type": query_type, "run_id": run_id, "files": records}
+
+        if query_type == "mutant_diff":
+            mpath = self._safe_run_artifact(run_id, "gate2.mutants.json")
+            if not mpath.is_file():
+                raise EvidenceQueryError(f"no Gate 2 mutant artifact for run {run_id!r}")
+            records = json.loads(mpath.read_text(encoding="utf-8"))
+            rc_hash = None
+            if finding_id:
+                row = self.get_finding(run_id, finding_id)
+                if row is None:
+                    raise EvidenceQueryError(f"finding {finding_id!r} not found in run {run_id!r}")
+                rc_hash = row["root_cause_hash"]
+            matched = None
+            for rec in records:
+                if mutant_id and rec.get("mutant_id") == mutant_id:
+                    matched = rec
+                    break
+                if finding_id and (
+                    rec.get("finding_id") == finding_id
+                    or (rc_hash and rec.get("root_cause_hash") == rc_hash)
+                ):
+                    matched = rec
+                    break
+            if matched is None:
+                raise EvidenceQueryError(
+                    f"no matching mutant for finding_id={finding_id!r}, mutant_id={mutant_id!r}"
+                )
+            diff_text = str(matched.get("unified_diff") or "")
+            return {
+                "query_type": query_type,
+                "run_id": run_id,
+                "finding_id": finding_id or matched.get("finding_id", ""),
+                "mutant_id": matched.get("mutant_id", ""),
+                "file_path": matched.get("file_path", ""),
+                "line_no": matched.get("line_no"),
+                "operator": matched.get("operator", ""),
+                "status": matched.get("status", ""),
+                "original_snippet": matched.get("original_snippet", ""),
+                "mutated_snippet": matched.get("mutated_snippet", ""),
+                "impacted_tests": matched.get("impacted_tests", []),
+                "unified_diff": diff_text[:capped_chars],
+                "truncated": len(diff_text) > capped_chars,
+            }
+
+        # query_type == "raw_log_slice"
+        if not artifact:
+            raise EvidenceQueryError("raw_log_slice requires `artifact` (e.g. 'gate1.pytest.log')")
+        art_path = self._safe_run_artifact(run_id, artifact)
+        if not art_path.is_file():
+            avail = (
+                sorted(p.name for p in (self.runs_dir / run_id).iterdir() if p.is_file())
+                if (self.runs_dir / run_id).is_dir()
+                else []
+            )
+            raise EvidenceQueryError(
+                f"artifact {artifact!r} not found in {run_id!r}; available: {avail}"
+            )
+        all_lines = art_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        total_lines = len(all_lines)
+        if pattern:
+            try:
+                rx = re.compile(pattern)
+            except re.error as exc:
+                raise EvidenceQueryError(f"invalid regex pattern: {exc}") from exc
+            selected = [
+                f"{idx}: {ln}" for idx, ln in enumerate(all_lines, start=1) if rx.search(ln)
+            ][:200]
+        else:
+            s = max(1, int(start_line))
+            e = min(total_lines, max(s, min(int(end_line), s + 199)))
+            selected = [f"{idx}: {all_lines[idx - 1]}" for idx in range(s, e + 1)]
+        joined = "\n".join(selected)
+        truncated = len(joined) > capped_chars
+        return {
+            "query_type": query_type,
+            "run_id": run_id,
+            "artifact": artifact,
+            "total_lines": total_lines,
+            "returned_lines": len(selected),
+            "content": joined[:capped_chars],
+            "truncated": truncated,
+        }
+
+
+def query_evidence(repo_root: Path, query_type: str, **kwargs: object) -> dict:
+    """Read-only entrypoint for CLI (`invaris query`) and MCP (`query_evidence`)."""
+    root = repo_root.resolve()
+    if not (root / DB_REL_PATH).is_file():
+        if query_type == "list_runs":
+            return {"query_type": "list_runs", "count": 0, "runs": []}
+        raise EvidenceQueryError(f"no evidence database at {root / DB_REL_PATH}")
+    with EvidenceDB(root) as db:
+        return db.query(query_type, **kwargs)  # type: ignore[arg-type]

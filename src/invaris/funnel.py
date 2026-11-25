@@ -1,4 +1,4 @@
-"""Fail-fast verification funnel orchestrator (Gate 0 static/tamper -> Gate 1 impact/coverage)."""
+"""Fail-fast verification funnel orchestrator (Gate 0 static/tamper -> Gate 1 -> Gate 2)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from invaris.adapters.typecheck import run_typecheck
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence_db import EvidenceDB
 from invaris.integrity import INTEGRITY_CHECK_ID, INTEGRITY_VERSION, check_integrity
+from invaris.mutator import Gate2Result, run_gate2
 from invaris.snapshot import (
     Snapshot,
     SnapshotError,
@@ -187,7 +188,8 @@ def verify_patch(
     repo_root: Path,
     *,
     base_ref: str = "HEAD",
-    max_gate: int = 1,
+    max_gate: int = 2,
+    target_paths: Sequence[str] | None = None,
     allow_protected_edits: bool = False,
     all_gates: bool = False,
     no_cache: bool = False,
@@ -403,6 +405,7 @@ def verify_patch(
         g1_result: Gate1Result | None = None
 
         # --- Gate 1: Impact-selected pytest, diff branch coverage, dedup, HEAD attribution ---
+        g1_verdict = PASS
         should_run_gate1 = max_gate >= 1 and (gate0_verdict == PASS or all_gates)
         if should_run_gate1:
             stopped_at_gate = 1
@@ -421,13 +424,32 @@ def verify_patch(
             gaps.extend(g1_result.gaps)
             raw_bytes_suppressed += g1_result.raw_bytes_suppressed
 
-        verdict, _reason = aggregate_verdict(all_outcomes)
-
-        if max_gate > 1 and verdict == PASS:
-            gaps.append(
-                f"Requested max_gate={max_gate}, but Gate 2 (diff-scoped mutation) is scheduled "
-                "for Milestone 3."
+        # --- Gate 2: Diff-scoped AST mutation on eligible high/medium changed hunks ---
+        g2_result: Gate2Result | None = None
+        should_run_gate2 = max_gate >= 2 and (
+            (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
+        )
+        if should_run_gate2:
+            g2_result = run_gate2(
+                snapshot,
+                contract,
+                db,
+                run_id,
+                target_paths=target_paths,
+                no_cache=no_cache,
+                env=env,
             )
+            if g2_result.skipped:
+                gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)
+            else:
+                stopped_at_gate = 2
+                g2_verdict, _g2_reason = aggregate_verdict(g2_result.outcomes)
+                gates["gate2_diff_mutation"] = g2_result.summary_line(g2_verdict)
+                all_outcomes.extend(g2_result.outcomes)
+                gaps.extend(g2_result.gaps)
+                raw_bytes_suppressed += g2_result.raw_bytes_suppressed
+
+        verdict, _reason = aggregate_verdict(all_outcomes)
 
         # Assign sequential finding IDs and reproducer commands; persist all to SQLite.
         all_findings: list[tuple[Finding, str]] = []
@@ -457,7 +479,11 @@ def verify_patch(
             f.to_compact_dict() for f, _ in pre_existing_records[:MAX_INLINE_FINDINGS]
         ]
 
-        cache_hits = gate0_cache_hits + (g1_result.cache_hits if g1_result is not None else 0)
+        cache_hits = (
+            gate0_cache_hits
+            + (g1_result.cache_hits if g1_result is not None else 0)
+            + (g2_result.cache_hits if g2_result is not None else 0)
+        )
         tests_skipped = g1_result.tests_skipped_by_impact_or_cache if g1_result is not None else 0
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
 
@@ -494,6 +520,7 @@ def verify_patch(
             raw_bytes_suppressed=raw_bytes_suppressed,
             returned_tokens_est=toks,
             cache_hits=cache_hits,
+            tests_skipped=tests_skipped,
         )
         db.record_findings(run_id, [*all_findings, *pre_existing_records])
 

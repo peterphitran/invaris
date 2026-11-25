@@ -92,6 +92,13 @@ class Gate1Config:
 
 
 @dataclass(frozen=True)
+class Gate2Config:
+    mutate_medium: bool = False
+    strict_medium_mutation: bool = False
+    per_mutant_timeout_s: float | None = None
+
+
+@dataclass(frozen=True)
 class IntegrityConfig:
     protected_paths: tuple[str, ...] = (".invaris/**", "tach.toml", "pyproject.toml")
     protected_test_globs: tuple[str, ...] = ("tests/**/*.py",)
@@ -129,6 +136,7 @@ class Contract:
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     risk_tiers: RiskTiersConfig = field(default_factory=RiskTiersConfig)
     gate1: Gate1Config = field(default_factory=Gate1Config)
+    gate2: Gate2Config = field(default_factory=Gate2Config)
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
@@ -170,6 +178,10 @@ class Contract:
             f"high_min_branch_coverage = {_num(self.gate1.high_min_branch_coverage)}",
             f"medium_min_branch_coverage = {_num(self.gate1.medium_min_branch_coverage)}",
             f"low_min_branch_coverage = {_num(self.gate1.low_min_branch_coverage)}",
+            "",
+            "[gate2]",
+            f"mutate_medium = {'true' if self.gate2.mutate_medium else 'false'}",
+            f"strict_medium_mutation = {'true' if self.gate2.strict_medium_mutation else 'false'}",
             "",
             "[integrity]",
             f"protected_paths = {_arr(self.integrity.protected_paths)}",
@@ -298,6 +310,16 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         low_min_branch_coverage=_pct_float(g1_raw, "low_min_branch_coverage", 0.0),
     )
 
+    g2_raw = _req_dict(raw, "gate2")
+    pmt = g2_raw.get("per_mutant_timeout_s")
+    if pmt is not None and (isinstance(pmt, bool) or not isinstance(pmt, (int, float)) or pmt <= 0):
+        raise ContractError("[gate2].per_mutant_timeout_s must be a positive number")
+    gate2 = Gate2Config(
+        mutate_medium=_bool(g2_raw, "mutate_medium", False, section="gate2"),
+        strict_medium_mutation=_bool(g2_raw, "strict_medium_mutation", False, section="gate2"),
+        per_mutant_timeout_s=float(pmt) if pmt is not None else None,
+    )
+
     integ = _req_dict(raw, "integrity")
     integrity = IntegrityConfig(
         protected_paths=_str_list(
@@ -340,6 +362,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         tools=tools,
         risk_tiers=risk_tiers,
         gate1=gate1,
+        gate2=gate2,
         source_path=source_path,
     )
 

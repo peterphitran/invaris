@@ -140,9 +140,10 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         print(f"error: finding {args.finding_id} not found in {args.run_id}", file=sys.stderr)
         return 1
 
-    # Enrich Gate 1 findings with minimal command & affected test nodeids from details artifact
+    # Enrich Gate 1 / Gate 2 findings with minimal command, affected tests, and mutant diff
     minimal_cmd = ""
     nodeids: list[str] = []
+    unified_diff = ""
     if row["details_path"] and row["details_path"].endswith(".json"):
         dpath = root / row["details_path"]
         if dpath.is_file():
@@ -152,13 +153,18 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                     for rec in details:
                         if rec.get("root_cause_hash") == row["root_cause_hash"]:
                             minimal_cmd = str(rec.get("minimal_command") or "")
-                            nodeids = list(rec.get("nodeids") or [])
+                            nodeids = list(rec.get("nodeids") or rec.get("impacted_tests") or [])
+                            unified_diff = str(rec.get("unified_diff") or "")
+                            if not minimal_cmd and nodeids:
+                                minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
                             break
             except (OSError, json.JSONDecodeError):
                 pass
     row["minimal_command"] = minimal_cmd
     if nodeids:
         row["nodeids"] = nodeids
+    if unified_diff:
+        row["unified_diff"] = unified_diff
 
     if args.exec:
         if not minimal_cmd:
@@ -193,17 +199,100 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             print(f"  command:  {minimal_cmd}")
         if nodeids:
             print(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
+        if unified_diff:
+            print("  mutant diff:")
+            for ln in unified_diff.rstrip().splitlines():
+                print(f"    {ln}")
         if row["details_path"]:
             print(f"  artifact: {row['details_path']}")
     return 0
 
 
+def _cmd_sync(args: argparse.Namespace) -> int:
+    from invaris.contract import ContractError
+    from invaris.harness_sync import SyncError, sync_harnesses
+
+    try:
+        res = sync_harnesses(
+            Path(args.repo),
+            targets=args.targets or None,
+            check=args.check,
+            force=args.force,
+        )
+    except (ContractError, SyncError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        mode = "check" if args.check else "sync"
+        print(f"invaris sync ({mode}): in_sync={res['in_sync']}")
+        for name, info in res["targets"].items():
+            print(f"  {name:<10} {info['status']:<18} {info['path']}")
+    return 0 if res["in_sync"] else 1
+
+
+def _cmd_guard(args: argparse.Namespace) -> int:
+    from invaris.harness_sync import evaluate_claude_pre_tool_use
+
+    if args.hook != "claude-pre-tool-use":
+        print(f"error: unsupported hook {args.hook!r}", file=sys.stderr)
+        return 2
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("hook input must be a JSON object")
+    except ValueError as exc:
+        print(f"invaris guard: invalid hook JSON: {exc}", file=sys.stderr)
+        return 2
+    allowed, reason, response = evaluate_claude_pre_tool_use(payload, Path(args.repo))
+    if not allowed:
+        print(json.dumps(response))
+        print(reason, file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_query(args: argparse.Namespace) -> int:
+    from invaris.evidence_db import EvidenceQueryError, query_evidence
+
+    try:
+        res = query_evidence(
+            Path(args.repo),
+            args.query_type,
+            run_id=args.run_id,
+            finding_id=args.finding_id,
+            mutant_id=args.mutant_id,
+            file_path=args.file_path,
+            artifact=args.artifact,
+            start_line=args.start_line,
+            end_line=args.end_line,
+            pattern=args.pattern,
+            limit=args.limit,
+            max_chars=args.max_chars,
+        )
+    except EvidenceQueryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from invaris.mcp_server import serve_stdio
+
+    return serve_stdio()
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from invaris.evidence_db import VALID_QUERY_TYPES
+
     parser = argparse.ArgumentParser(
         prog="invaris",
         description=(
             "Invaris: portable, local-first behavioral verification gateway for coding agents "
-            "(v1 Milestone 2)."
+            "(v1 Milestone 3)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -224,8 +313,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-gate",
         type=int,
         choices=[0, 1, 2],
-        default=1,
-        help="highest verification gate to run (default: 1)",
+        default=2,
+        help="highest verification gate to run (default: 2)",
     )
     p.add_argument("--json", action="store_true", help="emit compact structured JSON verdict")
     p.add_argument("--no-cache", action="store_true", help="bypass SQLite edit-loop cache")
@@ -237,9 +326,44 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--all-gates",
         action="store_true",
-        help="do not halt early on Gate 0 failure",
+        help="do not halt early on Gate 0/1 failure",
     )
     p.set_defaults(func=_cmd_verify)
+
+    p = sub.add_parser("sync", help="compile .invaris/contract.toml into Git & agent hooks")
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument(
+        "--targets",
+        action="append",
+        help="comma-separated or repeated targets: git, agents-md, claude, cursor",
+    )
+    p.add_argument("--check", action="store_true", help="check for drift without writing files")
+    p.add_argument("--force", action="store_true", help="overwrite unmanaged existing hooks")
+    p.add_argument("--json", action="store_true", help="emit JSON output")
+    p.set_defaults(func=_cmd_sync)
+
+    p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
+    p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.set_defaults(func=_cmd_guard)
+
+    p = sub.add_parser("query", help="run a bounded read-only query against .invaris/evidence.db")
+    p.add_argument("query_type", choices=list(VALID_QUERY_TYPES))
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--finding-id", default=None)
+    p.add_argument("--mutant-id", default=None)
+    p.add_argument("--file-path", default=None)
+    p.add_argument("--artifact", default=None)
+    p.add_argument("--start-line", type=int, default=1)
+    p.add_argument("--end-line", type=int, default=80)
+    p.add_argument("--pattern", default=None)
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--max-chars", type=int, default=2000)
+    p.set_defaults(func=_cmd_query)
+
+    p = sub.add_parser("mcp", help="start the pure-stdlib JSON-RPC 2.0 stdio MCP server")
+    p.set_defaults(func=_cmd_mcp)
 
     p = sub.add_parser("stats", help="show cumulative verification ROI telemetry")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
