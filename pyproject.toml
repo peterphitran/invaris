@@ -7,7 +7,9 @@ name = "invaris"
 version = "1.0.0"
 description = "Local-first deterministic behavioral verification gateway for Python coding agents."
 readme = "README.md"
-requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Peter Tran" }]
+requires-python = ">=3.11"
 keywords = [
     "verification",
     "testing",
@@ -15,18 +17,27 @@ keywords = [
     "mcp",
     "coding-agents",
     "pytest",
+    "static-analysis",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/peterphitran/invaris"
+Repository = "https://github.com/peterphitran/invaris"
+Issues = "https://github.com/peterphitran/invaris/issues"
+Changelog = "https://github.com/peterphitran/invaris/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
@@ -49,8 +60,11 @@ addopts = "-ra"
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+mypy_path = "src"

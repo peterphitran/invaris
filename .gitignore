@@ -20,16 +20,14 @@ env/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.coverage
-.coverage.*
+.coverage*
 htmlcov/
 .tox/
 .nox/
 
 # Verification & evaluation outputs
 results/
-.invaris/evidence.db
-.invaris/evidence.db-*
+.invaris/evidence.db*
 .invaris/runs/
 .invaris-m4/
 

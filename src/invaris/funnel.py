@@ -57,8 +57,12 @@ def _estimate_tokens(payload: dict) -> int:
     return estimate_tokens(text)
 
 
-def _binary_exists(cmd: Sequence[str], env: Mapping[str, str] | None = None) -> bool:
-    resolved = resolve_command(cmd, env=env)
+def _binary_exists(
+    cmd: Sequence[str],
+    repo_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    resolved = resolve_command(cmd, env=env, repo_root=repo_root)
     if not resolved:
         return False
     exe = resolved[0]
@@ -75,13 +79,16 @@ def _cached_tool_version(
     env: Mapping[str, str] | None,
 ) -> str:
     """Cache `<binary> --version` in SQLite keyed by `(resolved_path, mtime_ns, size)`."""
-    resolved = resolve_command(cmd, env=env)
+    resolved = resolve_command(cmd, env=env, repo_root=root)
     if not resolved:
         return "unknown"
     exe = resolved[0]
     p = Path(exe)
     if not p.is_file():
-        found = shutil.which(exe)
+        search_path = (
+            env.get("PATH") if env is not None and "PATH" in env else os.environ.get("PATH")
+        )
+        found = shutil.which(exe, path=search_path)
         if found:
             p = Path(found)
     try:
@@ -423,7 +430,7 @@ def verify_patch(
             for check_id, cmd, adapter_fn, cfg_names in static_specs:
                 if cmd is None:
                     continue
-                bin_ok = _binary_exists(cmd, env=env)
+                bin_ok = _binary_exists(cmd, repo_root=root, env=env)
                 tool_ver = _cached_tool_version(cmd, root, db, env) if bin_ok else "missing"
                 extra_tokens: list[str] = [check_id, *cmd]
                 if check_id == "gate0.format":

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -397,14 +398,40 @@ def load_contract(repo_root: Path) -> Contract:
     return parse_contract(text, source_path=path)
 
 
-def _which_tool(name: str) -> str | None:
-    found = shutil.which(name)
+def _find_in_repo_venv(name: str, repo_root: Path | None) -> str | None:
+    """Return executable path in `<repo>/.venv/bin` or `<repo>/venv/bin`, if present."""
+    if repo_root is None:
+        return None
+    for rel in (Path(".venv") / "bin" / name, Path("venv") / "bin" / name):
+        candidate = repo_root / rel
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def resolve_repo_tool(
+    name: str,
+    repo_root: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Locate a CLI binary, checking `<repo>/.venv/bin` and `<repo>/venv/bin` before PATH."""
+    venv_hit = _find_in_repo_venv(name, repo_root)
+    if venv_hit is not None:
+        return venv_hit
+    search_path = env.get("PATH") if env is not None and "PATH" in env else os.environ.get("PATH")
+    found = shutil.which(name, path=search_path)
     if found:
         return found
-    candidate = Path(sys.executable).parent / name
-    if candidate.is_file():
-        return str(candidate)
+    if env is None or "PATH" not in env:
+        candidate = Path(sys.executable).parent / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     return None
+
+
+def _which_tool(name: str, repo_root: Path | None = None) -> str | None:
+    return resolve_repo_tool(name, repo_root=repo_root)
 
 
 def _detect_project_meta(repo_root: Path) -> tuple[str, str]:
@@ -433,11 +460,16 @@ def _detect_source_root(repo_root: Path) -> str:
     return "."
 
 
-def _detect_typecheck_cmd(source_root: str) -> tuple[str, ...]:
-    if _which_tool("pyright"):
+def _detect_typecheck_cmd(source_root: str, repo_root: Path | None = None) -> tuple[str, ...]:
+    target = source_root if source_root != "." else "."
+    # Prefer typecheckers installed in the target repo's own venv over global PATH tools.
+    if _find_in_repo_venv("pyright", repo_root):
         return ("pyright", "--outputjson")
-    if _which_tool("mypy"):
-        target = source_root if source_root != "." else "."
+    if _find_in_repo_venv("mypy", repo_root):
+        return ("mypy", "--output=json", "--no-error-summary", target)
+    if _which_tool("pyright", repo_root):
+        return ("pyright", "--outputjson")
+    if _which_tool("mypy", repo_root):
         return ("mypy", "--output=json", "--no-error-summary", target)
     return ("pyright", "--outputjson")
 
@@ -474,11 +506,11 @@ def init_repo(
 
     name, pyver = _detect_project_meta(root)
     src_root = _detect_source_root(root)
-    typecheck_cmd = _detect_typecheck_cmd(src_root)
+    typecheck_cmd = _detect_typecheck_cmd(src_root, root)
     test_globs = _detect_test_globs(root)
 
     tach_path = root / "tach.toml"
-    tach_available = _which_tool("tach") is not None
+    tach_available = _which_tool("tach", root) is not None
     will_have_tach = tach_path.exists() or (scaffold_tach and tach_available)
     arch_cmd: tuple[str, ...] | None = ("tach", "check") if will_have_tach else None
 
@@ -510,7 +542,7 @@ def init_repo(
         created.append("tach.toml")
 
     detected_tools = {
-        tool: _which_tool(tool) is not None
+        tool: _which_tool(tool, root) is not None
         for tool in ("ruff", "pyright", "mypy", "tach", "pytest")
     }
     return {
@@ -519,5 +551,6 @@ def init_repo(
         "git_detected": (root / ".git").exists(),
         "created": created,
         "typecheck_command": list(typecheck_cmd),
+        "tach_configured": tach_path.exists(),
         "detected_tools": detected_tools,
     }

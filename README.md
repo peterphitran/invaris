@@ -6,12 +6,14 @@ Invaris is a local-first, deterministic behavioral verification gateway for Pyth
 
 ## 60-Second Quickstart
 
-Requires **Python 3.12+**, **Git**, and your project's local verification tools (`ruff`, `pytest`, `coverage`, and `pyright` or `mypy`; optional `tach`).
+Requires **Python 3.11+**, **Git**, and your project's local verification tools (`ruff`, `pytest`, `coverage`, and `pyright` or `mypy`; optional `tach`). Invaris automatically resolves these tools from your repository's `.venv/bin` (or `venv/bin`) before falling back to global `PATH`.
 
 ```bash
-# 1. Install Invaris (zero runtime dependencies)
-pip install .
-# or with uv:
+# 1. Install Invaris (zero third-party runtime dependencies)
+uv tool install git+https://github.com/peterphitran/invaris.git
+# or with pip:
+pip install git+https://github.com/peterphitran/invaris.git
+# or from a local checkout:
 uv pip install .
 
 # 2. Initialize `.invaris/contract.toml` in your Python + Git repo
@@ -172,4 +174,11 @@ Invaris v1 was evaluated in a pre-registered, paired Baseline vs. Treatment stud
 ## Documentation
 
 - Architecture & schema specification: [`docs/v1/SPEC.md`](docs/v1/SPEC.md)
+- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
 - Milestone 4 protocol & results: [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md), [`docs/v1/m4-results.md`](docs/v1/m4-results.md), [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md)
+
+---
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE).

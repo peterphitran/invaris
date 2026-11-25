@@ -30,10 +30,37 @@ def _cmd_init(args: argparse.Namespace) -> int:
         for path in info["created"]:
             print(f"  created: {path}")
         print(f"  typecheck: {' '.join(info['typecheck_command'])}")
-        missing = [t for t, ok in info["detected_tools"].items() if not ok]
-        if missing:
-            print(f"  not detected on PATH: {', '.join(missing)}")
-        print("Commit `.invaris/contract.toml` (and `tach.toml`) before running `invaris verify`.")
+        has_tach = (
+            bool(info.get("tach_configured")) or (Path(info["repo_root"]) / "tach.toml").exists()
+        )
+        detected = info["detected_tools"]
+        tc_tool = info["typecheck_command"][0] if info["typecheck_command"] else "pyright"
+        missing_required: list[str] = []
+        if not detected.get("ruff", False):
+            missing_required.append("ruff")
+        if not detected.get(tc_tool, False):
+            if tc_tool == "pyright" and not detected.get("mypy", False):
+                missing_required.append("pyright (or mypy)")
+            else:
+                missing_required.append(tc_tool)
+        if has_tach and not detected.get("tach", False):
+            missing_required.append("tach")
+        if not detected.get("pytest", False):
+            missing_required.append("pytest")
+        if missing_required:
+            print(
+                f"  missing tools (not found in repo venv or PATH): {', '.join(missing_required)}"
+            )
+            print(
+                "  note: install the missing tool(s) (in `.venv` or on PATH) "
+                "before running `invaris verify`."
+            )
+        if has_tach:
+            print(
+                "Commit `.invaris/contract.toml` (and `tach.toml`) before running `invaris verify`."
+            )
+        else:
+            print("Commit `.invaris/contract.toml` before running `invaris verify`.")
     return 0
 
 
@@ -199,6 +226,10 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             pass
         if argv and Path(argv[0]).name.startswith("pytest"):
             argv = [py_exe, "-m", "pytest", *argv[1:]]
+        elif argv:
+            from invaris.adapters.base import resolve_command
+
+            argv = resolve_command(argv, repo_root=root)
         env = dict(os.environ)
         py_paths = [str(root / "src")] if (root / "src").is_dir() else []
         py_paths.append(str(root))

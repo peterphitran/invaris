@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Create dev virtual environment
+        run: |
+          uv venv --python ${{ matrix.python-version }} .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Lint and format check (ruff)
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+
+      - name: Typecheck (mypy)
+        run: .venv/bin/mypy src/invaris/
+
+      - name: Test suite (pytest)
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/pytest -q
+
+      - name: Build wheel and isolated zero-dep install smoke test
+        run: |
+          rm -rf dist /tmp/invaris-smoke-venv
+          uv build --wheel
+          uv venv --python ${{ matrix.python-version }} /tmp/invaris-smoke-venv
+          uv pip install --python /tmp/invaris-smoke-venv/bin/python --no-deps dist/invaris-*.whl
+          /tmp/invaris-smoke-venv/bin/invaris --version
+          /tmp/invaris-smoke-venv/bin/python -c '
+          import importlib.metadata as m
+          import json
+          import subprocess
+
+          reqs = [r for r in (m.requires("invaris") or []) if "extra ==" not in r]
+          assert reqs == [], f"unexpected runtime deps: {reqs}"
+
+          rpc = (
+              json.dumps(
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 1,
+                      "method": "initialize",
+                      "params": {"protocolVersion": "2025-06-18"},
+                  }
+              )
+              + "\n"
+              + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+              + "\n"
+          )
+          proc = subprocess.run(
+              ["/tmp/invaris-smoke-venv/bin/invaris", "mcp"],
+              input=rpc,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+          assert len(lines) == 2, lines
+          assert lines[0]["result"]["serverInfo"]["name"] == "invaris"
+          assert [t["name"] for t in lines[1]["result"]["tools"]] == [
+              "verify_patch",
+              "query_evidence",
+              "get_roi_stats",
+          ]
+          print("Zero-dep wheel + MCP handshake OK:", lines[0]["result"]["serverInfo"])
+          '

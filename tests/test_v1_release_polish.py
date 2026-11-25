@@ -24,10 +24,18 @@ from pathlib import Path
 
 import pytest
 
+import invaris.contract as contract_mod
 from invaris import __version__
+from invaris.adapters.base import resolve_command
 from invaris.adapters.ruff import _build_format_argv
 from invaris.cli import main as cli_main
-from invaris.contract import ContractError, init_repo, load_contract, parse_contract
+from invaris.contract import (
+    ContractError,
+    init_repo,
+    load_contract,
+    parse_contract,
+    resolve_repo_tool,
+)
 from invaris.funnel import verify_patch
 from invaris.mutator import _merged_wall_ms
 from invaris.verdict import FAIL, PASS
@@ -603,3 +611,197 @@ def test_isolated_wheel_build_and_zero_dep_install_smoke(tmp_path: Path) -> None
     assert init_resp["result"]["serverInfo"] == {"name": "invaris", "version": "1.0.0"}
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
     assert tool_names == ["verify_patch", "query_evidence", "get_roi_stats"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Repo-Venv Tool Resolution & `invaris init` First-Run UX
+# ---------------------------------------------------------------------------
+
+
+def _make_stub_exe(path: Path, body: str = "#!/bin/sh\nexit 0\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _real_dev_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / name
+    assert candidate.is_file(), (
+        f"dev tool {name!r} not found in PATH or {Path(sys.executable).parent}"
+    )
+    return str(candidate)
+
+
+def test_init_detects_repo_venv_tools_before_path_and_formats_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Simulate an isolated `uv tool install invaris` environment with NO dev tools on PATH
+    # and NO dev tools in `sys.executable`'s bin directory.
+    empty_tool_env = tmp_path / "isolated-invaris-env" / "bin"
+    empty_py = _make_stub_exe(empty_tool_env / "python")
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setattr(contract_mod.sys, "executable", str(empty_py))
+    monkeypatch.setenv("PATH", f"{empty_path}:/usr/bin:/bin")
+
+    # (a) Repo with NO tools in `.venv` or PATH: no `(and tach.toml)` mention + clear missing note.
+    repo_bare = _init_git_repo(tmp_path, "bare_repo")
+    (repo_bare / "src").mkdir()
+    rc_bare = cli_main(["init", "--repo", str(repo_bare)])
+    assert rc_bare == 0
+    out_bare = capsys.readouterr().out
+    assert not (repo_bare / "tach.toml").exists()
+    assert "tach.toml" not in out_bare
+    assert "missing tools" in out_bare
+    assert "ruff" in out_bare and "pytest" in out_bare
+    assert "install the missing tool(s)" in out_bare
+    assert "before running `invaris verify`" in out_bare
+
+    # (b) Repo with `.venv/bin/{ruff,mypy,pytest}` (no tach, no pyright), EVEN WHEN a global
+    # `pyright` exists on PATH: repo `.venv/bin` takes precedence over global PATH!
+    fake_global = tmp_path / "fake-global-bin"
+    _make_stub_exe(fake_global / "pyright")
+    _make_stub_exe(fake_global / "ruff")
+    monkeypatch.setenv("PATH", f"{fake_global}:/usr/bin:/bin")
+
+    repo_dotvenv = _init_git_repo(tmp_path, "dotvenv_repo")
+    (repo_dotvenv / "src").mkdir()
+    for tool in ("ruff", "mypy", "pytest"):
+        _make_stub_exe(repo_dotvenv / ".venv" / "bin" / tool)
+
+    assert resolve_repo_tool("ruff", repo_root=repo_dotvenv) == str(
+        repo_dotvenv / ".venv" / "bin" / "ruff"
+    )
+    assert resolve_repo_tool("mypy", repo_root=repo_dotvenv) == str(
+        repo_dotvenv / ".venv" / "bin" / "mypy"
+    )
+
+    rc_v = cli_main(["init", "--repo", str(repo_dotvenv)])
+    assert rc_v == 0
+    out_v = capsys.readouterr().out
+    assert "typecheck: mypy" in out_v
+    assert not (repo_dotvenv / "tach.toml").exists()
+    assert "tach.toml" not in out_v
+    assert "missing tools" not in out_v
+
+    # Verify JSON payload reflects `.venv/bin` detection accurately
+    rc_vj = cli_main(["init", "--repo", str(repo_dotvenv), "--force", "--json"])
+    assert rc_vj == 0
+    info_v = json.loads(capsys.readouterr().out)
+    assert info_v["detected_tools"]["ruff"] is True
+    assert info_v["detected_tools"]["mypy"] is True
+    assert info_v["detected_tools"]["pytest"] is True
+    assert info_v["detected_tools"]["tach"] is False
+    assert info_v["tach_configured"] is False
+    assert info_v["typecheck_command"][0] == "mypy"
+
+    # (c) Repo with `venv/bin/{ruff,mypy,tach,pytest}` (no tools on PATH): scaffolds `tach.toml`
+    # and mentions `(and `tach.toml`)` cleanly.
+    monkeypatch.setenv("PATH", f"{empty_path}:/usr/bin:/bin")
+    repo_venv = _init_git_repo(tmp_path, "venv_repo")
+    (repo_venv / "src").mkdir()
+    for tool in ("ruff", "mypy", "tach", "pytest"):
+        _make_stub_exe(repo_venv / "venv" / "bin" / tool)
+
+    rc_alt = cli_main(["init", "--repo", str(repo_venv)])
+    assert rc_alt == 0
+    out_alt = capsys.readouterr().out
+    assert (repo_venv / "tach.toml").is_file()
+    assert "(and `tach.toml`)" in out_alt
+    assert "missing tools" not in out_alt
+
+    # (d) Repo with existing `tach.toml` (even with `--no-tach`) but missing `tach` binary:
+    # mentions `(and `tach.toml`)` and warns that `tach` is missing.
+    repo_existing_tach = _init_git_repo(tmp_path, "existing_tach_repo")
+    (repo_existing_tach / "src").mkdir()
+    (repo_existing_tach / "tach.toml").write_text('source_roots = ["src"]\n', encoding="utf-8")
+    for tool in ("ruff", "mypy", "pytest"):
+        _make_stub_exe(repo_existing_tach / ".venv" / "bin" / tool)
+
+    rc_et = cli_main(["init", "--repo", str(repo_existing_tach), "--no-tach"])
+    assert rc_et == 0
+    out_et = capsys.readouterr().out
+    assert "(and `tach.toml`)" in out_et
+    assert "missing tools" in out_et and "tach" in out_et
+
+
+def test_gate0_resolves_and_runs_repo_venv_binaries_when_absent_from_path(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path, "gate0_venv_repo")
+    (repo / ".gitignore").write_text(".venv/\nvenv/\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "vdemo"\nversion = "0.1.0"\n'
+        "[tool.ruff]\nline-length = 100\n"
+        '[tool.ruff.lint]\nselect = ["E", "F", "I"]\n',
+        encoding="utf-8",
+    )
+    pkg = repo / "src" / "vdemo"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (repo / "tach.toml").write_text(
+        'source_roots = ["src"]\n\n[[modules]]\npath = "vdemo"\ndepends_on = []\n',
+        encoding="utf-8",
+    )
+
+    # Install thin executable wrappers inside `<repo>/.venv/bin/` that log every invocation
+    # and exec the real local dev tool, while Gate 0 runs with a stripped PATH lacking all tools.
+    invoked_log = tmp_path / "venv_invocations.log"
+    for tool in ("ruff", "mypy", "tach"):
+        real_bin = _real_dev_tool(tool)
+        _make_stub_exe(
+            repo / ".venv" / "bin" / tool,
+            f'#!/bin/sh\necho "{tool}" >> "{invoked_log}"\nexec "{real_bin}" "$@"\n',
+        )
+
+    _git(repo, "add", ".gitignore", "pyproject.toml", "src", "tach.toml")
+    _git(repo, "commit", "-m", "initial")
+
+    # Initialize contract and verify Gate 0 uses `.venv/bin/*` with a stripped PATH
+    stripped_env = {"PATH": "/usr/bin:/bin"}
+    assert resolve_command(["ruff", "check"], env=stripped_env, repo_root=repo)[0] == str(
+        repo / ".venv" / "bin" / "ruff"
+    )
+    assert resolve_command(["mypy", "src"], env=stripped_env, repo_root=repo)[0] == str(
+        repo / ".venv" / "bin" / "mypy"
+    )
+    assert resolve_command(["tach", "check"], env=stripped_env, repo_root=repo)[0] == str(
+        repo / ".venv" / "bin" / "tach"
+    )
+
+    info = init_repo(repo, scaffold_tach=False)
+    assert info["typecheck_command"][0] == "mypy"
+    _git(repo, "add", ".invaris")
+    _git(repo, "commit", "-m", "init invaris")
+
+    # 1. Clean edit -> Gate 0 PASSes using `<repo>/.venv/bin/{ruff,mypy,tach}`
+    (pkg / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return b + a\n",
+        encoding="utf-8",
+    )
+    res_pass = verify_patch(repo, max_gate=0, no_cache=True, env=stripped_env)
+    assert res_pass["verdict"] == PASS, res_pass
+    assert res_pass["findings"] == []
+    invoked = set(invoked_log.read_text(encoding="utf-8").splitlines())
+    assert {"ruff", "mypy", "tach"} <= invoked
+
+    # 2. Lint + type violation -> Gate 0 FAILs accurately (not INCONCLUSIVE / tool_missing)
+    (pkg / "calc.py").write_text(
+        'import os\n\n\ndef add(a: int, b: int) -> int:\n    return a + "bad"\n',
+        encoding="utf-8",
+    )
+    res_fail = verify_patch(repo, max_gate=0, no_cache=True, env=stripped_env)
+    assert res_fail["verdict"] == FAIL, res_fail
+    kinds = {f["kind"] for f in res_fail["findings"]}
+    assert "lint" in kinds and "typecheck" in kinds
+    assert "tool_error" not in kinds

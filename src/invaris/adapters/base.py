@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from invaris.contract import resolve_repo_tool
 from invaris.verdict import CHECK_INCONCLUSIVE, CheckOutcome, Finding
 
 _VERSION_CACHE: dict[str, str] = {}
@@ -37,24 +36,18 @@ class CommandResult:
 def resolve_command(
     cmd: Sequence[str],
     env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> list[str]:
-    """Resolve `cmd[0]` via PATH (or current Python env bin dir when PATH is not overridden)."""
+    """Resolve `cmd[0]` via `<repo>/.venv/bin`, `<repo>/venv/bin`, PATH, or current Python env."""
     argv = list(cmd)
     if not argv:
         return argv
     exe = argv[0]
     if os.path.sep in exe or (os.path.altsep and os.path.altsep in exe):
         return argv
-    search_path = env.get("PATH") if env is not None and "PATH" in env else os.environ.get("PATH")
-    found = shutil.which(exe, path=search_path)
-    if found:
+    found = resolve_repo_tool(exe, repo_root=repo_root, env=env)
+    if found is not None:
         argv[0] = found
-        return argv
-    if env is None or "PATH" not in env:
-        venv_candidate = Path(sys.executable).parent / exe
-        if venv_candidate.is_file() and os.access(venv_candidate, os.X_OK):
-            argv[0] = str(venv_candidate)
-            return argv
     return argv
 
 
@@ -66,7 +59,7 @@ def run_command(
     env: Mapping[str, str] | None = None,
 ) -> CommandResult:
     """Execute one verification tool safely, distinguishing exit code, timeout, and missing bin."""
-    resolved = resolve_command(cmd, env=env)
+    resolved = resolve_command(cmd, env=env, repo_root=cwd)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -134,7 +127,7 @@ def get_tool_version(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Query `<binary> --version` once per resolved executable path for cache keying."""
-    resolved = resolve_command(cmd, env=env)
+    resolved = resolve_command(cmd, env=env, repo_root=cwd)
     if not resolved:
         return "unknown"
     key = resolved[0]
