@@ -1,3 +1,3 @@
-"""Invaris: adaptive verification for autonomous coding agents."""
+"""Invaris: local-first behavioral verification gateway for Python coding agents."""
 
-__version__ = "0.0.1"
+__version__ = "1.0.0"

@@ -178,6 +178,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                             break
             except (OSError, json.JSONDecodeError):
                 pass
+    if not minimal_cmd and row["kind"] == "format" and row["file_path"]:
+        minimal_cmd = f"ruff format --check {shlex.quote(row['file_path'])}"
     row["minimal_command"] = minimal_cmd
     if nodeids:
         row["nodeids_total"] = len(nodeids)
@@ -334,12 +336,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="invaris",
         description=(
-            "Invaris: portable, local-first behavioral verification gateway for coding agents "
-            "(v1 Milestone 3)."
+            "Invaris: local-first deterministic behavioral verification gateway "
+            "for Python coding agents."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(
+        dest="command",
+        title="commands",
+        metavar="{init,sync,verify,query,repro,stats,guard,mcp}",
+    )
 
     # --- Commands ---
     p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
@@ -348,6 +354,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-tach", action="store_true", help="do not scaffold tach.toml")
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_init)
+
+    p = sub.add_parser("sync", help="compile .invaris/contract.toml into Git & agent hooks")
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument(
+        "--targets",
+        action="append",
+        help="comma-separated or repeated targets: git, agents-md, claude, cursor",
+    )
+    p.add_argument("--check", action="store_true", help="check for drift without writing files")
+    p.add_argument("--force", action="store_true", help="overwrite unmanaged existing hooks")
+    p.add_argument("--json", action="store_true", help="emit JSON output")
+    p.set_defaults(func=_cmd_sync)
 
     p = sub.add_parser("verify", help="run the fail-fast deterministic verification funnel")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
@@ -373,23 +391,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_verify)
 
-    p = sub.add_parser("sync", help="compile .invaris/contract.toml into Git & agent hooks")
-    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
-    p.add_argument(
-        "--targets",
-        action="append",
-        help="comma-separated or repeated targets: git, agents-md, claude, cursor",
-    )
-    p.add_argument("--check", action="store_true", help="check for drift without writing files")
-    p.add_argument("--force", action="store_true", help="overwrite unmanaged existing hooks")
-    p.add_argument("--json", action="store_true", help="emit JSON output")
-    p.set_defaults(func=_cmd_sync)
-
-    p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
-    p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])
-    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
-    p.set_defaults(func=_cmd_guard)
-
     p = sub.add_parser("query", help="run a bounded read-only query against .invaris/evidence.db")
     p.add_argument("query_type", choices=list(VALID_QUERY_TYPES))
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
@@ -405,14 +406,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-chars", type=int, default=2000)
     p.set_defaults(func=_cmd_query)
 
-    p = sub.add_parser("mcp", help="start the pure-stdlib JSON-RPC 2.0 stdio MCP server")
-    p.set_defaults(func=_cmd_mcp)
-
-    p = sub.add_parser("stats", help="show cumulative verification ROI telemetry")
-    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
-    p.add_argument("--json", action="store_true", help="emit JSON output")
-    p.set_defaults(func=_cmd_stats)
-
     p = sub.add_parser("repro", help="inspect or execute a recorded finding reproducer")
     p.add_argument("run_id")
     p.add_argument("finding_id")
@@ -420,6 +413,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exec", action="store_true", help="execute the minimal reproducer command")
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_repro)
+
+    p = sub.add_parser("stats", help="show cumulative verification ROI telemetry")
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument("--json", action="store_true", help="emit JSON output")
+    p.set_defaults(func=_cmd_stats)
+
+    p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
+    p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.set_defaults(func=_cmd_guard)
+
+    p = sub.add_parser("mcp", help="start the pure-stdlib JSON-RPC 2.0 stdio MCP server")
+    p.set_defaults(func=_cmd_mcp)
 
     return parser
 

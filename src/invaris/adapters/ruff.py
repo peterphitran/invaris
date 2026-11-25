@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -15,6 +16,21 @@ from invaris.adapters.base import (
 )
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
+RUFF_CONFIG_FILES = frozenset({"pyproject.toml", "ruff.toml", ".ruff.toml"})
+_RUFF_FORMAT_VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--line-length",
+        "--target-version",
+        "--exclude",
+        "--stdin-filename",
+        "--output-format",
+        "--range",
+        "--extension",
+        "--cache-dir",
+        "-e",
+    }
+)
 _FMT_ARROW_RE = re.compile(r"-->\s+(.+?):(\d+):\d+")
 _FMT_WOULD_RE = re.compile(r"Would reformat:\s+(.+)")
 
@@ -28,6 +44,38 @@ def _ensure_json_flag(cmd: Sequence[str]) -> list[str]:
     ):
         argv.append("--output-format=json")
     return argv
+
+
+def _is_ruff_format_cmd(cmd: Sequence[str]) -> bool:
+    return len(cmd) >= 2 and Path(cmd[0]).name.startswith("ruff") and cmd[1] == "format"
+
+
+def _build_format_argv(cmd: Sequence[str], target_files: Sequence[str] | None) -> list[str]:
+    """Scope `ruff format --check` to `target_files`, or default to full-repo `.` when None."""
+    if not _is_ruff_format_cmd(cmd):
+        return _ensure_json_flag(cmd)
+
+    base_flags: list[str] = [cmd[0], cmd[1]]
+    existing_targets: list[str] = []
+    i = 2
+    while i < len(cmd):
+        arg = cmd[i]
+        if arg == "--":
+            existing_targets.extend(cmd[i + 1 :])
+            break
+        if arg.startswith("-"):
+            base_flags.append(arg)
+            if "=" not in arg and arg in _RUFF_FORMAT_VALUE_FLAGS and i + 1 < len(cmd):
+                i += 1
+                base_flags.append(cmd[i])
+        else:
+            existing_targets.append(arg)
+        i += 1
+
+    base_flags = _ensure_json_flag(base_flags)
+    if target_files is not None:
+        return [*base_flags, *target_files]
+    return [*base_flags, *(existing_targets if existing_targets else ["."])]
 
 
 def _parse_ruff_json(
@@ -78,10 +126,22 @@ def run_ruff_format(
     timeout_s: float,
     *,
     env: Mapping[str, str] | None = None,
+    target_files: Sequence[str] | None = None,
 ) -> CheckOutcome:
     check_id = "gate0.format"
     ver = get_tool_version(cmd, repo_root, env=env)
-    argv = _ensure_json_flag(cmd)
+    if target_files is not None and len(target_files) == 0:
+        return CheckOutcome(
+            check_id=check_id,
+            gate=0,
+            status=CHECK_PASS,
+            elapsed_ms=0,
+            tool_elapsed_ms=0,
+            tool_version=ver,
+            reason="no changed Python files to format-check",
+            raw_output="",
+        )
+    argv = _build_format_argv(cmd, target_files)
     res = run_command(argv, cwd=repo_root, timeout_s=timeout_s, env=env)
 
     if res.missing_binary:
@@ -144,6 +204,15 @@ def run_ruff_format(
                         )
                     )
         if findings:
+            for f in findings:
+                scoped = (
+                    [f.file_path]
+                    if f.file_path
+                    else (list(target_files) if target_files else ["."])
+                )
+                quoted = " ".join(shlex.quote(p) for p in scoped)
+                f.summary = f"File would be reformatted; run `ruff format {quoted}`"
+                f.minimal_cmd = f"ruff format --check {quoted}"
             return CheckOutcome(
                 check_id=check_id,
                 gate=0,

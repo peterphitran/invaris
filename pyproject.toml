@@ -4,10 +4,28 @@ build-backend = "hatchling.build"
 
 [project]
 name = "invaris"
-version = "0.0.1"
-description = "Adaptive verification compiler and scheduler for autonomous coding agents (research prototype)."
+version = "1.0.0"
+description = "Local-first deterministic behavioral verification gateway for Python coding agents."
 readme = "README.md"
 requires-python = ">=3.12"
+keywords = [
+    "verification",
+    "testing",
+    "mutation-testing",
+    "mcp",
+    "coding-agents",
+    "pytest",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = []
 
 [project.optional-dependencies]

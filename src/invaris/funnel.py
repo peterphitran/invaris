@@ -18,7 +18,7 @@ from invaris.adapters.base import (
     resolve_command,
 )
 from invaris.adapters.pytest_cov import Gate1Result, _bfs, build_import_graph, run_gate1
-from invaris.adapters.ruff import run_ruff_format, run_ruff_lint
+from invaris.adapters.ruff import RUFF_CONFIG_FILES, run_ruff_format, run_ruff_lint
 from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
@@ -404,6 +404,14 @@ def verify_patch(
 
             changed_set = set(snapshot.changed_paths)
             changed_py = [p for p in snapshot.changed_paths if p.endswith((".py", ".pyi"))]
+            ruff_cfg_edited = any(
+                p in RUFF_CONFIG_FILES or Path(p).name in RUFF_CONFIG_FILES for p in changed_set
+            )
+            format_target_files: list[str] | None = (
+                sorted(p for p in changed_py if (root / p).is_file())
+                if (changed_set and not ruff_cfg_edited)
+                else None
+            )
             typecheck_affected: set[str] | None = None
             if changed_set and not (
                 changed_set
@@ -417,14 +425,33 @@ def verify_patch(
                     continue
                 bin_ok = _binary_exists(cmd, env=env)
                 tool_ver = _cached_tool_version(cmd, root, db, env) if bin_ok else "missing"
+                extra_tokens: list[str] = [check_id, *cmd]
+                if check_id == "gate0.format":
+                    if format_target_files is not None:
+                        extra_tokens.extend(["scope:files", *format_target_files])
+                    else:
+                        extra_tokens.append("scope:full")
                 closure_h = _hash_from_precomputed(
-                    file_hashes, cfg_names, extra_tokens=[check_id, *cmd]
+                    file_hashes, cfg_names, extra_tokens=extra_tokens
                 )
                 cached = (
                     None
                     if (no_cache or not bin_ok)
                     else db.lookup_cache(check_id, closure_h, tool_ver)
                 )
+                if (
+                    cached is None
+                    and check_id == "gate0.format"
+                    and format_target_files is not None
+                    and not no_cache
+                    and bin_ok
+                ):
+                    full_h = _hash_from_precomputed(
+                        file_hashes, cfg_names, extra_tokens=[check_id, *cmd, "scope:full"]
+                    )
+                    full_hit = db.lookup_cache(check_id, full_h, tool_ver)
+                    if full_hit is not None and full_hit["status"] == CHECK_PASS:
+                        cached = full_hit
                 if cached is not None:
                     out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
                     raw_bytes_suppressed += out.raw_bytes
@@ -448,6 +475,14 @@ def verify_patch(
                             empty_res.error,
                             empty_res,
                             tool_version=tool_ver,
+                        )
+                    elif check_id == "gate0.format" and bin_ok:
+                        out = run_ruff_format(
+                            cmd,
+                            root,
+                            remaining,
+                            env=env,
+                            target_files=format_target_files,
                         )
                     else:
                         out = adapter_fn(cmd, root, remaining, env=env)
@@ -594,7 +629,10 @@ def verify_patch(
         for o in all_outcomes:
             for f in o.findings:
                 f.id = f"f_{idx:02d}"
-                f.reproducer = f"invaris repro {run_id} {f.id}"
+                if f.kind == "format" and f.minimal_cmd:
+                    f.reproducer = f"invaris repro {run_id} {f.id}  # {f.minimal_cmd}"
+                else:
+                    f.reproducer = f"invaris repro {run_id} {f.id}"
                 all_findings.append((f, o.artifact_path))
                 idx += 1
 

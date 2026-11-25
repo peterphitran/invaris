@@ -1,9 +1,19 @@
-"""Gate 2 diff-scoped AST mutator executed strictly inside an isolated working-tree mirror.
+"""Gate 2 diff-scoped AST mutator executed strictly inside isolated working-tree mirrors.
 
 NEVER mutates the user's working tree in place. Copies the working tree (excluding `.git`,
-`.venv`, `.invaris`, and cache dirs) into a temporary directory, runs an unmutated baseline
-check first, then applies one AST mutant at a time inside the mirror and runs only impacted
-tests with `-x`. Always cleans up the mirror directory in `finally`.
+`.venv`, `.invaris`, and cache dirs) into one temporary mirror per concurrent worker slot,
+runs an unmutated baseline check first, then applies one AST mutant at a time inside each
+worker's mirror (restoring the mutated file from its original bytes between mutants) and
+runs only impacted tests with `-x`. Always cleans up all temporary mirror directories in
+`finally`.
+
+Concurrency telemetry:
+  `elapsed_ms` measures end-to-end Gate 2 wall-clock time. `tool_elapsed_ms` measures the
+  non-overlapping wall-clock union of `[start, end]` intervals during which at least one tool
+  subprocess was running across the worker pool (reducing to summed subprocess wall time when
+  `gate2.max_workers == 1`). Consequently `invaris_overhead_ms = max(0, elapsed_ms -
+  tool_elapsed_ms)` reflects true non-subprocess gateway overhead (mirror setup, AST mutant
+  generation, file I/O, SQLite writes) without over-counting parallel CPU time as wall time.
 """
 
 from __future__ import annotations
@@ -17,8 +27,10 @@ import re
 import shlex
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -658,6 +670,59 @@ def _matches_target_paths(rel_path: str, target_paths: Sequence[str] | None) -> 
     return False
 
 
+@dataclass(frozen=True)
+class _MutantWorkItem:
+    file_idx: int
+    file_path: str
+    blocking: bool
+    impacted_nodes: list[str]
+    mutant: MutantSpec
+    cmd: list[str]
+    nodeids_file: Path | None
+
+
+def _mutant_record_sort_key(rec: Mapping[str, object]) -> tuple[str, int, str, str, str, str]:
+    """Deterministic sort key for Gate 2 mutant records and findings.
+
+    Primary order is `(file_path, line_no, operator, original_snippet)` so output is 100%
+    deterministic regardless of worker thread completion order, with `(mutated_snippet,
+    mutant_id)` as stable tie-breakers.
+    """
+    raw_ln = rec.get("line_no")
+    line_no = int(raw_ln) if isinstance(raw_ln, int) else 0
+    return (
+        str(rec.get("file_path") or ""),
+        line_no,
+        str(rec.get("operator") or ""),
+        str(rec.get("original_snippet") or ""),
+        str(rec.get("mutated_snippet") or ""),
+        str(rec.get("mutant_id") or ""),
+    )
+
+
+def _merged_wall_ms(intervals: Sequence[tuple[float, float]]) -> int:
+    """Return non-overlapping wall-clock milliseconds covered by `[start, end]` intervals.
+
+    Under parallel Gate 2 execution, taking the interval union measures wall-clock time spent
+    waiting on tool subprocesses without double-counting concurrent worker CPU time. When
+    `gate2.max_workers == 1`, intervals are disjoint and this equals summed subprocess time.
+    """
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return 0
+    total_s = 0.0
+    cur_s, cur_e = valid[0]
+    for s, e in valid[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total_s += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total_s += cur_e - cur_s
+    return int(total_s * 1000)
+
+
 def _mutant_finding(rec: dict, test_cmd: Sequence[str] | None) -> Finding:
     base = list(test_cmd) if test_cmd else ["pytest", "-q"]
     tests = list(rec.get("impacted_tests") or [])
@@ -743,21 +808,25 @@ def run_gate2(
     python_exe = resolve_repo_python(root, contract)
 
     # Probe pytest version once for cache keying (reuse Gate 1 probe when already known)
-    tool_ms_total = 0
+    tool_intervals: list[tuple[float, float]] = []
     if pytest_version:
         tool_ver = f"{MUTATOR_VERSION}+pytest-{pytest_version}"
     else:
+        p_t0 = time.monotonic()
         ver_res = run_command(
             [python_exe, "-c", "import pytest; print(pytest.__version__)"],
             cwd=root,
             timeout_s=5.0,
             env=env,
         )
-        tool_ms_total += ver_res.elapsed_ms
+        p_t1 = time.monotonic()
+        tool_intervals.append((p_t0, p_t1))
         if ver_res.missing_binary or ver_res.timed_out or ver_res.returncode != 0:
             err = ver_res.error or f"pytest unavailable in `{python_exe}`"
             art_rel, art_bytes = db.write_artifact(run_id, "gate2.error.log", err + "\n")
             art_toks = estimate_tokens(err + "\n")
+            el_ms = int((time.monotonic() - t0) * 1000)
+            tool_ms = min(el_ms, _merged_wall_ms(tool_intervals))
             return Gate2Result(
                 outcomes=[
                     CheckOutcome(
@@ -765,8 +834,8 @@ def run_gate2(
                         gate=2,
                         status=CHECK_INCONCLUSIVE,
                         decisive=True,
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        tool_elapsed_ms=tool_ms_total,
+                        elapsed_ms=el_ms,
+                        tool_elapsed_ms=tool_ms,
                         tool_version=MUTATOR_VERSION,
                         reason=err[:160],
                         findings=[
@@ -786,8 +855,8 @@ def run_gate2(
                 ],
                 raw_bytes_suppressed=art_bytes,
                 raw_tokens_est=art_toks,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
-                tool_elapsed_ms=tool_ms_total,
+                elapsed_ms=el_ms,
+                tool_elapsed_ms=tool_ms,
             )
         tool_ver = f"{MUTATOR_VERSION}+pytest-{ver_res.stdout.strip()}"
 
@@ -855,8 +924,7 @@ def run_gate2(
     cached_files = 0
     cache_hits = 0
     gaps: list[str] = []
-    all_mutant_records: list[dict] = []
-    blocking_findings: list[Finding] = []
+    all_records_with_blocking: list[tuple[dict, bool]] = []
     uncached_plan: list[tuple[FileChange, str, bool, list[str], bool, list[MutantSpec], str]] = []
     raw_bytes_total = 0
     raw_tokens_total = 0
@@ -876,19 +944,11 @@ def run_gate2(
             raw_tokens_total += int(s.get("raw_tokens", raw_b // 4))
             gaps.extend(s.get("gaps", []))
             for rec in s.get("records", []):
-                all_mutant_records.append(rec)
-                if rec.get("status") == "survived":
-                    if blocking:
-                        blocking_findings.append(_mutant_finding(rec, contract.tools.test))
-                    else:
-                        gaps.append(
-                            f"advisory surviving mutant at {rec['file_path']}:{rec['line_no']}: "
-                            f"`{rec['original_snippet']}` -> `{rec['mutated_snippet']}`"
-                        )
+                all_records_with_blocking.append((rec, blocking))
         else:
             uncached_plan.append(item)
 
-    # 4. Run uncached mutants inside an isolated mirror of the working tree
+    # 4. Run uncached mutants inside isolated per-worker mirrors of the working tree
     budget_reached = False
     baseline_inconclusive: CheckOutcome | None = None
     max_muts = contract.budgets.max_mutants_per_run
@@ -897,204 +957,311 @@ def run_gate2(
     raw_log_lines: list[str] = []
 
     if uncached_plan:
-        tmp_parent = Path(tempfile.mkdtemp(prefix="invaris-mut-"))
-        mirror_root = tmp_parent / "repo"
-        try:
-            _copy_repo_to_mirror(root, mirror_root, repo_files=repo_file_list)
+        per_file_records: dict[int, list[dict]] = {i: [] for i in range(len(uncached_plan))}
+        per_file_gaps: dict[int, list[str]] = {i: [] for i in range(len(uncached_plan))}
+        per_file_counts: dict[int, dict[str, int]] = {
+            i: {"killed": 0, "survived": 0, "timeouts": 0, "errors": 0}
+            for i in range(len(uncached_plan))
+        }
+        per_file_complete: dict[int, bool] = {i: True for i in range(len(uncached_plan))}
 
-            # Baseline check inside isolated copy across all impacted tests (never mutate if broken)
-            all_impacted = sorted({n for _, _, _, nodes, _, _, _ in uncached_plan for n in nodes})
-            all_from_ast = all(fa for _, _, _, _, fa, _, _ in uncached_plan)
-            baseline_s = 1.0
-            if all_impacted:
-                rem = max(2.0, deadline - time.monotonic())
-                b_plan = build_pytest_target_plan(
-                    all_impacted,
-                    tmp_parent,
-                    known_counts_by_file=known_counts_by_file,
-                    from_file_level_ast=all_from_ast,
-                    tag="gate2_baseline",
-                )
-                b_env = _mirror_env(mirror_root, env, nodeids_file=b_plan.nodeids_file)
-                b_cmd = _build_mirror_pytest_cmd(python_exe, b_plan)
-                b_t0 = time.monotonic()
-                b_res = run_command(
-                    b_cmd,
-                    cwd=mirror_root,
-                    timeout_s=rem,
-                    env=b_env,
-                )
-                tool_ms_total += b_res.elapsed_ms
-                baseline_s = max(0.1, time.monotonic() - b_t0)
-                raw_log_lines.append(
-                    f"=== mirror baseline (rc={b_res.returncode}, {baseline_s:.2f}s) ===\n"
-                    f"{b_res.combined_output}"
-                )
-                if b_res.timed_out or b_res.missing_binary or b_res.error or b_res.returncode != 0:
-                    err = (
-                        b_res.error
-                        or f"isolated mutation baseline check failed (rc={b_res.returncode})"
+        # 4a. Handle files with no impacted tests first (instant survived classification)
+        scheduled_raw: list[tuple[int, FileChange, bool, list[str], bool, MutantSpec]] = []
+        for file_idx, (
+            ch,
+            tier,
+            blocking,
+            impacted_nodes,
+            from_ast_fallback,
+            muts,
+            chash,
+        ) in enumerate(uncached_plan):
+            if not impacted_nodes:
+                per_file_gaps[file_idx].append(f"no_impacted_tests_for_{tier}_risk:{ch.path}")
+                gaps.append(per_file_gaps[file_idx][-1])
+                for m in muts:
+                    if evaluated_so_far + len(scheduled_raw) >= max_muts:
+                        budget_reached = True
+                        per_file_complete[file_idx] = False
+                        break
+                    evaluated_so_far += 1
+                    rc_hash = make_root_cause_hash(
+                        "gate2",
+                        "surviving_mutant",
+                        m.file_path,
+                        str(m.line_no),
+                        m.mutant_id,
                     )
-                    baseline_inconclusive = CheckOutcome(
-                        check_id="gate2.mutation",
-                        gate=2,
-                        status=CHECK_INCONCLUSIVE,
-                        decisive=True,
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        tool_version=tool_ver,
-                        reason=err[:160],
-                        findings=[
-                            Finding(
-                                gate=2,
-                                kind="tool_error",
-                                attribution="environment",
-                                location="",
-                                rule="timeout" if b_res.timed_out else "mutation_baseline_error",
-                                summary=err[:240],
-                            )
-                        ],
+                    rec = {
+                        "mutant_id": m.mutant_id,
+                        "root_cause_hash": rc_hash,
+                        "file_path": m.file_path,
+                        "line_no": m.line_no,
+                        "operator": m.operator,
+                        "original_snippet": m.original_snippet,
+                        "mutated_snippet": m.mutated_snippet,
+                        "unified_diff": m.unified_diff,
+                        "impacted_tests": [],
+                        "status": "survived",
+                    }
+                    per_file_counts[file_idx]["survived"] += 1
+                    survived += 1
+                    per_file_records[file_idx].append(rec)
+                    all_records_with_blocking.append((rec, blocking))
+                per_file_records[file_idx].sort(key=_mutant_record_sort_key)
+                if per_file_complete[file_idx] and per_file_counts[file_idx]["errors"] == 0:
+                    db.store_cache(
+                        f"gate2.mutation:{ch.path}",
+                        chash,
+                        tool_ver,
+                        CHECK_FAIL
+                        if (per_file_counts[file_idx]["survived"] and blocking)
+                        else CHECK_PASS,
+                        {
+                            "killed": per_file_counts[file_idx]["killed"],
+                            "survived": per_file_counts[file_idx]["survived"],
+                            "timeouts": per_file_counts[file_idx]["timeouts"],
+                            "gaps": per_file_gaps[file_idx],
+                            "records": per_file_records[file_idx],
+                            "raw_bytes": 0,
+                        },
+                        "",
                     )
+                continue
 
-            if baseline_inconclusive is None:
-                per_mutant_timeout = (
-                    contract.gate2.per_mutant_timeout_s
-                    if contract.gate2.per_mutant_timeout_s is not None
-                    else max(5.0, 3.0 * baseline_s)
+            for m in muts:
+                if evaluated_so_far + len(scheduled_raw) >= max_muts:
+                    budget_reached = True
+                    per_file_complete[file_idx] = False
+                    break
+                scheduled_raw.append((file_idx, ch, blocking, impacted_nodes, from_ast_fallback, m))
+
+        # 4b. Run scheduled mutants across isolated per-worker mirrors under shared deadline
+        if scheduled_raw:
+            tmp_parent = Path(tempfile.mkdtemp(prefix="invaris-mut-"))
+            mirror_0 = tmp_parent / "worker_0" / "repo"
+            try:
+                _copy_repo_to_mirror(root, mirror_0, repo_files=repo_file_list)
+
+                # Baseline check inside isolated copy across impacted tests (never mutate if broken)
+                all_impacted = sorted(
+                    {n for _, _, _, nodes, _, _, _ in uncached_plan if nodes for n in nodes}
                 )
-
-                for file_idx, (
-                    ch,
-                    tier,
-                    blocking,
-                    impacted_nodes,
-                    from_ast_fallback,
-                    muts,
-                    chash,
-                ) in enumerate(uncached_plan):
-                    file_records: list[dict] = []
-                    file_gaps: list[str] = []
-                    f_killed = 0
-                    f_survived = 0
-                    f_timeouts = 0
-                    f_errors = 0
-                    file_complete = True
-
-                    if not impacted_nodes:
-                        file_gaps.append(f"no_impacted_tests_for_{tier}_risk:{ch.path}")
-                        gaps.append(file_gaps[-1])
-                        for m in muts:
-                            if evaluated_so_far >= max_muts:
-                                budget_reached = True
-                                file_complete = False
-                                break
-                            evaluated_so_far += 1
-                            rc_hash = make_root_cause_hash(
-                                "gate2",
-                                "surviving_mutant",
-                                m.file_path,
-                                str(m.line_no),
-                                m.mutant_id,
-                            )
-                            rec = {
-                                "mutant_id": m.mutant_id,
-                                "root_cause_hash": rc_hash,
-                                "file_path": m.file_path,
-                                "line_no": m.line_no,
-                                "operator": m.operator,
-                                "original_snippet": m.original_snippet,
-                                "mutated_snippet": m.mutated_snippet,
-                                "unified_diff": m.unified_diff,
-                                "impacted_tests": [],
-                                "status": "survived",
-                            }
-                            f_survived += 1
-                            survived += 1
-                            file_records.append(rec)
-                            all_mutant_records.append(rec)
-                            if blocking:
-                                blocking_findings.append(_mutant_finding(rec, contract.tools.test))
-                            else:
-                                gaps.append(
-                                    f"advisory surviving mutant at {m.file_path}:{m.line_no}: "
-                                    f"`{m.original_snippet}` -> `{m.mutated_snippet}`"
-                                )
-                        if file_complete and f_errors == 0:
-                            db.store_cache(
-                                f"gate2.mutation:{ch.path}",
-                                chash,
-                                tool_ver,
-                                CHECK_FAIL if (f_survived and blocking) else CHECK_PASS,
-                                {
-                                    "killed": f_killed,
-                                    "survived": f_survived,
-                                    "timeouts": f_timeouts,
-                                    "gaps": file_gaps,
-                                    "records": file_records,
-                                    "raw_bytes": 0,
-                                },
-                                "",
-                            )
-                        continue
-
-                    target_mirror_file = mirror_root / ch.path
-                    orig_bytes = target_mirror_file.read_bytes()
-                    m_plan = build_pytest_target_plan(
-                        impacted_nodes,
+                all_from_ast = all(fa for _, _, _, nodes, fa, _, _ in uncached_plan if nodes)
+                baseline_s = 1.0
+                if all_impacted:
+                    rem = max(2.0, deadline - time.monotonic())
+                    b_plan = build_pytest_target_plan(
+                        all_impacted,
                         tmp_parent,
                         known_counts_by_file=known_counts_by_file,
-                        from_file_level_ast=from_ast_fallback,
-                        tag=f"gate2_f{file_idx}",
+                        from_file_level_ast=all_from_ast,
+                        tag="gate2_baseline",
                     )
-                    m_env = _mirror_env(mirror_root, env, nodeids_file=m_plan.nodeids_file)
-                    m_cmd = _build_mirror_pytest_cmd(python_exe, m_plan)
+                    b_env = _mirror_env(mirror_0, env, nodeids_file=b_plan.nodeids_file)
+                    b_cmd = _build_mirror_pytest_cmd(python_exe, b_plan)
+                    b_t0 = time.monotonic()
+                    b_res = run_command(
+                        b_cmd,
+                        cwd=mirror_0,
+                        timeout_s=rem,
+                        env=b_env,
+                    )
+                    b_t1 = time.monotonic()
+                    tool_intervals.append((b_t0, b_t1))
+                    baseline_s = max(0.1, b_t1 - b_t0)
+                    raw_log_lines.append(
+                        f"=== mirror baseline (rc={b_res.returncode}, {baseline_s:.2f}s) ===\n"
+                        f"{b_res.combined_output}"
+                    )
+                    if (
+                        b_res.timed_out
+                        or b_res.missing_binary
+                        or b_res.error
+                        or b_res.returncode != 0
+                    ):
+                        err = (
+                            b_res.error
+                            or f"isolated mutation baseline check failed (rc={b_res.returncode})"
+                        )
+                        baseline_inconclusive = CheckOutcome(
+                            check_id="gate2.mutation",
+                            gate=2,
+                            status=CHECK_INCONCLUSIVE,
+                            decisive=True,
+                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                            tool_version=tool_ver,
+                            reason=err[:160],
+                            findings=[
+                                Finding(
+                                    gate=2,
+                                    kind="tool_error",
+                                    attribution="environment",
+                                    location="",
+                                    rule="timeout"
+                                    if b_res.timed_out
+                                    else "mutation_baseline_error",
+                                    summary=err[:240],
+                                )
+                            ],
+                        )
 
-                    for m in muts:
-                        if evaluated_so_far >= max_muts:
-                            budget_reached = True
-                            file_complete = False
-                            break
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.2:
-                            budget_reached = True
-                            file_complete = False
-                            break
+                if baseline_inconclusive is None:
+                    per_mutant_timeout = (
+                        contract.gate2.per_mutant_timeout_s
+                        if contract.gate2.per_mutant_timeout_s is not None
+                        else max(5.0, 3.0 * baseline_s)
+                    )
 
-                        evaluated_so_far += 1
-                        step_timeout = min(per_mutant_timeout, rem)
-                        try:
-                            target_mirror_file.write_text(m.mutated_source, encoding="utf-8")
-                            m_res = run_command(
-                                m_cmd,
-                                cwd=mirror_root,
-                                timeout_s=step_timeout,
-                                env=m_env,
+                    # Build per-file target plans and cache original file bytes once from mirror_0
+                    plan_by_file: dict[int, tuple[list[str], Path | None]] = {}
+                    orig_bytes_by_path: dict[str, bytes] = {}
+                    work_items: list[_MutantWorkItem] = []
+                    for (
+                        file_idx,
+                        ch,
+                        blocking,
+                        impacted_nodes,
+                        from_ast_fallback,
+                        m,
+                    ) in scheduled_raw:
+                        if file_idx not in plan_by_file:
+                            m_plan = build_pytest_target_plan(
+                                impacted_nodes,
+                                tmp_parent,
+                                known_counts_by_file=known_counts_by_file,
+                                from_file_level_ast=from_ast_fallback,
+                                tag=f"gate2_f{file_idx}",
                             )
-                        finally:
-                            target_mirror_file.write_bytes(orig_bytes)
+                            m_cmd = _build_mirror_pytest_cmd(python_exe, m_plan)
+                            plan_by_file[file_idx] = (m_cmd, m_plan.nodeids_file)
+                        if ch.path not in orig_bytes_by_path:
+                            orig_bytes_by_path[ch.path] = (mirror_0 / ch.path).read_bytes()
+                        m_cmd, nodeids_file = plan_by_file[file_idx]
+                        work_items.append(
+                            _MutantWorkItem(
+                                file_idx=file_idx,
+                                file_path=ch.path,
+                                blocking=blocking,
+                                impacted_nodes=impacted_nodes,
+                                mutant=m,
+                                cmd=m_cmd,
+                                nodeids_file=nodeids_file,
+                            )
+                        )
 
-                        tool_ms_total += m_res.elapsed_ms
+                    worker_count = min(
+                        max(1, contract.gate2.max_workers),
+                        os.cpu_count() or 1,
+                        len(work_items),
+                    )
+                    state_lock = threading.Lock()
+                    next_idx = 0
+                    executed_results: list[tuple[_MutantWorkItem, str, int | None, int, str]] = []
+                    worker_intervals: list[tuple[float, float]] = []
 
-                        if m_res.timed_out:
-                            m_status = "timeout"
-                            f_timeouts += 1
+                    def _run_worker(worker_idx: int) -> None:
+                        nonlocal next_idx
+                        if worker_idx == 0:
+                            w_mirror = mirror_0
+                        else:
+                            if deadline - time.monotonic() <= 0.2:
+                                return
+                            w_mirror = tmp_parent / f"worker_{worker_idx}" / "repo"
+                            _copy_repo_to_mirror(root, w_mirror, repo_files=repo_file_list)
+
+                        env_by_file: dict[int, dict[str, str]] = {}
+                        while True:
+                            with state_lock:
+                                rem = deadline - time.monotonic()
+                                if next_idx >= len(work_items) or rem <= 0.2:
+                                    break
+                                work = work_items[next_idx]
+                                next_idx += 1
+
+                            w_env = env_by_file.get(work.file_idx)
+                            if w_env is None:
+                                w_env = _mirror_env(w_mirror, env, nodeids_file=work.nodeids_file)
+                                env_by_file[work.file_idx] = w_env
+
+                            target_file = w_mirror / work.file_path
+                            orig_bytes = orig_bytes_by_path[work.file_path]
+                            step_timeout = min(per_mutant_timeout, max(0.2, rem))
+                            sub_t0 = 0.0
+                            sub_t1 = 0.0
+                            try:
+                                target_file.write_text(work.mutant.mutated_source, encoding="utf-8")
+                                sub_t0 = time.monotonic()
+                                m_res = run_command(
+                                    work.cmd,
+                                    cwd=w_mirror,
+                                    timeout_s=step_timeout,
+                                    env=w_env,
+                                )
+                                sub_t1 = time.monotonic()
+                            finally:
+                                target_file.write_bytes(orig_bytes)
+
+                            if m_res.timed_out:
+                                m_status = "timeout"
+                            elif m_res.returncode == 1:
+                                m_status = "killed"
+                            elif m_res.returncode == 0:
+                                m_status = "survived"
+                            else:
+                                m_status = "error"
+
+                            m = work.mutant
+                            log_line = (
+                                f"[{m.mutant_id}] {m.file_path}:{m.line_no} {m.operator} -> "
+                                f"{m_status} (rc={m_res.returncode}, {m_res.elapsed_ms}ms)"
+                            )
+                            with state_lock:
+                                if sub_t1 > sub_t0:
+                                    worker_intervals.append((sub_t0, sub_t1))
+                                executed_results.append(
+                                    (work, m_status, m_res.returncode, m_res.elapsed_ms, log_line)
+                                )
+
+                    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                        futures = [pool.submit(_run_worker, w) for w in range(worker_count)]
+                        for fut in futures:
+                            fut.result()
+
+                    tool_intervals.extend(worker_intervals)
+                    if next_idx < len(work_items):
+                        budget_reached = True
+                        for unrun in work_items[next_idx:]:
+                            per_file_complete[unrun.file_idx] = False
+
+                    evaluated_so_far += len(executed_results)
+                    executed_results.sort(
+                        key=lambda row: (
+                            row[0].mutant.file_path,
+                            row[0].mutant.line_no,
+                            row[0].mutant.operator,
+                            row[0].mutant.original_snippet,
+                            row[0].mutant.mutated_snippet,
+                            row[0].mutant.mutant_id,
+                        )
+                    )
+
+                    for work, m_status, _rc, _ms, log_line in executed_results:
+                        m = work.mutant
+                        if m_status == "timeout":
+                            per_file_counts[work.file_idx]["timeouts"] += 1
                             timeouts += 1
-                        elif m_res.returncode == 1:
-                            m_status = "killed"
-                            f_killed += 1
+                        elif m_status == "killed":
+                            per_file_counts[work.file_idx]["killed"] += 1
                             killed += 1
-                        elif m_res.returncode == 0:
-                            m_status = "survived"
-                            f_survived += 1
+                        elif m_status == "survived":
+                            per_file_counts[work.file_idx]["survived"] += 1
                             survived += 1
                         else:
-                            m_status = "error"
-                            f_errors += 1
+                            per_file_counts[work.file_idx]["errors"] += 1
                             errors += 1
 
-                        raw_log_lines.append(
-                            f"[{m.mutant_id}] {m.file_path}:{m.line_no} {m.operator} -> {m_status} "
-                            f"(rc={m_res.returncode}, {m_res.elapsed_ms}ms)"
-                        )
+                        raw_log_lines.append(log_line)
                         rc_hash = make_root_cause_hash(
                             "gate2", "surviving_mutant", m.file_path, str(m.line_no), m.mutant_id
                         )
@@ -1107,42 +1274,63 @@ def run_gate2(
                             "original_snippet": m.original_snippet,
                             "mutated_snippet": m.mutated_snippet,
                             "unified_diff": m.unified_diff,
-                            "impacted_tests": impacted_nodes,
+                            "impacted_tests": work.impacted_nodes,
                             "status": m_status,
                         }
-                        file_records.append(rec)
-                        all_mutant_records.append(rec)
-                        if m_status == "survived":
-                            if blocking:
-                                blocking_findings.append(_mutant_finding(rec, contract.tools.test))
-                            else:
-                                gaps.append(
-                                    f"advisory surviving mutant at {m.file_path}:{m.line_no}: "
-                                    f"`{m.original_snippet}` -> `{m.mutated_snippet}`"
-                                )
+                        per_file_records[work.file_idx].append(rec)
+                        all_records_with_blocking.append((rec, work.blocking))
 
-                    if file_complete and f_errors == 0:
-                        rec_json = json.dumps(file_records)
-                        db.store_cache(
-                            f"gate2.mutation:{ch.path}",
-                            chash,
-                            tool_ver,
-                            CHECK_FAIL if (f_survived and blocking) else CHECK_PASS,
-                            {
-                                "killed": f_killed,
-                                "survived": f_survived,
-                                "timeouts": f_timeouts,
-                                "gaps": file_gaps,
-                                "records": file_records,
-                                "raw_bytes": len(rec_json.encode("utf-8")),
-                                "raw_tokens": estimate_tokens(rec_json),
-                            },
-                            f".invaris/runs/{run_id}/gate2.mutants.json",
-                        )
-                    if budget_reached:
-                        break
-        finally:
-            shutil.rmtree(tmp_parent, ignore_errors=True)
+                    for file_idx, (
+                        ch,
+                        _tier,
+                        blocking,
+                        impacted_nodes,
+                        _from_ast,
+                        _muts,
+                        chash,
+                    ) in enumerate(uncached_plan):
+                        if not impacted_nodes:
+                            continue
+                        per_file_records[file_idx].sort(key=_mutant_record_sort_key)
+                        if per_file_complete[file_idx] and per_file_counts[file_idx]["errors"] == 0:
+                            rec_json = json.dumps(per_file_records[file_idx])
+                            db.store_cache(
+                                f"gate2.mutation:{ch.path}",
+                                chash,
+                                tool_ver,
+                                (
+                                    CHECK_FAIL
+                                    if (per_file_counts[file_idx]["survived"] and blocking)
+                                    else CHECK_PASS
+                                ),
+                                {
+                                    "killed": per_file_counts[file_idx]["killed"],
+                                    "survived": per_file_counts[file_idx]["survived"],
+                                    "timeouts": per_file_counts[file_idx]["timeouts"],
+                                    "gaps": per_file_gaps[file_idx],
+                                    "records": per_file_records[file_idx],
+                                    "raw_bytes": len(rec_json.encode("utf-8")),
+                                    "raw_tokens": estimate_tokens(rec_json),
+                                },
+                                f".invaris/runs/{run_id}/gate2.mutants.json",
+                            )
+            finally:
+                shutil.rmtree(tmp_parent, ignore_errors=True)
+
+    # Deterministic final ordering across all cached + newly evaluated mutants & findings
+    all_records_with_blocking.sort(key=lambda pair: _mutant_record_sort_key(pair[0]))
+    all_mutant_records: list[dict] = []
+    blocking_findings: list[Finding] = []
+    for rec, blocking in all_records_with_blocking:
+        all_mutant_records.append(rec)
+        if rec.get("status") == "survived":
+            if blocking:
+                blocking_findings.append(_mutant_finding(rec, contract.tools.test))
+            else:
+                gaps.append(
+                    f"advisory surviving mutant at {rec['file_path']}:{rec['line_no']}: "
+                    f"`{rec['original_snippet']}` -> `{rec['mutated_snippet']}`"
+                )
 
     if budget_reached:
         t_cap = contract.budgets.gate2_timeout_s
@@ -1160,10 +1348,14 @@ def run_gate2(
     mut_text = json.dumps(all_mutant_records, indent=2) + "\n"
     mut_art, _mut_bytes = db.write_artifact(run_id, "gate2.mutants.json", mut_text)
 
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    tool_ms_total = min(elapsed_ms, _merged_wall_ms(tool_intervals))
+
     if baseline_inconclusive is not None:
         baseline_inconclusive.artifact_path = log_art
         baseline_inconclusive.raw_bytes = raw_bytes_total
         baseline_inconclusive.raw_tokens_est = raw_tokens_total
+        baseline_inconclusive.elapsed_ms = elapsed_ms
         baseline_inconclusive.tool_elapsed_ms = tool_ms_total
         return Gate2Result(
             outcomes=[baseline_inconclusive],
@@ -1176,7 +1368,7 @@ def run_gate2(
             gaps=gaps,
             raw_bytes_suppressed=raw_bytes_total,
             raw_tokens_est=raw_tokens_total,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=elapsed_ms,
             tool_elapsed_ms=tool_ms_total,
             mutants_artifact_path=mut_art,
         )
@@ -1207,7 +1399,7 @@ def run_gate2(
         status=status,
         decisive=True,
         cached=bool(cached_files and not uncached_plan),
-        elapsed_ms=int((time.monotonic() - t0) * 1000),
+        elapsed_ms=elapsed_ms,
         tool_elapsed_ms=tool_ms_total,
         tool_version=tool_ver,
         reason=reason,
@@ -1227,7 +1419,7 @@ def run_gate2(
         gaps=gaps,
         raw_bytes_suppressed=raw_bytes_total,
         raw_tokens_est=raw_tokens_total,
-        elapsed_ms=int((time.monotonic() - t0) * 1000),
+        elapsed_ms=elapsed_ms,
         tool_elapsed_ms=tool_ms_total,
         mutants_artifact_path=mut_art,
     )

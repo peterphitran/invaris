@@ -96,6 +96,7 @@ class Gate2Config:
     mutate_medium: bool = False
     strict_medium_mutation: bool = False
     per_mutant_timeout_s: float | None = None
+    max_workers: int = 4
 
 
 @dataclass(frozen=True)
@@ -182,6 +183,7 @@ class Contract:
             "[gate2]",
             f"mutate_medium = {'true' if self.gate2.mutate_medium else 'false'}",
             f"strict_medium_mutation = {'true' if self.gate2.strict_medium_mutation else 'false'}",
+            f"max_workers = {self.gate2.max_workers}",
             "",
             "[integrity]",
             f"protected_paths = {_arr(self.integrity.protected_paths)}",
@@ -250,10 +252,10 @@ def _pos_float(tbl: dict, key: str, default: float) -> float:
     return float(val)
 
 
-def _pos_int(tbl: dict, key: str, default: int) -> int:
+def _pos_int(tbl: dict, key: str, default: int, *, section: str = "budgets") -> int:
     val = tbl.get(key, default)
     if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise ContractError(f"[budgets].{key} must be a positive integer")
+        raise ContractError(f"[{section}].{key} must be a positive integer")
     return val
 
 
@@ -318,6 +320,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         mutate_medium=_bool(g2_raw, "mutate_medium", False, section="gate2"),
         strict_medium_mutation=_bool(g2_raw, "strict_medium_mutation", False, section="gate2"),
         per_mutant_timeout_s=float(pmt) if pmt is not None else None,
+        max_workers=_pos_int(g2_raw, "max_workers", 4, section="gate2"),
     )
 
     integ = _req_dict(raw, "integrity")
