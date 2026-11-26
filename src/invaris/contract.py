@@ -76,6 +76,9 @@ class BudgetsConfig:
     cold_start_max_tests: int = 200
 
 
+VALID_BASE_PROBE_MODES = ("off", "advisory", "strict")
+
+
 @dataclass(frozen=True)
 class Gate1Config:
     strict_diff_coverage: bool = True
@@ -83,6 +86,7 @@ class Gate1Config:
     high_min_branch_coverage: float = 90.0
     medium_min_branch_coverage: float = 80.0
     low_min_branch_coverage: float = 0.0
+    new_test_base_probe: str = "advisory"
 
     def min_coverage_for_tier(self, tier: str) -> float:
         if tier == "high":
@@ -180,6 +184,7 @@ class Contract:
             f"high_min_branch_coverage = {_num(self.gate1.high_min_branch_coverage)}",
             f"medium_min_branch_coverage = {_num(self.gate1.medium_min_branch_coverage)}",
             f"low_min_branch_coverage = {_num(self.gate1.low_min_branch_coverage)}",
+            f"new_test_base_probe = {_q(self.gate1.new_test_base_probe)}",
             "",
             "[gate2]",
             f"mutate_medium = {'true' if self.gate2.mutate_medium else 'false'}",
@@ -278,6 +283,21 @@ def _pct_float(tbl: dict, key: str, default: float, *, section: str = "gate1") -
     return float(val)
 
 
+def _choice(
+    tbl: dict,
+    key: str,
+    default: str,
+    allowed: Sequence[str],
+    *,
+    section: str = "gate1",
+) -> str:
+    val = tbl.get(key, default)
+    if not isinstance(val, str) or val not in allowed:
+        opts = ", ".join(repr(a) for a in allowed)
+        raise ContractError(f"[{section}].{key} must be one of {opts}; got {val!r}")
+    return val
+
+
 def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     try:
         raw = tomllib.loads(text)
@@ -311,6 +331,13 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         high_min_branch_coverage=_pct_float(g1_raw, "high_min_branch_coverage", 90.0),
         medium_min_branch_coverage=_pct_float(g1_raw, "medium_min_branch_coverage", 80.0),
         low_min_branch_coverage=_pct_float(g1_raw, "low_min_branch_coverage", 0.0),
+        new_test_base_probe=_choice(
+            g1_raw,
+            "new_test_base_probe",
+            "advisory",
+            VALID_BASE_PROBE_MODES,
+            section="gate1",
+        ),
     )
 
     g2_raw = _req_dict(raw, "gate2")

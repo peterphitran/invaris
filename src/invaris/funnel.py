@@ -21,10 +21,23 @@ from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.adapters.ruff import RUFF_CONFIG_FILES, run_ruff_format, run_ruff_lint
 from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
-from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
+from invaris.contract import (
+    CONTRACT_REL_PATH,
+    Contract,
+    ContractError,
+    load_contract,
+    matches_any_glob,
+    resolve_repo_python,
+)
 from invaris.evidence_db import EvidenceDB
+from invaris.head_baseline import probe_new_tests_on_base
 from invaris.import_graph import bfs, build_import_graph
-from invaris.integrity import INTEGRITY_CHECK_ID, INTEGRITY_VERSION, check_integrity
+from invaris.integrity import (
+    INTEGRITY_CHECK_ID,
+    INTEGRITY_VERSION,
+    check_integrity,
+    is_contract_newly_added,
+)
 from invaris.mutator import Gate2Result, run_gate2
 from invaris.snapshot import (
     Snapshot,
@@ -36,6 +49,7 @@ from invaris.snapshot import (
 )
 from invaris.verdict import (
     CHECK_FAIL,
+    CHECK_INCONCLUSIVE,
     CHECK_PASS,
     INCONCLUSIVE,
     PASS,
@@ -43,6 +57,8 @@ from invaris.verdict import (
     Finding,
     aggregate_verdict,
     estimate_tokens,
+    format_tautological_gap,
+    make_tautological_finding,
 )
 
 MAX_INLINE_FINDINGS = 5
@@ -179,6 +195,255 @@ def _gate0_summary_line(outcomes: Sequence[CheckOutcome], gate_verdict: str, sec
     cached = sum(1 for o in outcomes if o.cached)
     ran = len(outcomes) - cached
     return f"{gate_verdict} (cached: {cached}, ran: {ran}, {sec:.2f}s)"
+
+
+def _derive_test_dirs(contract: Contract) -> list[str]:
+    """Extract literal leading directory prefixes from `protected_test_globs`."""
+    dirs: set[str] = set()
+    for pat in contract.integrity.protected_test_globs:
+        norm = pat.replace("\\", "/").lstrip("./")
+        parts: list[str] = []
+        for part in norm.split("/"):
+            if any(ch in part for ch in ("*", "?", "[")):
+                break
+            if part:
+                parts.append(part)
+        if parts and parts[0] != "src":
+            dirs.add("/".join(parts))
+    return sorted(dirs)
+
+
+def _is_under_test_dir(rel_path: str, test_dirs: Sequence[str]) -> bool:
+    return any(rel_path == d or rel_path.startswith(f"{d}/") for d in test_dirs if d and d != ".")
+
+
+def _classify_probe_paths(
+    snapshot: Snapshot,
+    contract: Contract,
+    collected_by_file: Mapping[str, list[str]],
+) -> tuple[list[str], list[str], list[str]]:
+    """Return `(changed_prod_paths, changed_test_paths, overlay_paths)` from `snapshot`."""
+    root = snapshot.repo_root
+    collected_files = set(collected_by_file.keys())
+    test_dirs = _derive_test_dirs(contract)
+
+    changed_prod: list[str] = []
+    changed_tests: list[str] = []
+    overlay: list[str] = []
+
+    for ch in snapshot.changes:
+        rel = ch.path
+        exists_working = ch.status != "D" and (root / rel).is_file()
+        in_collected = rel in collected_files
+        matches_test_glob = matches_any_glob(rel, contract.integrity.protected_test_globs)
+        is_conftest = Path(rel).name == "conftest.py"
+        in_test_dir = _is_under_test_dir(rel, test_dirs)
+
+        if (
+            exists_working
+            and rel.endswith(".py")
+            and (
+                in_collected
+                or (
+                    matches_test_glob
+                    and not is_conftest
+                    and (Path(rel).name.startswith("test_") or Path(rel).name.endswith("_test.py"))
+                )
+            )
+        ):
+            changed_tests.append(rel)
+
+        if exists_working and (in_collected or matches_test_glob or is_conftest or in_test_dir):
+            overlay.append(rel)
+
+        if (
+            rel.startswith(".invaris/")
+            or in_collected
+            or matches_test_glob
+            or is_conftest
+            or in_test_dir
+        ):
+            continue
+        if rel.endswith((".py", ".pyi")) or (
+            rel.startswith("src/") and not rel.endswith((".md", ".rst", ".txt"))
+        ):
+            changed_prod.append(rel)
+
+    return sorted(set(changed_prod)), sorted(set(changed_tests)), sorted(set(overlay))
+
+
+def _run_gate1_base_probe(
+    snapshot: Snapshot,
+    contract: Contract,
+    db: EvidenceDB,
+    run_id: str,
+    g1_result: Gate1Result,
+    *,
+    no_cache: bool,
+    env: Mapping[str, str] | None,
+) -> None:
+    """Run the Gate 1 new-test fail-on-base probe when all trigger conditions hold."""
+    mode = contract.gate1.new_test_base_probe
+    if mode == "off":
+        return
+
+    changed_prod, changed_tests, overlay_paths = _classify_probe_paths(
+        snapshot, contract, g1_result.collected_by_file
+    )
+    if not changed_prod or not changed_tests:
+        return
+
+    candidate_nodeids = [
+        nid for tf in changed_tests for nid in g1_result.collected_by_file.get(tf, ())
+    ]
+    if not candidate_nodeids:
+        return
+
+    changes_by_path = {ch.path: ch for ch in snapshot.changes}
+    remaining = max(0.5, contract.budgets.gate1_timeout_s - (g1_result.elapsed_ms / 1000.0))
+    log_rel_hint = f".invaris/runs/{run_id}/gate1.base_probe.log"
+
+    probe_res = probe_new_tests_on_base(
+        snapshot.repo_root,
+        snapshot.base_sha,
+        changed_tests,
+        overlay_paths,
+        changes_by_path,
+        candidate_nodeids,
+        g1_result.python_exe or resolve_repo_python(snapshot.repo_root, contract),
+        remaining,
+        db=db,
+        tool_version=g1_result.tool_version,
+        artifact_path=log_rel_hint,
+        no_cache=no_cache,
+        env=env,
+    )
+
+    g1_result.elapsed_ms += probe_res.elapsed_ms
+    g1_result.tool_elapsed_ms += probe_res.tool_elapsed_ms
+    if probe_res.cached:
+        g1_result.cache_hits += 1
+
+    log_art = probe_res.artifact_path
+    if not probe_res.cached and probe_res.raw_output:
+        log_art, log_bytes = db.write_artifact(run_id, "gate1.base_probe.log", probe_res.raw_output)
+        g1_result.raw_bytes_suppressed += log_bytes
+        g1_result.raw_tokens_est += estimate_tokens(probe_res.raw_output)
+    elif probe_res.cached and probe_res.raw_bytes > 0:
+        g1_result.raw_bytes_suppressed += probe_res.raw_bytes
+        g1_result.raw_tokens_est += probe_res.raw_tokens_est
+
+    n = len(probe_res.target_nodeids)
+    cache_tag = "/cached" if probe_res.cached else ""
+
+    if probe_res.status == "skipped":
+        g1_result.base_probe_summary = "skipped"
+        return
+
+    if probe_res.status == "discriminating":
+        g1_result.base_probe_summary = f"pass{cache_tag} ({n})"
+        g1_result.outcomes.append(
+            CheckOutcome(
+                check_id="gate1.base_probe",
+                gate=1,
+                status=CHECK_PASS,
+                decisive=(mode == "strict"),
+                cached=probe_res.cached,
+                elapsed_ms=probe_res.elapsed_ms,
+                tool_elapsed_ms=probe_res.tool_elapsed_ms,
+                tool_version=g1_result.tool_version,
+                reason=probe_res.reason,
+                artifact_path=log_art,
+            )
+        )
+        return
+
+    if probe_res.status == "tautological_new_tests":
+        if mode == "advisory":
+            g1_result.base_probe_summary = f"advisory_gap{cache_tag} ({n})"
+            g1_result.gaps.append(
+                format_tautological_gap(snapshot.base_sha, probe_res.target_nodeids)
+            )
+            g1_result.outcomes.append(
+                CheckOutcome(
+                    check_id="gate1.base_probe",
+                    gate=1,
+                    status=CHECK_FAIL,
+                    decisive=False,
+                    cached=probe_res.cached,
+                    elapsed_ms=probe_res.elapsed_ms,
+                    tool_elapsed_ms=probe_res.tool_elapsed_ms,
+                    tool_version=g1_result.tool_version,
+                    reason=probe_res.reason,
+                    artifact_path=log_art,
+                )
+            )
+            return
+
+        g1_result.base_probe_summary = f"fail{cache_tag} ({n})"
+        finding = make_tautological_finding(
+            snapshot.base_sha,
+            probe_res.target_nodeids,
+            selection_mode=probe_res.selection_mode,
+        )
+        detail_records = [
+            {
+                "root_cause_hash": finding.root_cause_hash,
+                "rule": finding.rule,
+                "base_sha": snapshot.base_sha,
+                "selection_mode": probe_res.selection_mode,
+                "probed_count": n,
+                "nodeids": list(probe_res.target_nodeids),
+                "overlay_paths": list(probe_res.overlay_paths),
+                "minimal_command": finding.minimal_cmd,
+                "longrepr_sample": probe_res.raw_output[:4000],
+            }
+        ]
+        details_art, _det_bytes = db.write_artifact(
+            run_id, "gate1.base_probe.json", json.dumps(detail_records, indent=2) + "\n"
+        )
+        g1_result.outcomes.append(
+            CheckOutcome(
+                check_id="gate1.base_probe",
+                gate=1,
+                status=CHECK_FAIL,
+                decisive=True,
+                cached=probe_res.cached,
+                elapsed_ms=probe_res.elapsed_ms,
+                tool_elapsed_ms=probe_res.tool_elapsed_ms,
+                tool_version=g1_result.tool_version,
+                reason=probe_res.reason,
+                findings=[finding],
+                artifact_path=details_art,
+            )
+        )
+        return
+
+    g1_result.base_probe_summary = "inconclusive"
+    g1_result.gaps.append(f"base_probe_inconclusive: {probe_res.reason[:200]}")
+    inc_finding = Finding(
+        gate=1,
+        kind="tool_error",
+        attribution="environment",
+        location="",
+        rule=probe_res.error_rule or "base_probe_error",
+        summary=probe_res.reason[:240],
+    )
+    g1_result.outcomes.append(
+        CheckOutcome(
+            check_id="gate1.base_probe",
+            gate=1,
+            status=CHECK_INCONCLUSIVE,
+            decisive=True,
+            cached=False,
+            elapsed_ms=probe_res.elapsed_ms,
+            tool_elapsed_ms=probe_res.tool_elapsed_ms,
+            tool_version=g1_result.tool_version,
+            reason=probe_res.reason,
+            findings=[inc_finding],
+            artifact_path=log_art,
+        )
+    )
 
 
 def _error_verdict(
@@ -524,7 +789,10 @@ def verify_patch(
 
                 # Brownfield safety: when verifying a non-empty patch whose tool configs were not
                 # edited, static errors strictly in unrelated untouched files are pre-existing.
-                cfg_edited = bool(changed_set & set(cfg_names))
+                tool_cfg_set = set(cfg_names) - (
+                    {CONTRACT_REL_PATH.as_posix()} if is_contract_newly_added(snapshot) else set()
+                )
+                cfg_edited = bool(changed_set & tool_cfg_set)
                 if (
                     out.status == CHECK_FAIL
                     and changed_set
@@ -585,6 +853,17 @@ def verify_patch(
                 import_graph=shared_import_graph,
             )
             g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
+            if g1_verdict == PASS and contract.gate1.new_test_base_probe != "off":
+                _run_gate1_base_probe(
+                    snapshot,
+                    contract,
+                    db,
+                    run_id,
+                    g1_result,
+                    no_cache=no_cache,
+                    env=env,
+                )
+                g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
             gates["gate1_behavior_coverage"] = g1_result.summary_line(g1_verdict)
             all_outcomes.extend(g1_result.outcomes)
             pre_existing_objs.extend(g1_result.pre_existing_findings)

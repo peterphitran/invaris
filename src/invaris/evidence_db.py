@@ -89,6 +89,17 @@ CREATE TABLE IF NOT EXISTS follow_up_events (
     elapsed_ms INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS base_probe_cache (
+    base_sha TEXT NOT NULL,
+    changed_test_files_hash TEXT NOT NULL,
+    target_nodeids_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    artifact_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (base_sha, changed_test_files_hash, target_nodeids_hash)
+);
 """
 
 
@@ -199,6 +210,71 @@ class EvidenceDB:
                 check_key,
                 closure_hash,
                 tool_version,
+                status,
+                json.dumps(summary, sort_keys=True),
+                artifact_path,
+                _utc_now(),
+            ),
+        )
+        self._conn.commit()
+
+    def lookup_base_probe_cache(
+        self,
+        base_sha: str,
+        changed_test_files_hash: str,
+        target_nodeids_hash: str,
+        *,
+        tool_version: str = "",
+    ) -> dict | None:
+        row = self._conn.execute(
+            """
+            SELECT status, summary_json, artifact_path, created_at
+            FROM base_probe_cache
+            WHERE base_sha = ?
+              AND changed_test_files_hash = ?
+              AND target_nodeids_hash = ?
+            """,
+            (base_sha, changed_test_files_hash, target_nodeids_hash),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            summary = json.loads(row["summary_json"])
+        except json.JSONDecodeError:
+            return None
+        stored_ver = str(summary.get("tool_version") or "")
+        if tool_version and stored_ver and stored_ver != tool_version:
+            return None
+        return {
+            "status": row["status"],
+            "summary": summary,
+            "artifact_path": row["artifact_path"],
+            "created_at": row["created_at"],
+        }
+
+    def store_base_probe_cache(
+        self,
+        base_sha: str,
+        changed_test_files_hash: str,
+        target_nodeids_hash: str,
+        status: str,
+        summary: dict,
+        artifact_path: str,
+    ) -> None:
+        """Cache ONLY deterministic base-probe outcomes (`pass`/`fail`), never `inconclusive`."""
+        if status not in (CHECK_PASS, CHECK_FAIL):
+            return
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO base_probe_cache
+                (base_sha, changed_test_files_hash, target_nodeids_hash,
+                 status, summary_json, artifact_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                base_sha,
+                changed_test_files_hash,
+                target_nodeids_hash,
                 status,
                 json.dumps(summary, sort_keys=True),
                 artifact_path,
@@ -433,9 +509,10 @@ class EvidenceDB:
                 "SELECT kind, COUNT(*) AS cnt FROM findings GROUP BY kind"
             )
         }
-        cache_entries = self._conn.execute("SELECT COUNT(*) AS cnt FROM check_cache").fetchone()[
-            "cnt"
-        ]
+        cache_entries = (
+            self._conn.execute("SELECT COUNT(*) AS cnt FROM check_cache").fetchone()["cnt"]
+            + self._conn.execute("SELECT COUNT(*) AS cnt FROM base_probe_cache").fetchone()["cnt"]
+        )
         recent = [
             dict(r)
             for r in self._conn.execute(

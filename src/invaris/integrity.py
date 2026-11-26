@@ -12,12 +12,15 @@ import tokenize
 from collections import Counter
 from dataclasses import dataclass
 
-from invaris.contract import Contract, matches_any_glob
+from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
 from invaris.snapshot import FileChange, Snapshot
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 INTEGRITY_CHECK_ID = "gate0.integrity"
-INTEGRITY_VERSION = "invaris-integrity/1"
+INTEGRITY_VERSION = "invaris-integrity/2"
+
+_CONTRACT_POSIX = CONTRACT_REL_PATH.as_posix()
+_ONBOARDING_ALLOWED_PATHS = frozenset({_CONTRACT_POSIX, ".invaris/.gitignore"})
 
 _SKIP_MARK_NAMES = frozenset({"skip", "skipif", "xfail"})
 _UNITTEST_SKIP_NAMES = frozenset({"skip", "skipIf", "skipUnless", "expectedFailure"})
@@ -340,6 +343,33 @@ def _check_inline_suppressions(change: FileChange, contract: Contract) -> list[F
     return findings
 
 
+def is_contract_newly_added(snapshot: Snapshot) -> bool:
+    """Return True when `.invaris/contract.toml` does not exist in `base_ref` and is being added."""
+    return any(
+        c.path == _CONTRACT_POSIX
+        and c.status in ("A", "?")
+        and c.base_sha256 is None
+        and c.working_sha256 is not None
+        for c in snapshot.changes
+    )
+
+
+def _is_initial_contract_onboarding(change: FileChange, contract_newly_added: bool) -> bool:
+    """Permit initial creation of `.invaris/contract.toml` (and `.invaris/.gitignore`).
+
+    Only applies while `.invaris/contract.toml` is absent from `HEAD`; any modification or
+    deletion of an already-committed contract remains blocked.
+    """
+    if not contract_newly_added:
+        return False
+    return (
+        change.path in _ONBOARDING_ALLOWED_PATHS
+        and change.status in ("A", "?")
+        and change.base_sha256 is None
+        and change.working_sha256 is not None
+    )
+
+
 def check_integrity(
     snapshot: Snapshot,
     contract: Contract,
@@ -349,10 +379,13 @@ def check_integrity(
     """Run deterministic Gate 0 anti-tamper & test-integrity checks on `snapshot`."""
     t0 = time.monotonic()
     findings: list[Finding] = []
+    contract_newly_added = is_contract_newly_added(snapshot)
 
     for change in snapshot.changes:
-        if not allow_protected_edits and matches_any_glob(
-            change.path, contract.integrity.protected_paths
+        if (
+            not allow_protected_edits
+            and matches_any_glob(change.path, contract.integrity.protected_paths)
+            and not _is_initial_contract_onboarding(change, contract_newly_added)
         ):
             findings.append(
                 Finding(

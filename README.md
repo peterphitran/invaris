@@ -38,8 +38,8 @@ Every `invaris verify` call snapshots the working tree against `base_ref`, which
 
 | Gate | Checks | Purpose |
 |---|---|---|
-| Gate 0: static checks and anti-tamper | AST test-integrity check that forbids weakening assertions, new skips, inline suppressions, or edits to `protected_paths`. Scoped `ruff format --check` on changed `.py` and `.pyi` files unless Ruff config changed. `ruff check`, `pyright` or `mypy`, and optional `tach check`. | Stops bad patches before running `pytest`. Filters pre-existing errors in untouched files by default. Scoped format reproducers keep unrelated files untouched. |
-| Gate 1: impact tests and diff coverage | Impact-selected `pytest` using the `.invaris/evidence.db` coverage map with an AST import-graph fallback and `INVARIS_NODEIDS_FILE` selection to avoid `ARG_MAX`. Diff branch coverage, root-cause failure deduplication, and `HEAD` worktree attribution. | Skips unrelated tests on large repos. Collapses duplicate failures into one root-cause finding. Separates `patch_introduced` failures from `pre_existing` ones. |
+| Gate 0: static checks and anti-tamper | AST test-integrity check that forbids weakening assertions, new skips, inline suppressions, or edits to `protected_paths` (allowing initial `.invaris/contract.toml` creation before its first commit). Scoped `ruff format --check` on changed `.py` and `.pyi` files unless Ruff config changed. `ruff check`, `pyright` or `mypy`, and optional `tach check`. | Stops bad patches before running `pytest`. Filters pre-existing errors in untouched files by default. Scoped format reproducers keep unrelated files untouched. |
+| Gate 1: impact tests and diff coverage | Impact-selected `pytest` using the `.invaris/evidence.db` coverage map with an AST import-graph fallback and `INVARIS_NODEIDS_FILE` selection to avoid `ARG_MAX`. Diff branch coverage, root-cause failure deduplication, `HEAD` worktree attribution, and the new-test fail-on-base probe (`gate1.new_test_base_probe`: `"advisory"`, `"strict"`, or `"off"`). | Skips unrelated tests on large repos. Collapses duplicate failures into one root-cause finding. Separates `patch_introduced` failures from `pre_existing` ones and flags tautological new or modified tests that already pass on untouched `HEAD`. |
 | Gate 2: parallel diff-scoped mutation | AST mutations on boundary comparisons, boolean logic, arithmetic, and branch guards inside changed hunks on `high`-risk paths. Runs across isolated per-worker temporary mirrors (`gate2.max_workers`). | Catches weak tests that satisfy coverage without asserting edge behavior. Leaves the working tree untouched and sorts findings deterministically. |
 
 ### Example `.invaris/contract.toml`
@@ -63,6 +63,7 @@ fail_on_pre_existing = false
 high_min_branch_coverage = 90
 medium_min_branch_coverage = 80
 low_min_branch_coverage = 0
+new_test_base_probe = "advisory"
 
 [gate2]
 mutate_medium = false

@@ -5,6 +5,23 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-26
+
+### Added
+
+- **Gate 1 new-test fail-on-base probe (`[gate1].new_test_base_probe`).**
+  - Configurable mode (`"off"`, `"advisory"` default, or `"strict"`), backward-compatible with existing `.invaris/contract.toml` files.
+  - Triggers at the end of Gate 1 only when Gate 1 passed on the candidate tree and both production and test files changed.
+  - Selects targets via scoped nodeid diff (`candidate_nodeids - head_nodeids`) with an AST-diff fallback for modified existing tests, skipping cleanly when no test logic changed.
+  - Checks out `HEAD` in an isolated temporary worktree (always removed in `finally`), overlays only changed/added test files, `conftest.py`, and test helpers while keeping production code at `HEAD`, and runs fail-fast `pytest -x` via `INVARIS_NODEIDS_FILE` (`ARG_MAX`-safe).
+  - Classifies exit codes `1` and `2` (including `ImportError` for brand-new production symbols) as discriminating `PASS`, exit code `0` as `tautological_new_tests` (advisory `gaps[]` entry capped at 10 sample nodeids, or blocking Gate 1 `FAIL` with `invaris repro` support in `strict` mode), and exit codes `3`/`4`/`5` or timeout as fail-closed `INCONCLUSIVE` (never cached).
+  - Caches deterministic base-probe verdicts in SQLite (`base_probe_cache` keyed by `(base_sha, changed_test_files_hash, target_nodeids_hash)`) so subsequent production-only edits reuse cached verdicts without re-running `HEAD`, and attributes probe subprocess latency accurately to `tool_elapsed_ms`.
+
+### Fixed
+
+- **First-commit contract onboarding.** Gate 0 integrity now permits newly added `.invaris/contract.toml` (and `.invaris/.gitignore`) when `.invaris/contract.toml` does not yet exist in `HEAD`, allowing initial onboarding commits to pass the pre-commit hook without `--no-verify` while continuing to block edits or deletions of already-committed contracts.
+- **Adapter package import order.** Made `invaris.adapters` re-export `Gate1Result` and `run_gate1` lazily so importing `invaris.head_baseline` standalone never triggers a circular import.
+
 ## [1.0.0] - 2026-11-25
 
 Initial public release of Invaris, a local verification gateway for Python coding agents with no third-party runtime dependencies.

@@ -61,7 +61,11 @@ class Gate1Result:
     tool_elapsed_ms: int = 0
     findings_details_path: str = ""
     collected_counts_by_file: dict[str, int] = field(default_factory=dict)
+    collected_by_file: dict[str, list[str]] = field(default_factory=dict)
     pytest_version: str = ""
+    python_exe: str = ""
+    tool_version: str = ""
+    base_probe_summary: str = ""
 
     @property
     def tests_skipped_by_impact_or_cache(self) -> int:
@@ -76,6 +80,8 @@ class Gate1Result:
         if self.cached_tests:
             parts.append(f"cached: {self.cached_tests}")
         parts.append(f"diff_branch_cov: {cov_str}")
+        if self.base_probe_summary:
+            parts.append(f"base_probe: {self.base_probe_summary}")
         parts.append(f"{sec:.2f}s")
         return f"{gate_verdict} ({', '.join(parts)})"
 
@@ -987,5 +993,8 @@ def run_gate1(
             tool_elapsed_ms=tool_ms_total,
             findings_details_path=findings_details_path,
             collected_counts_by_file={tf: len(ns) for tf, ns in nodes_by_file.items()},
+            collected_by_file=nodes_by_file,
             pytest_version=pytest_ver_only,
+            python_exe=python_exe,
+            tool_version=tool_ver,
         )

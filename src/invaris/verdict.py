@@ -13,6 +13,7 @@ Core invariant (ported from Phase 2.3 `verdict_a1`):
 from __future__ import annotations
 
 import hashlib
+import shlex
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 
@@ -20,6 +21,10 @@ from dataclasses import asdict, dataclass, field
 PASS = "PASS"
 FAIL = "FAIL"
 INCONCLUSIVE = "INCONCLUSIVE"
+
+# Finding kinds
+KIND_TAUTOLOGICAL_NEW_TESTS = "tautological_new_tests"
+MAX_PROBE_SAMPLE_NODEIDS = 10
 
 # Per-check statuses
 CHECK_PASS = "pass"
@@ -48,7 +53,9 @@ def make_root_cause_hash(*parts: str) -> str:
 @dataclass
 class Finding:
     gate: int
-    kind: str  # tamper | lint | format | typecheck | architecture | test_failure | diff_coverage
+    # tamper | lint | format | typecheck | architecture | test_failure | diff_coverage |
+    # surviving_mutant | tautological_new_tests
+    kind: str
     attribution: str  # patch_introduced | pre_existing | unknown | environment
     location: str  # "path/to/file.py:42" or "path/to/file.py" or ""
     rule: str
@@ -177,3 +184,54 @@ def aggregate_verdict(outcomes: Sequence[CheckOutcome]) -> tuple[str, str]:
         return INCONCLUSIVE, "no applicable decisive check completed successfully"
 
     return PASS, f"all {len(passed)} applicable decisive check(s) passed"
+
+
+def format_tautological_gap(
+    base_sha: str,
+    target_nodeids: Sequence[str],
+    *,
+    max_samples: int = MAX_PROBE_SAMPLE_NODEIDS,
+) -> str:
+    """Format a concise structured advisory gap entry capped at `max_samples` nodeids."""
+    total = len(target_nodeids)
+    sample = list(target_nodeids[:max_samples])
+    extra = f", +{total - len(sample)} more" if total > len(sample) else ""
+    short_sha = base_sha[:12] if base_sha else "HEAD"
+    return (
+        f"{KIND_TAUTOLOGICAL_NEW_TESTS}: 0/{total} new/modified test(s) failed on untouched "
+        f"HEAD ({short_sha}) [{', '.join(sample)}{extra}]. "
+        "Add an assertion that fails without the production change."
+    )
+
+
+def make_tautological_finding(
+    base_sha: str,
+    target_nodeids: Sequence[str],
+    *,
+    selection_mode: str = "",
+    max_samples: int = MAX_PROBE_SAMPLE_NODEIDS,
+) -> Finding:
+    """Build a structured Gate 1 `tautological_new_tests` finding for strict base-probe mode."""
+    total = len(target_nodeids)
+    sample = list(target_nodeids[:max_samples])
+    first_nid = sample[0] if sample else ""
+    first_file = first_nid.split("::", 1)[0] if first_nid else ""
+    short_sha = base_sha[:12] if base_sha else "HEAD"
+    mode_bit = f" via {selection_mode}" if selection_mode else ""
+    summary = (
+        f"0/{total} new/modified test(s) failed on untouched HEAD ({short_sha}){mode_bit}; "
+        "none discriminate the production change."
+    )
+    minimal_cmd = f"pytest -x -q {shlex.quote(first_nid)}" if first_nid else "pytest -x -q"
+    return Finding(
+        gate=1,
+        kind=KIND_TAUTOLOGICAL_NEW_TESTS,
+        attribution="patch_introduced",
+        location=first_file,
+        rule=KIND_TAUTOLOGICAL_NEW_TESTS,
+        summary=summary,
+        file_path=first_file,
+        affected_tests=total,
+        sample_tests=sample,
+        minimal_cmd=minimal_cmd,
+    )
