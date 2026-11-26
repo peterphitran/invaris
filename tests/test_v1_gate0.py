@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from _helpers import git as _git
+from _helpers import run_cli_json as _run_cli_json
 from invaris.adapters.typecheck import parse_pyright_json
 from invaris.cli import main as cli_main
 from invaris.contract import ContractError, init_repo, load_contract, matches_glob, parse_contract
@@ -27,21 +28,6 @@ from invaris.verdict import (
     aggregate_verdict,
     verdict_from_statuses,
 )
-
-# ---------------------------------------------------------------------------
-# Helpers: build a realistic synthetic Python + Git + pytest + tach repo
-# ---------------------------------------------------------------------------
-
-
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-    )
 
 
 def _make_synthetic_repo(tmp_path: Path) -> Path:
@@ -100,12 +86,6 @@ def _make_synthetic_repo(tmp_path: Path) -> Path:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial clean baseline")
     return repo
-
-
-def _run_cli_json(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict]:
-    rc = cli_main(argv)
-    out = capsys.readouterr().out
-    return rc, json.loads(out)
 
 
 # ---------------------------------------------------------------------------

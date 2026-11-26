@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
 
+from _helpers import git as _git
+from _helpers import init_git_repo as _init_git_repo
 from invaris.cli import main as cli_main
 from invaris.contract import init_repo, load_contract
 from invaris.evidence_db import EvidenceDB, query_evidence
@@ -15,26 +16,6 @@ from invaris.funnel import verify_patch
 from invaris.mcp_server import handle_message
 from invaris.mutator import _copy_repo_to_mirror
 from invaris.verdict import FAIL, INCONCLUSIVE, PASS, estimate_tokens
-
-
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_git_repo(tmp_path: Path, name: str = "demo") -> Path:
-    repo = tmp_path / name
-    repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@example.com")
-    return repo
 
 
 def _write_clean_repo(

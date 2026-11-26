@@ -14,39 +14,20 @@ import pytest
 import invaris.adapters.pytest_cov as pytest_cov_mod
 import invaris.head_baseline as head_baseline_mod
 import invaris.mutator as mutator_mod
+from _helpers import git as _git
+from _helpers import init_git_repo as _init_git_repo
 from invaris.adapters.base import run_command as real_run_command
 from invaris.contract import init_repo
 from invaris.dedup import TestFailure as DedupTestFailure
 from invaris.funnel import verify_patch
 from invaris.pytest_targets import (
     MAX_ARGV_TARGETS,
+    PLUGIN_DIR,
     assert_safe_pytest_argv,
     build_pytest_target_plan,
     extract_pytest_positional_targets,
 )
 from invaris.verdict import PASS
-
-PLUGIN_DIR = Path(__file__).resolve().parents[1] / "src" / "invaris" / "_plugins"
-
-
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_git_repo(tmp_path: Path, name: str) -> Path:
-    repo = tmp_path / name
-    repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@example.com")
-    return repo
 
 
 def test_target_plan_collapsing_subfile_and_guardrail(tmp_path: Path) -> None:
@@ -264,7 +245,7 @@ def test_over_15k_parametrized_nodeids_gates_1_2_and_head_baseline(
     assert res["gates"]["gate2_diff_mutation"].startswith("PASS")
 
     # Also test HEAD baseline attribution directly with 15,500 failing parametrized nodeids!
-    base_sha = _git(repo, "rev-parse", "HEAD")
+    base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
     fake_failures = [
         DedupTestFailure(
             nodeid=f"tests/test_mathops.py::test_inc_many[{i}]",

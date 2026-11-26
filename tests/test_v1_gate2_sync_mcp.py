@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import subprocess
@@ -11,46 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from invaris.cli import main as cli_main
+from _helpers import git as _git
+from _helpers import run_cli_json as _run_cli_json
+from _helpers import tree_hashes as _tree_hashes
 from invaris.contract import init_repo
 from invaris.funnel import verify_patch
 from invaris.harness_sync import AGENTS_END, AGENTS_START, MANAGED_MARKER, SyncError, sync_harnesses
 from invaris.mutator import generate_mutants
 from invaris.verdict import FAIL, PASS
-
-
-def _git(
-    repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=check,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
-
-
-def _run_cli_json(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict]:
-    rc = cli_main(argv)
-    out = capsys.readouterr().out
-    return rc, json.loads(out)
-
-
-def _tree_hashes(repo: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for p in sorted(repo.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(repo).as_posix()
-        if rel.startswith((".git/", ".invaris/", ".mypy_cache/", ".ruff_cache/", ".pytest_cache/")):
-            continue
-        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
-            continue
-        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return out
 
 
 def _make_high_risk_repo(tmp_path: Path) -> Path:

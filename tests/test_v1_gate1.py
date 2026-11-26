@@ -14,36 +14,19 @@ Covers:
 
 from __future__ import annotations
 
-import json
 import os
 import stat
-import subprocess
 from pathlib import Path
 
 import pytest
 
+from _helpers import git as _git
+from _helpers import run_cli_json as _run_cli_json
 from invaris.cli import main as cli_main
 from invaris.contract import init_repo
 from invaris.evidence_db import EvidenceDB
 from invaris.funnel import verify_patch
 from invaris.verdict import FAIL, INCONCLUSIVE, PASS
-
-
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-    )
-
-
-def _run_cli_json(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict]:
-    rc = cli_main(argv)
-    out = capsys.readouterr().out
-    return rc, json.loads(out)
 
 
 def _make_multimodule_repo(

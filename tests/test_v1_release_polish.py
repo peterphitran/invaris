@@ -13,7 +13,6 @@ Verifies:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -25,6 +24,9 @@ from pathlib import Path
 import pytest
 
 import invaris.contract as contract_mod
+from _helpers import git as _git
+from _helpers import init_git_repo as _init_git_repo
+from _helpers import tree_hashes as _snapshot_tree_hashes
 from invaris import __version__
 from invaris.adapters.base import resolve_command
 from invaris.adapters.ruff import _build_format_argv
@@ -41,42 +43,6 @@ from invaris.mutator import _merged_wall_ms
 from invaris.verdict import FAIL, PASS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_git_repo(tmp_path: Path, name: str) -> Path:
-    repo = tmp_path / name
-    repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "config", "user.email", "test@example.com")
-    return repo
-
-
-def _snapshot_tree_hashes(repo: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for p in sorted(repo.rglob("*")):
-        rel = p.relative_to(repo).as_posix()
-        if (
-            not p.is_file()
-            or rel.startswith(
-                (".git/", ".invaris/", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/")
-            )
-            or "__pycache__" in p.parts
-        ):
-            continue
-        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return out
 
 
 def _make_multi_file_high_risk_repo(tmp_path: Path, name: str = "par_repo") -> Path:
