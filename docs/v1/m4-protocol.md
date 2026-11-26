@@ -5,7 +5,7 @@
   - Model and effort: `anthropic/claude-sonnet-5-5` with `--effort medium`, identical across Baseline and Treatment, with a fresh non-forked subagent per run.
   - Tool parity: `--tools read edit write grep glob shell`, the same 6 tools in both arms.
   - Locked Treatment interface: CLI (`.venv/bin/invaris verify --max-gate 2 --json`, `.venv/bin/invaris query`, `.venv/bin/invaris repro`). We chose CLI over MCP in Lor because Lor configures MCP servers globally per sandbox rather than per temporary workspace. The CLI shim runs per workspace with no cross-workspace state and exact tool-schema parity with Baseline.
-  - Local driver: `experiments/v1_m4/run_m4.py` writes full transcripts, diffs, and telemetry under gitignored `.invaris-m4/` and returns compact summary JSON to the coordinator.
+  - Local driver: `experiments/v1_m4/run_m4.py` writes full transcripts, diffs, and telemetry under gitignored `.invaris-m4/` and returns compact summary JSON to the coordinator. Its `prepare` and `evaluate` commands run locally with Git, `uv`, and `pytest`, while `launch` and `run-batch` call the `lor` CLI (`lor session start`, `watch`, `inspect`, `list`) and require adapting to another agent runner outside Lor.
   - Hidden test isolation: hidden patches live outside agent workspaces in `/tmp/invaris-m4-hidden/patches/`. Agent workspaces live in `/tmp/invaris-m4-work/`. Git history after `base_sha` is stripped by archiving `base_sha` into a fresh single-commit repo with no remotes.
 - **Prerequisite.** Milestone 3.5 telemetry fixes and the real-repo brownfield check are committed and passing.
 - **Authoring budget.** Zero live model calls while drafting this protocol.

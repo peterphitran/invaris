@@ -161,12 +161,13 @@ Caveats and v1.0 fixes:
 - **Task 1 cold cache-write sensitivity.** `m4_pluggy_01:baseline` was the first subagent launched and paid a 25.0K cold prompt-cache write ($0.1375 vs. $0.0586). Excluding Task 1, the 8-task billed USD delta is -8.79%. Treatment was cheaper on 5 of 8 tasks, and the median paired USD delta across all 9 tasks is -11.01%.
 - **Stronger tests on 2 tasks, tied hidden-test score.** Both arms passed 9/9 hidden acceptance tests. Gate 2 `surviving_mutant` catches on `m4_click_01` (mutating `if self.show_envvar:` to `if True:`) and `m4_click_02` (mutating `if not words:` to `if False:`) led Treatment to add boundary tests that Baseline omitted.
 - **v1.0 fixes for M4.1 friction.** M4.1 ran with sequential Gate 2 (`max_workers = 1` equivalent) and repo-wide `ruff format` hints (`m4_click_01` reformatted 12 unrelated files). Invaris v1.0 adds parallel Gate 2 execution (`gate2.max_workers = 4` by default) and changed-file-scoped `ruff format` checks with scoped reproducers.
+- **Evaluation driver provenance.** [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py) is the script that executed M4 and M4.1. Anyone can inspect the 9 task commits, verbatim prompts, and hidden-test isolation logic, or run `prepare` and `evaluate` locally with Git, `uv`, and `pytest`. The `launch` and `run-batch` subcommands call the `lor` CLI (`lor session start`, `watch`, `inspect`, `list`) to spawn and meter subagents, so re-running live agent sessions outside Lor requires swapping those calls for your own runner.
 
 ## Documentation
 
 - Architecture and schema specification: [`docs/v1/SPEC.md`](docs/v1/SPEC.md)
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md)
-- Milestone 4 protocol and results: [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md), [`docs/v1/m4-results.md`](docs/v1/m4-results.md), [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md)
+- Milestone 4 protocol, results, and driver: [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md), [`docs/v1/m4-results.md`](docs/v1/m4-results.md), [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md), [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py)
 
 ## License
 

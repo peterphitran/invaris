@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Thin local driver for Invaris v1 Milestone 4 paired agent evaluation.
+"""Local driver for the Invaris v1 Milestone 4 and 4.1 paired agent evaluations.
 
 Persists full transcripts, working-tree diffs, and evaluation records under
-`<repo>/.invaris-m4/` (gitignored), keeps hidden acceptance patches strictly
-outside agent workspaces under `/tmp/invaris-m4-hidden/`, and emits compact
-summary JSON to stdout so the coordinator session stays lightweight.
+`<repo>/.invaris-m4/` (gitignored), keeps hidden acceptance patches outside agent
+workspaces under `/tmp/invaris-m4-hidden/`, and emits compact summary JSON to stdout.
+
+Provenance note: `prepare` and `evaluate` run locally with Git, `uv`, and `pytest`.
+`launch` and `run-batch` invoke the `lor` CLI (`lor session start`, `watch`, `inspect`,
+`list`) to spawn and meter subagents; re-running live agent sessions outside Lor
+requires replacing those calls with your own runner.
 """
 
 from __future__ import annotations
