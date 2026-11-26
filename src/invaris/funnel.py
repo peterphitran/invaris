@@ -17,12 +17,13 @@ from invaris.adapters.base import (
     inconclusive_outcome,
     resolve_command,
 )
-from invaris.adapters.pytest_cov import Gate1Result, _bfs, build_import_graph, run_gate1
+from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.adapters.ruff import RUFF_CONFIG_FILES, run_ruff_format, run_ruff_lint
 from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence_db import EvidenceDB
+from invaris.import_graph import bfs, build_import_graph
 from invaris.integrity import INTEGRITY_CHECK_ID, INTEGRITY_VERSION, check_integrity
 from invaris.mutator import Gate2Result, run_gate2
 from invaris.snapshot import (
@@ -68,8 +69,7 @@ def _binary_exists(
     exe = resolved[0]
     if os.path.sep in exe or (os.path.altsep and os.path.altsep in exe):
         return Path(exe).is_file() and os.access(exe, os.X_OK)
-    search_path = env.get("PATH") if env is not None and "PATH" in env else os.environ.get("PATH")
-    return shutil.which(exe, path=search_path) is not None
+    return False
 
 
 def _cached_tool_version(
@@ -425,7 +425,7 @@ def verify_patch(
                 & {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
             ):
                 shared_import_graph = build_import_graph(root, shared_repo_files)
-                typecheck_affected = _bfs(changed_py, shared_import_graph[1]) | changed_set
+                typecheck_affected = bfs(changed_py, shared_import_graph[1]) | changed_set
 
             for check_id, cmd, adapter_fn, cfg_names in static_specs:
                 if cmd is None:
