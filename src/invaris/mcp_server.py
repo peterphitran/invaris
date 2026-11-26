@@ -1,14 +1,14 @@
-"""Pure-stdlib JSON-RPC 2.0 stdio MCP server (`invaris mcp`).
+"""Stdlib JSON-RPC 2.0 stdio MCP server (`invaris mcp`).
 
-Exposes exactly 3 narrow verification tools with strict `inputSchema`, `outputSchema`, and
+Exposes three narrow verification tools with strict `inputSchema`, `outputSchema`, and
 `structuredContent`:
-  1. `verify_patch`   — fail-fast Gate 0 -> Gate 1 -> Gate 2 verification funnel
-  2. `query_evidence` — bounded read-only queries against `.invaris/evidence.db` & run artifacts
-  3. `get_roi_stats`  — cumulative verification ROI telemetry
+  1. `verify_patch`: fail-fast verification across Gates 0, 1, and 2.
+  2. `query_evidence`: bounded read-only queries against `.invaris/evidence.db` and run artifacts.
+  3. `get_roi_stats`: cumulative verification ROI telemetry.
 
 Protocol rules:
-  - Newline-delimited JSON-RPC 2.0 over stdin/stdout.
-  - NEVER write diagnostics or logs to stdout (stderr only).
+  - Newline-delimited JSON-RPC 2.0 over stdin and stdout.
+  - Write diagnostics and logs to stderr only, never stdout.
 """
 
 from __future__ import annotations

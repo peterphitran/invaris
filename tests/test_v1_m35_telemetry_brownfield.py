@@ -236,7 +236,7 @@ def test_sqlite_backward_compatible_migration(tmp_path: Path) -> None:
     db_dir.mkdir(parents=True, exist_ok=True)
     db_path = db_dir / "evidence.db"
 
-    # Create a legacy Milestone 1–3 schema without M3.5 columns or follow_up_events
+    # Create a legacy Milestone 1 to 3 schema without M3.5 columns or follow_up_events
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
         """

@@ -99,7 +99,7 @@ TASKS: dict[str, TaskSpec] = {
             "setuptools entry points and records their distribution metadata for "
             "`list_plugin_distributions()` / `list_plugin_distinfo()`.\n\n"
             "Two related bugs occur when `register()` is called for each loaded entry point:\n"
-            "1. When registration is declined (i.e., `register()` returns `None` — for example "
+            "1. When registration is declined (`register()` returns `None`, for example "
             "because the loaded plugin is `None`, blocked, or declined by a `PluginManager` "
             "subclass overriding `register()`), `load_setuptools_entrypoints()` still records "
             "distribution metadata and increments the returned load count, causing subsequent "
@@ -190,7 +190,7 @@ TASKS: dict[str, TaskSpec] = {
         problem_statement=(
             "In `packaging`, parsing PEP 508 requirements with `Requirement(...)` fails when an "
             "arbitrary-equality specifier (`===`) is combined with another comma-separated "
-            "specifier that includes whitespace around the comma or operator — for example:\n"
+            "specifier that includes whitespace around the comma or operator, for example:\n"
             "- `foo===arbitrarystring,>= 1`\n"
             "- `foo===arbitrarystring, >=1`\n"
             "- `foo===arbitrarystring , != 1.0`\n"
@@ -220,8 +220,8 @@ TASKS: dict[str, TaskSpec] = {
             "In `packaging.pylock`, `Pylock.from_dict()` validates `lock-version` to accept "
             "only major version 1 lockfiles (`1.x`) and raise `PylockUnsupportedVersionError` "
             "for other major versions.\n\n"
-            "However, prerelease and development versions of major version 2 — such as "
-            "`2.0.dev0`, `2.0a1`, and `2.0rc1` — compare less than `Version('2')` under PEP 440 "
+            "However, prerelease and development versions of major version 2, such as "
+            "`2.0.dev0`, `2.0a1`, and `2.0rc1`, compare less than `Version('2')` under PEP 440 "
             "and are currently accepted instead of rejected.\n\n"
             "Fix `Pylock.from_dict()` so that prereleases and development releases of major "
             "version 2 (and any version outside supported major version 1) raise "
@@ -317,8 +317,8 @@ TASKS: dict[str, TaskSpec] = {
             "3. If the resulting first sentence has length `<= max_length`, return it unchanged.\n"
             "4. Otherwise truncate to fit within `max_length` with `'...'` without ever "
             "splitting a word (including hyphenated words like `'well-behaved.'`). If no whole "
-            "word fits with `'...'` — or if `max_length` is smaller than `len('...')` (including "
-            "`<= 0`) while the text is longer than `max_length` — return `'...'`.\n\n"
+            "word fits with `'...'`, or if `max_length` is smaller than `len('...')` (including "
+            "`<= 0`) while the text is longer than `max_length`, return `'...'`.\n\n"
             "Update any existing test in `test_make_default_short_help.py` that asserted the old "
             "lowercase-after-dot sentence break, and add tests for abbreviations and edge widths."
         ),
@@ -462,7 +462,7 @@ def _create_isolated_workspace(task: TaskSpec, arm: str, mirror_repo: Path) -> P
     subprocess.run(["tar", "-xf", "-"], cwd=ws, input=arch.stdout, check=True)
 
     _run(["git", "init", "-q", "-b", "main"], cwd=ws)
-    _run(["git", "config", "user.name", "M4 Harness"], cwd=ws)
+    _run(["git", "config", "user.name", "M4 Runner"], cwd=ws)
     _run(["git", "config", "user.email", "m4@local"], cwd=ws)
     _run(["git", "add", "-A"], cwd=ws)
     _run(["git", "commit", "-qm", f"base checkout ({task.base_sha[:10]})"], cwd=ws)
@@ -599,13 +599,13 @@ def _render_prompt(task: TaskSpec, arm: str, workspace: Path) -> str:
         )
     else:
         addendum = (
-            "\n**Verification tools (Invaris CLI — read `AGENTS.md` in the repo root):**\n"
+            "\n**Verification tools (Invaris CLI; read `AGENTS.md` in the repo root):**\n"
             "This repository uses Invaris (`.invaris/contract.toml`, documented in `AGENTS.md`).\n"
             "- Use `.venv/bin/invaris verify --max-gate 2 --json` as your primary verification "
             "command after edits instead of running raw `pytest`/`ruff`/`mypy` loops.\n"
-            "- When a run returns `FAIL`, act directly from the structured `findings` first. "
+            "- When a run returns `FAIL`, act from the structured `findings` first. "
             "Call `.venv/bin/invaris query` or `.venv/bin/invaris repro` ONLY when a finding lacks "
-            "detail needed to act — do NOT call them reflexively on every failure.\n"
+            "detail needed to act. Do NOT call them reflexively on every failure.\n"
             "- Do NOT weaken or skip existing tests or edit `.invaris/contract.toml` "
             "or `AGENTS.md`.\n"
             "- Finish once `.venv/bin/invaris verify --max-gate 2 --json` returns `PASS` "
@@ -1554,7 +1554,7 @@ def _wait_for_session(session_id: str, *, timeout_s: float = MAX_WALL_S_CAP + 30
             if ready:
                 line = proc.stdout.readline()
                 if not line:
-                    # Stream closed — check running state
+                    # Stream closed, check running state
                     running = _is_session_running(session_id)
                     if running is False:
                         return finish_reason or "stopped"

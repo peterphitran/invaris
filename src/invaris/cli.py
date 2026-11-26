@@ -382,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--force", action="store_true", help="overwrite existing .invaris/contract.toml")
-    p.add_argument("--no-tach", action="store_true", help="do not scaffold tach.toml")
+    p.add_argument("--no-tach", action="store_true", help="do not create tach.toml")
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_init)
 

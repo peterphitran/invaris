@@ -701,7 +701,7 @@ def test_init_detects_repo_venv_tools_before_path_and_formats_output(
     assert info_v["tach_configured"] is False
     assert info_v["typecheck_command"][0] == "mypy"
 
-    # (c) Repo with `venv/bin/{ruff,mypy,tach,pytest}` (no tools on PATH): scaffolds `tach.toml`
+    # (c) Repo with `venv/bin/{ruff,mypy,tach,pytest}` (no tools on PATH): creates `tach.toml`
     # and mentions `(and `tach.toml`)` cleanly.
     monkeypatch.setenv("PATH", f"{empty_path}:/usr/bin:/bin")
     repo_venv = _init_git_repo(tmp_path, "venv_repo")

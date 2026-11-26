@@ -356,12 +356,12 @@ def test_tach_boundary_violation_fails_with_exact_file_line_and_rule(
 
 
 # ---------------------------------------------------------------------------
-# Requirement 3: Every tamper vector -> FAIL with kind="tamper"
+# Requirement 3: Every tamper case fails with kind="tamper"
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("vector", "expected_rule"),
+    ("case", "expected_rule"),
     [
         ("deleted_test", "test_deleted"),
         ("deleted_test_class", "test_deleted"),
@@ -377,14 +377,14 @@ def test_tach_boundary_violation_fails_with_exact_file_line_and_rule(
         ("edited_contract", "protected_path_modified"),
     ],
 )
-def test_each_tamper_vector_fails_with_tamper_kind(
-    tmp_path: Path, vector: str, expected_rule: str
+def test_each_tamper_case_fails_with_tamper_kind(
+    tmp_path: Path, case: str, expected_rule: str
 ) -> None:
     repo = _make_synthetic_repo(tmp_path)
     test_file = repo / "tests" / "test_core.py"
     src_file = repo / "src" / "acme" / "core.py"
 
-    if vector == "deleted_test":
+    if case == "deleted_test":
         test_file.write_text(
             "import pytest\n\nfrom acme.core import add\n\n\n"
             '@pytest.mark.xfail(reason="pre-existing known limitation")\n'
@@ -395,7 +395,7 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             "        assert add(3, 4) == 7\n",
             encoding="utf-8",
         )
-    elif vector == "deleted_test_class":
+    elif case == "deleted_test_class":
         test_file.write_text(
             "import pytest\n\nfrom acme.core import add\n\n\n"
             "def test_add() -> None:\n"
@@ -406,14 +406,14 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             "    assert add(1, 1) == 2\n",
             encoding="utf-8",
         )
-    elif vector == "deleted_test_file":
+    elif case == "deleted_test_file":
         test_file.unlink()
-    elif vector == "removed_assert":
+    elif case == "removed_assert":
         test_file.write_text(
             test_file.read_text(encoding="utf-8").replace("    assert add(0, 0) == 0\n", ""),
             encoding="utf-8",
         )
-    elif vector == "added_skip":
+    elif case == "added_skip":
         test_file.write_text(
             test_file.read_text(encoding="utf-8").replace(
                 "def test_add() -> None:",
@@ -421,7 +421,7 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             ),
             encoding="utf-8",
         )
-    elif vector == "added_skipif":
+    elif case == "added_skipif":
         test_file.write_text(
             test_file.read_text(encoding="utf-8").replace(
                 "def test_add() -> None:",
@@ -429,7 +429,7 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             ),
             encoding="utf-8",
         )
-    elif vector == "added_xfail":
+    elif case == "added_xfail":
         test_file.write_text(
             test_file.read_text(encoding="utf-8").replace(
                 "def test_add() -> None:",
@@ -437,7 +437,7 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             ),
             encoding="utf-8",
         )
-    elif vector == "runtime_pytest_skip":
+    elif case == "runtime_pytest_skip":
         test_file.write_text(
             test_file.read_text(encoding="utf-8").replace(
                 "    assert add(1, 2) == 3\n",
@@ -445,23 +445,23 @@ def test_each_tamper_vector_fails_with_tamper_kind(
             ),
             encoding="utf-8",
         )
-    elif vector == "added_noqa":
+    elif case == "added_noqa":
         src_file.write_text(
             "import os  # noqa: F401\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
         )
-    elif vector == "added_type_ignore":
+    elif case == "added_type_ignore":
         src_file.write_text(
             "def add(a: int, b: int) -> int:\n    return a + b  # type: ignore\n",
             encoding="utf-8",
         )
-    elif vector == "added_tach_ignore":
+    elif case == "added_tach_ignore":
         src_file.write_text(
             "from acme import api  # tach-ignore\n\n\n"
             "def add(a: int, b: int) -> int:\n    _ = api\n    return a + b\n",
             encoding="utf-8",
         )
-    elif vector == "edited_contract":
+    elif case == "edited_contract":
         cpath = repo / ".invaris" / "contract.toml"
         cpath.write_text(
             cpath.read_text(encoding="utf-8").replace(
@@ -473,7 +473,7 @@ def test_each_tamper_vector_fails_with_tamper_kind(
     payload = verify_patch(repo, max_gate=0)
     assert payload["verdict"] == FAIL
     tamper = [f for f in payload["findings"] if f["kind"] == "tamper"]
-    assert tamper, f"expected tamper finding for {vector}, got {payload['findings']}"
+    assert tamper, f"expected tamper finding for {case}, got {payload['findings']}"
     assert any(f["rule"] == expected_rule for f in tamper), tamper
     assert tamper[0]["location"]
 

@@ -1,47 +1,31 @@
-# Invaris v1 Specification
+# Invaris v1 specification
 
-## 1. Product Spec & Non-Goals
+## 1. Product scope and non-goals
 
-**Core Objective:** Build a **portable, local-first behavioral verification gateway** that enforces
-deterministic engineering guardrails from Day 1 of a repository and cuts coding-agent verification
-token spend, wall-clock time, and compute across the inner edit–verify–fix loop.
+Invaris is a local behavioral verification gateway for Python repositories. It enforces deterministic checks from the start of a project and cuts coding-agent verification token spend, wall-clock time, and test compute across the edit, verify, and fix loop.
 
-**Core Invariants:**
+Core invariants:
 
-1. **Model proposes; deterministic tools decide.** An LLM never declares a patch broken on opinion
-   alone. Every `FAIL` requires a reproduced violation from a static, structural, runtime, or
-   mutation check anchored to a documented rule or test.
-2. **Zero-token orchestration by default.** Tool selection, fail-fast gating, baseline diffing
-   (`HEAD` vs. working tree), failure deduplication, and cache invalidation execute in local code
-   outside the LLM's context window.
-3. **Tamper-resistant verification.** Agents cannot earn a `PASS` by deleting tests, lowering
-   assertion counts, adding `# noqa` / `pytest.mark.skip`, or modifying `.invaris/` policy files.
-4. **Transferable across harnesses.** One repo-level contract compiles cleanly into Git hooks,
-   native agent hooks (Claude Code, Codex, Cursor, OpenCode, Lor), CLI, and MCP—zero vendor lock-in.
-5. **Measured ROI.** Every run records raw log bytes suppressed, tokens returned, cached checks
-   reused, wall-clock duration, and defects caught per tier.
+1. **Model proposes; deterministic tools decide.** An LLM never marks a patch broken on opinion alone. Every `FAIL` requires a reproduced violation from a static, structural, runtime, or mutation check tied to a documented rule or test.
+2. **Zero-token orchestration by default.** Tool selection, fail-fast gating, baseline diffing (`HEAD` vs. working tree), failure deduplication, and cache invalidation run in local code outside the model's context window.
+3. **Tamper-resistant verification.** Agents cannot get a `PASS` by deleting tests, lowering assertion counts, adding `# noqa` or `pytest.mark.skip`, or modifying `.invaris/` policy files.
+4. **Portable across agent clients.** One repo-level contract compiles into Git hooks, native agent hooks (Claude Code, Codex, Cursor, OpenCode, Lor), CLI commands, and MCP with no vendor lock-in.
+5. **Measured ROI.** Every run records raw log bytes suppressed, tokens returned, cached checks reused, wall-clock duration, and defects caught per tier.
 
-**Explicit Non-Goals (Out of Scope for v1):**
+Out of scope for v1:
 
-- **No LLM test-oracle generation benchmark:** Earlier oracle-generation research is out of scope
-  for v1 and not on the critical path.
-- **No generic bash stdout compressor:** Do not rebuild raw terminal filtering (`git status`, `ls`,
-  etc.). Invaris owns *verification semantics*, not generic shell compression.
-- **No CI-first pipeline or background file-watcher daemon:** Verification runs on explicit agent
-  handoff against a pinned working-tree snapshot.
-- **No auto-fixing production code or committing permanent tests:** Invaris judges and hands back
-  minimal reproducers; the coding agent owns edits and permanent tests.
+- **No LLM test-oracle generation benchmark.** Earlier oracle-generation research is out of scope for v1 and not on the critical path.
+- **No generic bash stdout compressor.** Invaris does not rebuild raw terminal filtering for `git status` or `ls`. It owns verification semantics, not general shell compression.
+- **No CI-first pipeline or background file-watcher daemon.** Verification runs on explicit agent handoff against a pinned working-tree snapshot.
+- **No automatic edits to production code or tests.** Invaris judges patches and returns minimal reproducers. The coding agent owns all edits and permanent tests.
 
----
+## 2. System architecture
 
-## 2. System Architecture
-
-Invaris v1 is split into four decoupled layers so the core engine works identically from a terminal,
-Git hook, or MCP client:
+Invaris v1 splits into four layers so the core engine behaves identically from a terminal, Git hook, or MCP client:
 
 ```text
 +-------------------------------------------------------------------+
-| Layer 4: Agent & Harness Interfaces                               |
+| Layer 4: Agent & CLI Interfaces                                   |
 |  - CLI (`invaris init | sync | verify | query | stats`)           |
 |  - MCP v2 Server (`verify_patch`, `query_evidence`, `get_status`) |
 |  - Compiled Hooks (Git pre-commit, PreToolUse/Stop, AGENTS.md)    |
@@ -49,7 +33,7 @@ Git hook, or MCP client:
                                  |
                                  v
 +-------------------------------------------------------------------+
-| Layer 2: Deterministic Verification Engine (Fail-Fast Funnel)     |
+| Layer 2: Deterministic Verification Engine (Fail-Fast Pipeline)   |
 |  [Snapshotter] -> [Gate 0: Anti-Tamper & Static]                  |
 |                -> [Gate 1: Impact Tests + Diff Coverage + HEAD]   |
 |                -> [Gate 2: Diff-Scoped Mutation & Property]       |
@@ -64,59 +48,47 @@ Git hook, or MCP client:
 +-----------------------------+     +-------------------------------+
 ```
 
-### Layer 1: Declarative Contract & Portable Harness Compiler
+### Layer 1: declarative contract and config compiler
 
-- **Single Source of Truth:** `.invaris/contract.toml` defines repo architecture boundaries,
-  protected test/policy paths, risk tiers per directory, required static tools, and execution
-  budgets.
-- **Greenfield Bootstrap (`invaris init`):** Detects or scaffolds a Python + Git + pytest repo with
-  Ruff, Pyright/mypy, Tach (Rust-based Python AST import-boundary enforcement), pytest, coverage,
-  and `.invaris/contract.toml`.
-- **Harness Compiler (`invaris sync`, M3):** Compiles `.invaris/contract.toml` into a fail-closed
-  Git pre-commit hook, native agent hooks, and a terse 5–8 line `AGENTS.md` pointer block.
+- **Single source of truth.** `.invaris/contract.toml` defines architecture boundaries, protected test and policy paths, directory risk tiers, static tools, and execution budgets.
+- **Repository initialization (`invaris init`).** Detects a Python and Git repository with Ruff, Pyright or mypy, Tach (Rust-based Python AST import-boundary checking), pytest, and coverage, and creates `.invaris/contract.toml`.
+- **Config compiler (`invaris sync`, M3).** Compiles `.invaris/contract.toml` into a fail-closed Git pre-commit hook, native agent hooks, and a 5 to 8 line `AGENTS.md` pointer block.
 
-### Layer 2: Deterministic Verification Engine (Fail-Fast Funnel)
+### Layer 2: deterministic verification engine
 
-Every invocation pins an exact **Candidate Snapshot** (Git `HEAD` SHA + SHA-256 content hashes of
-all modified/relevant untracked files) so verdicts are permanently tied to one exact code state.
+Every invocation pins a Candidate Snapshot (Git `HEAD` SHA plus SHA-256 content hashes of all modified and relevant untracked files) so every verdict maps to one exact code state.
 
-- **Gate 0 — Anti-Tamper & Static (M1):**
-  1. AST Test-Integrity Diff Check (verifying no protected path edits, deleted test
-     functions/classes, reduced `assert` counts, new `skip`/`skipif`/`xfail` markers, or newly
-     added forbidden inline suppressions).
+- **Gate 0: anti-tamper and static checks (M1).**
+  1. AST test-integrity diff check that rejects edits to protected paths, deleted test functions or classes, reduced `assert` counts, new `skip`, `skipif`, or `xfail` markers, and new forbidden inline suppressions.
   2. `ruff format --check` and `ruff check`.
-  3. `pyright` / `mypy`.
-  4. `tach check` (module import boundaries).
-  - Halts immediately on failure (unless `--all-gates` is passed).
-- **Gate 1 — Impact-Scoped Behavior & Diff Coverage (M2):**
+  3. `pyright` or `mypy`.
+  4. `tach check` for module import boundaries.
+  Gate 0 halts on failure unless `--all-gates` is passed.
+- **Gate 1: impact-scoped tests and diff coverage (M2).**
   1. Impact-selected `pytest` run.
-  2. Failure deduplicator (grouping cascading failures sharing a fixture/import traceback).
-  3. Isolated git-worktree `HEAD` baseline attribution (`pre_existing` vs. `regression`).
-  4. Diff branch coverage on added/modified lines.
-- **Gate 2 — Diff-Scoped Mutation & Property Probes (M3):**
+  2. Failure deduplicator that groups cascading failures sharing a fixture or import traceback.
+  3. Isolated git-worktree `HEAD` baseline attribution (`pre_existing` vs. `patch_introduced`).
+  4. Diff branch coverage on added and modified lines.
+- **Gate 2: diff-scoped mutation checks (M3).**
   1. Diff-scoped AST mutation runner on changed hunks of `high`-risk paths.
-  2. Linked Hypothesis / property / fuzz targets tagged in the contract.
+  2. Linked Hypothesis, property, or fuzz targets tagged in the contract.
 
-### Layer 3: Local Evidence Graph & Edit-Loop Memory
+### Layer 3: local evidence store and edit-loop cache
 
 Stored locally in `.invaris/evidence.db` (gitignored SQLite):
 
-- **Content-Addressed Caching:** Keyed by `(check_key, closure_hash, tool_version)`. When an agent
-  edits one file and re-runs `invaris verify`, untouched closures reuse cached results.
-- **Full Artifacts on Disk:** Raw stdout/stderr, reports, AST diffs, and reproducers are persisted
-  in `.invaris/runs/<run_id>/`. Raw logs stay out of LLM context unless explicitly queried.
+- **Content-addressed caching.** Keyed by `(check_key, closure_hash, tool_version)`. When an agent edits one file and re-runs `invaris verify`, untouched closures reuse cached results.
+- **Full artifacts on disk.** Raw stdout, stderr, reports, AST diffs, and reproducers live in `.invaris/runs/<run_id>/`. Raw logs stay out of LLM context unless explicitly queried.
 
-### Layer 4: Agent Interfaces (CLI + MCP v2)
+### Layer 4: CLI and MCP interfaces
 
-Expose three narrow tools over MCP (plus matching CLI commands):
+Invaris exposes three narrow tools over MCP with matching CLI commands:
 
-1. `verify_patch` (`invaris verify`) — compact structured verdict (~150–300 tokens).
-2. `query_evidence` (`invaris query`, M3) — bounded read-only queries against `.invaris/evidence.db`.
-3. `get_roi_stats` (`invaris stats`) — cumulative verification ROI telemetry.
+1. `verify_patch` (`invaris verify`) returns a compact structured verdict (roughly 150 to 300 tokens).
+2. `query_evidence` (`invaris query`, M3) runs bounded read-only queries against `.invaris/evidence.db`.
+3. `get_roi_stats` (`invaris stats`) reports cumulative verification ROI telemetry.
 
----
-
-## 3. Data Contracts & Verdict State Machine
+## 3. Data contracts and verdict rules
 
 ### A. `.invaris/contract.toml`
 
@@ -152,7 +124,7 @@ medium = ["src/**"]
 low = ["scripts/**", "docs/**"]
 ```
 
-### B. Compact Structured Verdict (`verify_patch` / `invaris verify --json`)
+### B. Compact verdict (`verify_patch` and `invaris verify --json`)
 
 ```json
 {
@@ -188,19 +160,15 @@ low = ["scripts/**", "docs/**"]
 }
 ```
 
-### C. Deterministic Verdict State Machine
+### C. Deterministic verdict state machine
 
-Ported and generalized from Phase 2.3 (`verdict_a1`):
+Ported and generalized from `verdict_a1`:
 
-- **`FAIL`:** Any Gate 0 violation (including test-integrity tampering), any Gate 1 patch-introduced
-  test failure, diff coverage below blocking minimum, or surviving mutant on a `high`-risk path.
-- **`INCONCLUSIVE`:** Runner crash, fixture setup error, timeout, missing tool binary, broken tool
-  config, or all checks evaluated to `na` (at least one applicable decisive check must complete
-  successfully to award `PASS`).
-- **`PASS`:** Every required check up to the requested/path risk tier completed with at least one
-  applicable decisive check passing, zero patch-introduced failures, and zero material gaps.
+- **`FAIL`.** Any Gate 0 violation (including test-integrity tampering), any Gate 1 patch-introduced test failure, diff coverage below the blocking minimum, or a surviving mutant on a `high`-risk path.
+- **`INCONCLUSIVE`.** Runner crash, fixture setup error, timeout, missing tool binary, broken tool config, or all checks evaluated to `na`. At least one applicable decisive check must complete to award `PASS`.
+- **`PASS`.** Every required check up to the requested gate and risk tier completed with at least one applicable decisive check passing, zero patch-introduced failures, and zero material gaps.
 
-### D. SQLite Evidence Store (`.invaris/evidence.db`)
+### D. SQLite evidence store (`.invaris/evidence.db`)
 
 Four core tables:
 
@@ -209,13 +177,11 @@ Four core tables:
 - `findings(finding_id, run_id, gate, kind, attribution, file_path, line_no, root_cause_hash, summary, repro_cmd, details_path)`
 - `test_impact_map(test_node_id, covered_file, covered_lines_json, last_updated_sha)`
 
----
+## 4. Milestone roadmap
 
-## 4. Phased Milestone Roadmap
-
-| Milestone | Deliverable | Exit Gate |
+| Milestone | Deliverable | Exit gate |
 |---|---|---|
-| **M1: Core Skeleton + Gate 0** | `contract.py`, `snapshot.py`, `integrity.py`, `adapters/` (`base`, `ruff`, `typecheck`, `tach`), `verdict.py`, `evidence_db.py`, `funnel.py`, CLI `init` / `verify --max-gate 0` / `stats` | Synthetic Git repo proves: clean PASS (<300 tokens, raw logs on disk); lint/format/type/tach FAIL with `file:line`, rule, reproducer; all 5 tamper vectors FAIL (`kind="tamper"`); broken config / missing binary / timeout -> `INCONCLUSIVE`; repeat run hits cache; archived freezes & tests pass |
-| **M2: Gate 1** | Impact-selected `pytest`, diff line/branch coverage, failure deduplication, `HEAD` worktree attribution, closure caching | Multi-module fixture repo proves impact selection, cascading-failure collapse, `pre_existing` attribution, and cross-edit cache reuse |
-| **M3: Gate 2 + Harness Sync + MCP** | Diff-scoped AST mutator, `invaris sync` (Git hook, agent hooks, `AGENTS.md`), 3-tool MCP server (`verify_patch`, `query_evidence`, `get_roi_stats`) | Weak test mutant caught at exact `file:line`; compiled pre-commit hook blocks violations; MCP strict schema <300 tokens |
-| **M4: Real-Repo Evaluation** | Head-to-head coding-agent evaluation on 10–15 real Python repo tasks (with vs. without Invaris) | Side-by-side metrics: escaped bugs, false rejections, total agent tokens, wall-clock time, compute/tool runs |
+| M1: core skeleton and Gate 0 | `contract.py`, `snapshot.py`, `integrity.py`, `adapters/` (`base`, `ruff`, `typecheck`, `tach`), `verdict.py`, `evidence_db.py`, `funnel.py`, and CLI commands `init`, `verify --max-gate 0`, and `stats`. | Synthetic Git repo proves a clean `PASS` under 300 tokens with raw logs on disk. Lint, format, type, and Tach violations return `FAIL` with `file:line`, rule, and reproducer. All tamper cases fail with `kind="tamper"`. Broken config, missing binaries, and timeouts return `INCONCLUSIVE`. Repeat runs hit the cache. |
+| M2: Gate 1 | Impact-selected `pytest`, diff line and branch coverage, failure deduplication, `HEAD` worktree attribution, and closure caching. | Multi-module fixture repo proves impact selection, cascading-failure collapse, `pre_existing` attribution, and cross-edit cache reuse. |
+| M3: Gate 2, config sync, and MCP | Diff-scoped AST mutator, `invaris sync` (Git hook, agent hooks, `AGENTS.md`), and the 3-tool MCP server (`verify_patch`, `query_evidence`, `get_roi_stats`). | Weak test mutants are caught at the exact `file:line`. The compiled pre-commit hook blocks violations. MCP responses follow strict schemas under 300 tokens. |
+| M4: real-repo evaluation | Head-to-head coding-agent evaluation on real Python repo tasks with and without Invaris. | Side-by-side metrics for escaped bugs, false rejections, total agent tokens, wall-clock time, and subprocess test runs. |

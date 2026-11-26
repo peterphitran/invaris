@@ -1,4 +1,4 @@
-"""Portable harness compiler (`invaris sync`) and agent tool guard (`invaris guard`).
+"""Portable config compiler (`invaris sync`) and agent tool guard (`invaris guard`).
 
 Compiles `.invaris/contract.toml` into:
   - `git`:       executable `.git/hooks/pre-commit` (`# managed-by: invaris`)
@@ -70,7 +70,7 @@ def render_git_hook() -> str:
     return (
         "#!/bin/sh\n"
         f"{MANAGED_MARKER}\n"
-        "# Compiled from .invaris/contract.toml — regenerate with `invaris sync`.\n"
+        "# Compiled from .invaris/contract.toml. Regenerate with `invaris sync`.\n"
         "set -eu\n"
         "if command -v invaris >/dev/null 2>&1; then\n"
         "    exec invaris verify --max-gate 0\n"
@@ -201,7 +201,7 @@ def sync_harnesses(
     check: bool = False,
     force: bool = False,
 ) -> dict:
-    """Compile `.invaris/contract.toml` into target harness files (or check for drift)."""
+    """Compile `.invaris/contract.toml` into target hook and rule files (or check for drift)."""
     root = repo_root.resolve()
     contract = load_contract(root)
     chosen = resolve_targets(root, targets)

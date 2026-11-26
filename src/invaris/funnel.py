@@ -1,4 +1,4 @@
-"""Fail-fast verification funnel orchestrator (Gate 0 static/tamper -> Gate 1 -> Gate 2)."""
+"""Fail-fast verification orchestrator across Gates 0, 1, and 2."""
 
 from __future__ import annotations
 
