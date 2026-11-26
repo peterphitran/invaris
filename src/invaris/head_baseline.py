@@ -7,7 +7,6 @@ Always removes the temporary worktree and prunes git worktree metadata in a `fin
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -18,14 +17,16 @@ from pathlib import Path
 
 from invaris.adapters.base import run_command
 from invaris.dedup import TestFailure
-from invaris.pytest_targets import assert_safe_pytest_argv, build_pytest_target_plan
-
-PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
+from invaris.pytest_targets import (
+    assert_safe_pytest_argv,
+    build_pytest_env,
+    build_pytest_target_plan,
+)
 
 
 @dataclass
 class BaselineAttributionResult:
-    attributions: dict[str, str]  # nodeid -> "pre_existing" | "patch_introduced" | "unknown"
+    attributions: dict[str, str]
     elapsed_ms: int
     tool_elapsed_ms: int = 0
     worktree_error: str = ""
@@ -44,34 +45,6 @@ def _git_cmd(
         stdin=subprocess.DEVNULL,
         timeout=timeout,
     )
-
-
-def _worktree_env(
-    wt_dir: Path,
-    report_path: Path,
-    base_env: Mapping[str, str] | None,
-    *,
-    nodeids_file: Path | None = None,
-) -> dict[str, str]:
-    env = dict(base_env) if base_env is not None else dict(os.environ)
-    # Prepend worktree source paths ahead of site-packages editable .pth so HEAD code is imported!
-    py_paths: list[str] = []
-    if (wt_dir / "src").is_dir():
-        py_paths.append(str(wt_dir / "src"))
-    py_paths.append(str(wt_dir))
-    py_paths.append(str(PLUGIN_DIR))
-    existing = env.get("PYTHONPATH", "")
-    if existing:
-        py_paths.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(py_paths)
-    env["INVARIS_PYTEST_REPORT"] = str(report_path)
-    env["INVARIS_COVERAGE_CONTEXT"] = "0"
-    env["INVARIS_REPO_ROOT"] = str(wt_dir)
-    if nodeids_file is not None:
-        env["INVARIS_NODEIDS_FILE"] = str(nodeids_file)
-    else:
-        env.pop("INVARIS_NODEIDS_FILE", None)
-    return env
 
 
 def attribute_failures(
@@ -144,7 +117,12 @@ def attribute_failures(
             from_file_level_ast=True,
             tag="head_collect",
         )
-        col_env = _worktree_env(wt_dir, collect_report, env, nodeids_file=col_plan.nodeids_file)
+        col_env = build_pytest_env(
+            wt_dir,
+            base_env=env,
+            report_path=collect_report,
+            nodeids_file=col_plan.nodeids_file,
+        )
         col_cmd = [
             python_exe,
             "-m",
@@ -224,7 +202,12 @@ def attribute_failures(
             known_counts_by_file=head_counts_by_file,
             tag="head_run",
         )
-        run_env = _worktree_env(wt_dir, report_path, env, nodeids_file=run_plan.nodeids_file)
+        run_env = build_pytest_env(
+            wt_dir,
+            base_env=env,
+            report_path=report_path,
+            nodeids_file=run_plan.nodeids_file,
+        )
         run_cmd = [
             python_exe,
             "-m",

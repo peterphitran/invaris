@@ -105,40 +105,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    from invaris.evidence_db import DB_REL_PATH, EvidenceDB
+    from invaris.evidence_db import load_repo_stats
 
-    root = Path(args.repo).resolve()
-    if not (root / DB_REL_PATH).is_file():
-        empty = {
-            "db_path": str(root / DB_REL_PATH),
-            "total_runs": 0,
-            "verdicts": {},
-            "cache_entries": 0,
-            "total_cache_hits": 0,
-            "tests_skipped_by_impact_or_cache": 0,
-            "total_raw_bytes_suppressed": 0,
-            "total_raw_output_tokens_est": 0,
-            "total_returned_tokens_est": 0,
-            "follow_up_calls_total": 0,
-            "follow_up_calls_per_failed_run": 0.0,
-            "follow_up_tokens_est": 0,
-            "token_compression_ratio": 0.0,
-            "estimated_tokens_saved": 0,
-            "total_elapsed_ms": 0,
-            "total_tool_elapsed_ms": 0,
-            "total_invaris_overhead_ms": 0,
-            "avg_elapsed_ms": 0.0,
-            "findings_by_gate": {},
-            "findings_by_kind": {},
-            "recent_runs": [],
-        }
+    stats, has_db = load_repo_stats(Path(args.repo))
+    if not has_db:
         if args.json:
-            print(json.dumps(empty, indent=2))
+            print(json.dumps(stats, indent=2))
         else:
             print("No verification runs recorded yet.")
         return 0
-    with EvidenceDB(root) as db:
-        stats = db.get_stats()
     if args.json:
         print(json.dumps(stats, indent=2))
     else:
@@ -165,7 +140,6 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_repro(args: argparse.Namespace) -> int:
-    import os
     import shlex
     import subprocess
     import time
@@ -230,12 +204,9 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             from invaris.adapters.base import resolve_command
 
             argv = resolve_command(argv, repo_root=root)
-        env = dict(os.environ)
-        py_paths = [str(root / "src")] if (root / "src").is_dir() else []
-        py_paths.append(str(root))
-        if env.get("PYTHONPATH"):
-            py_paths.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+        from invaris.pytest_targets import build_pytest_env
+
+        env = build_pytest_env(root, include_plugin=False)
         proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, check=False)
         if proc.stdout:
             sys.stdout.write(proc.stdout)

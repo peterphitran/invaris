@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from invaris import __version__
-from invaris.evidence_db import DB_REL_PATH, VALID_QUERY_TYPES, EvidenceDB, EvidenceQueryError
+from invaris.evidence_db import VALID_QUERY_TYPES, EvidenceQueryError, load_repo_stats
 from invaris.evidence_db import query_evidence as run_query_evidence
 from invaris.funnel import verify_patch as run_verify_patch
 
@@ -257,35 +257,8 @@ def _call_get_roi_stats(args: dict[str, Any]) -> dict[str, Any]:
     repo_root = args.get("repo_root")
     if not isinstance(repo_root, str) or not repo_root.strip():
         return _tool_err("get_roi_stats requires non-empty string `repo_root`")
-    root = Path(repo_root).resolve()
-    if not (root / DB_REL_PATH).is_file():
-        return _tool_ok(
-            {
-                "db_path": str(root / DB_REL_PATH),
-                "total_runs": 0,
-                "verdicts": {},
-                "cache_entries": 0,
-                "total_cache_hits": 0,
-                "tests_skipped_by_impact_or_cache": 0,
-                "total_raw_bytes_suppressed": 0,
-                "total_raw_output_tokens_est": 0,
-                "total_returned_tokens_est": 0,
-                "follow_up_calls_total": 0,
-                "follow_up_calls_per_failed_run": 0.0,
-                "follow_up_tokens_est": 0,
-                "token_compression_ratio": 0.0,
-                "estimated_tokens_saved": 0,
-                "total_elapsed_ms": 0,
-                "total_tool_elapsed_ms": 0,
-                "total_invaris_overhead_ms": 0,
-                "avg_elapsed_ms": 0.0,
-                "findings_by_gate": {},
-                "findings_by_kind": {},
-                "recent_runs": [],
-            }
-        )
-    with EvidenceDB(root) as db:
-        return _tool_ok(db.get_stats())
+    stats, _has_db = load_repo_stats(Path(repo_root))
+    return _tool_ok(stats)
 
 
 def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:

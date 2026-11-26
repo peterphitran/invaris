@@ -430,10 +430,6 @@ def resolve_repo_tool(
     return None
 
 
-def _which_tool(name: str, repo_root: Path | None = None) -> str | None:
-    return resolve_repo_tool(name, repo_root=repo_root)
-
-
 def _detect_project_meta(repo_root: Path) -> tuple[str, str]:
     name = repo_root.resolve().name
     pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -462,14 +458,13 @@ def _detect_source_root(repo_root: Path) -> str:
 
 def _detect_typecheck_cmd(source_root: str, repo_root: Path | None = None) -> tuple[str, ...]:
     target = source_root if source_root != "." else "."
-    # Prefer typecheckers installed in the target repo's own venv over global PATH tools.
     if _find_in_repo_venv("pyright", repo_root):
         return ("pyright", "--outputjson")
     if _find_in_repo_venv("mypy", repo_root):
         return ("mypy", "--output=json", "--no-error-summary", target)
-    if _which_tool("pyright", repo_root):
+    if resolve_repo_tool("pyright", repo_root):
         return ("pyright", "--outputjson")
-    if _which_tool("mypy", repo_root):
+    if resolve_repo_tool("mypy", repo_root):
         return ("mypy", "--output=json", "--no-error-summary", target)
     return ("pyright", "--outputjson")
 
@@ -510,7 +505,7 @@ def init_repo(
     test_globs = _detect_test_globs(root)
 
     tach_path = root / "tach.toml"
-    tach_available = _which_tool("tach", root) is not None
+    tach_available = resolve_repo_tool("tach", root) is not None
     will_have_tach = tach_path.exists() or (scaffold_tach and tach_available)
     arch_cmd: tuple[str, ...] | None = ("tach", "check") if will_have_tach else None
 
@@ -542,7 +537,7 @@ def init_repo(
         created.append("tach.toml")
 
     detected_tools = {
-        tool: _which_tool(tool, root) is not None
+        tool: resolve_repo_tool(tool, root) is not None
         for tool in ("ruff", "pyright", "mypy", "tach", "pytest")
     }
     return {

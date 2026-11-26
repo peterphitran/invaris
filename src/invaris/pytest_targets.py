@@ -22,12 +22,50 @@ Design rules:
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
 MAX_ARGV_TARGETS = 30
 DEFAULT_COLLAPSE_THRESHOLD = 0.80
+
+
+def build_pytest_env(
+    repo_root: Path,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    include_plugin: bool = True,
+    report_path: Path | None = None,
+    coverage_context: bool = False,
+    nodeids_file: Path | None = None,
+) -> dict[str, str]:
+    """Build subprocess env prepending `repo_root/src`, `repo_root`, and optional plugin dir."""
+    env = dict(base_env) if base_env is not None else dict(os.environ)
+    py_paths: list[str] = []
+    if (repo_root / "src").is_dir():
+        py_paths.append(str(repo_root / "src"))
+    py_paths.append(str(repo_root))
+    if include_plugin:
+        py_paths.append(str(PLUGIN_DIR))
+    existing = env.get("PYTHONPATH", "")
+    if existing:
+        py_paths.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["INVARIS_COVERAGE_CONTEXT"] = "1" if coverage_context else "0"
+    env["INVARIS_REPO_ROOT"] = str(repo_root)
+    if report_path is not None:
+        env["INVARIS_PYTEST_REPORT"] = str(report_path)
+    else:
+        env.pop("INVARIS_PYTEST_REPORT", None)
+    if nodeids_file is not None:
+        env["INVARIS_NODEIDS_FILE"] = str(nodeids_file)
+    else:
+        env.pop("INVARIS_NODEIDS_FILE", None)
+    return env
+
 
 _FLAGS_WITH_VALUE = frozenset(
     {

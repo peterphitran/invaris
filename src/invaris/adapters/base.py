@@ -185,3 +185,22 @@ def inconclusive_outcome(
         findings=[finding],
         raw_output=res.combined_output or summary,
     )
+
+
+def check_command_error(
+    res: CommandResult,
+    check_id: str,
+    gate: int,
+    *,
+    tool_version: str = "",
+) -> CheckOutcome | None:
+    """Return an INCONCLUSIVE CheckOutcome if `res` failed to launch or timed out, else None."""
+    if res.missing_binary:
+        rule = "tool_missing"
+    elif res.timed_out:
+        rule = "timeout"
+    elif res.error:
+        rule = "tool_error"
+    else:
+        return None
+    return inconclusive_outcome(check_id, gate, rule, res.error, res, tool_version=tool_version)

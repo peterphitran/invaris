@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from invaris.adapters.base import (
+    check_command_error,
     get_tool_version,
     inconclusive_outcome,
     run_command,
@@ -105,13 +106,8 @@ def run_tach(
     ver = get_tool_version(cmd, repo_root, env=env)
     argv = _ensure_json_flag(cmd)
     res = run_command(argv, cwd=repo_root, timeout_s=timeout_s, env=env)
-
-    if res.missing_binary:
-        return inconclusive_outcome(check_id, 0, "tool_missing", res.error, res, tool_version=ver)
-    if res.timed_out:
-        return inconclusive_outcome(check_id, 0, "timeout", res.error, res, tool_version=ver)
-    if res.error:
-        return inconclusive_outcome(check_id, 0, "tool_error", res.error, res, tool_version=ver)
+    if err_out := check_command_error(res, check_id, 0, tool_version=ver):
+        return err_out
 
     combined = res.combined_output
     if "Configuration file not found" in combined:
