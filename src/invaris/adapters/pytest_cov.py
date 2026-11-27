@@ -6,9 +6,10 @@ import ast
 import json
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from invaris.adapters.base import run_command, to_rel_path
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
@@ -17,7 +18,13 @@ from invaris.evidence_db import (
     EvidenceDB,
 )
 from invaris.evidence_db import (
-    extract_impact_mapping_from_sqlite as _extract_impact_mapping_from_sqlite,
+    extract_coverage_from_sqlite as _extract_coverage_from_sqlite,
+)
+from invaris.evidence_db import (
+    extract_impact_mapping_from_sqlite as _extract_impact_mapping_from_sqlite,  # noqa: F401
+)
+from invaris.evidence_db import (
+    merge_coverage_into_sqlite as _merge_coverage_into_sqlite,
 )
 from invaris.head_baseline import attribute_failures
 from invaris.import_graph import (
@@ -222,7 +229,7 @@ def _extract_impact_mapping(
             except ValueError:
                 continue
             for ctx in ctx_list:
-                if ctx:
+                if ctx and str(ctx) != "__invaris_cached__":
                     mapping.setdefault(str(ctx), {}).setdefault(rel, []).append(ln)
     return mapping
 
@@ -327,80 +334,12 @@ def _select_impacted_tests(
     return sorted((from_map | from_ast | from_conftest) & collected_set), True, False, False
 
 
-def _lookup_cached_test_files(
-    file_groups: Mapping[str, list[str]],
-    closure_fn: Callable[[str, Sequence[str]], str],
-    db: EvidenceDB,
-    tool_ver: str,
-    *,
-    bypass_cache: bool,
-    queue_on_miss: bool,
-) -> tuple[int, int, list[TestFailure], list[str], int, int, bool]:
-    """Look up per-test-file cache hits and collect remaining nodes to run."""
-    cache_hits = cached_tests = raw_bytes = raw_tokens = 0
-    cached_failures: list[TestFailure] = []
-    nodes_to_run: list[str] = []
-    all_hit = True
-    for tfile, fnodes in sorted(file_groups.items()):
-        chash = closure_fn(tfile, fnodes)
-        hit = None if bypass_cache else db.lookup_cache(f"gate1.pytest:{tfile}", chash, tool_ver)
-        if hit is not None:
-            cache_hits += 1
-            cached_tests += len(fnodes)
-            for raw_f in hit["summary"].get("failures", []):
-                cached_failures.append(TestFailure.from_plugin_dict(raw_f))
-            raw_b = int(hit["summary"].get("raw_bytes", 0))
-            raw_bytes += raw_b
-            raw_tokens += int(hit["summary"].get("raw_tokens", raw_b // 4))
-        else:
-            all_hit = False
-            if queue_on_miss:
-                nodes_to_run.extend(fnodes)
-    return cache_hits, cached_tests, cached_failures, nodes_to_run, raw_bytes, raw_tokens, all_hit
-
-
-def _store_test_file_cache(
-    db: EvidenceDB,
-    tfile: str,
-    fnodes: Sequence[str],
-    closure_hash: str,
-    tool_ver: str,
-    status: str,
-    failures_payload: list[dict],
-    pytest_bytes: int,
-    pytest_tokens: int,
-    n_ran_total: int,
-    artifact_path: str,
-) -> None:
-    share_b = max(1, (pytest_bytes * len(fnodes)) // n_ran_total)
-    share_t = max(1, (pytest_tokens * len(fnodes)) // n_ran_total)
-    db.store_cache(
-        f"gate1.pytest:{tfile}",
-        closure_hash,
-        tool_ver,
-        status,
-        {"failures": failures_payload, "raw_bytes": share_b, "raw_tokens": share_t},
-        artifact_path,
-    )
-
-
-def _evaluate_diff_coverage(
-    root: Path,
+def _eligible_prod_changes(
     snapshot: Snapshot,
     contract: Contract,
-    db: EvidenceDB,
-    run_id: str,
-    cov_files_norm: Mapping[str, dict],
-    tool_ver: str,
-    pytest_art_rel: str,
-    *,
-    no_cache: bool,
-    gaps: list[str],
-) -> tuple[list[Finding], float | None, str]:
-    diff_cov_findings: list[Finding] = []
-    tot_cov_items = tot_exec_items = 0
-    diff_cov_records: list[dict] = []
-
+) -> list[tuple[FileChange, str, float, set[int]]]:
+    """Return `(change, tier, min_cov, changed_lines)` for changed prod files needing diff cov."""
+    out: list[tuple[FileChange, str, float, set[int]]] = []
     for ch in snapshot.changes:
         if not ch.path.endswith(".py") or ch.working_content is None:
             continue
@@ -415,17 +354,304 @@ def _evaluate_diff_coverage(
         changed_l = changed_line_numbers(ch)
         if not changed_l:
             continue
+        out.append((ch, tier, min_cov, changed_l))
+    return out
 
+
+def _build_test_file_coverage_payload(
+    tfile: str,
+    raw_tfile_cov: Mapping[str, Mapping[str, Sequence[Any]]],
+    import_cov: Mapping[str, Mapping[str, Sequence[Any]]],
+    imports_of: Mapping[str, set[str]],
+    repo_file_set: set[str],
+    protected_test_globs: Sequence[str],
+) -> dict[str, dict[str, list[Any]]]:
+    """Build compact per-prod-file `(lines, arcs)` payload for one executed test file."""
+    conftests = conftest_chain(tfile, repo_file_set)
+    imported_deps = bfs([tfile, *conftests], imports_of)
+    candidate_files = set(raw_tfile_cov.keys()) | (imported_deps & set(import_cov.keys()))
+    payload: dict[str, dict[str, list[Any]]] = {}
+    for rel in sorted(candidate_files):
+        if rel not in repo_file_set or not rel.endswith(".py"):
+            continue
+        if Path(rel).name == "conftest.py" or matches_any_glob(rel, protected_test_globs):
+            continue
+        lines: set[int] = set()
+        arcs: set[tuple[int, int]] = set()
+        for src in (raw_tfile_cov.get(rel), import_cov.get(rel)):
+            if not src:
+                continue
+            lines.update(int(ln) for ln in (src.get("lines") or ()) if int(ln) > 0)
+            for pair in src.get("arcs") or ():
+                if len(pair) == 2:
+                    arcs.add((int(pair[0]), int(pair[1])))
+        if lines or arcs:
+            payload[rel] = {
+                "lines": sorted(lines),
+                "arcs": [[a, b] for a, b in sorted(arcs)],
+            }
+    return payload
+
+
+def _union_coverage_payloads(
+    payloads: Iterable[Mapping[str, Mapping[str, Sequence[Any]]]],
+    target_files: set[str] | None = None,
+) -> dict[str, dict[str, list[Any]]]:
+    """Union per-prod-file `(lines, arcs)` payloads across cached test files."""
+    lines_by_file: dict[str, set[int]] = {}
+    arcs_by_file: dict[str, set[tuple[int, int]]] = {}
+    for payload in payloads:
+        if target_files is not None:
+            keys: Iterable[str] = (k for k in target_files if k in payload)
+        else:
+            keys = payload.keys()
+        for rel in keys:
+            fcov = payload.get(rel)
+            if not isinstance(fcov, Mapping):
+                continue
+            ls = fcov.get("lines") or ()
+            if ls:
+                lines_by_file.setdefault(rel, set()).update(int(ln) for ln in ls if int(ln) > 0)
+            arcs = fcov.get("arcs") or ()
+            if arcs:
+                arc_set = arcs_by_file.setdefault(rel, set())
+                for pair in arcs:
+                    if len(pair) == 2:
+                        arc_set.add((int(pair[0]), int(pair[1])))
+    out: dict[str, dict[str, list[Any]]] = {}
+    for rel in sorted(set(lines_by_file) | set(arcs_by_file)):
+        ls_sorted = sorted(lines_by_file.get(rel, ()))
+        arcs_sorted = [[a, b] for a, b in sorted(arcs_by_file.get(rel, ()))]
+        if ls_sorted or arcs_sorted:
+            out[rel] = {"lines": ls_sorted, "arcs": arcs_sorted}
+    return out
+
+
+_CACHED_COV_EXPORT_SCRIPT = """
+import json, sys, coverage
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+cov_rc, cov_db, cov_out = sys.argv[2], sys.argv[3], sys.argv[4]
+files = payload["files"]
+morfs = payload["morfs"]
+has_arcs = any(bool(v.get("arcs")) for v in files.values())
+data = coverage.CoverageData(basename=cov_db)
+if has_arcs:
+    arc_map = {
+        p: [(int(a[0]), int(a[1])) for a in v["arcs"]]
+        for p, v in files.items()
+        if v.get("arcs")
+    }
+    if arc_map:
+        data.add_arcs(arc_map)
+else:
+    line_map = {
+        p: [int(ln) for ln in v["lines"]]
+        for p, v in files.items()
+        if v.get("lines")
+    }
+    if line_map:
+        data.add_lines(line_map)
+data.write()
+cov = coverage.Coverage(config_file=cov_rc, data_file=cov_db, branch=has_arcs)
+cov.load()
+cov.json_report(morfs=morfs, outfile=cov_out)
+""".strip()
+
+
+def _export_merged_cached_coverage_json(
+    python_exe: str,
+    root: Path,
+    tmp_dir: Path,
+    merged_cached: Mapping[str, Mapping[str, Sequence[Any]]],
+    target_paths: Sequence[str],
+    timeout_s: float,
+    env: Mapping[str, str] | None,
+) -> tuple[dict[str, dict], int, tuple[str, str, str] | None]:
+    """Run `coverage` in target Python to turn cached `(lines, arcs)` into canonical JSON report."""
+    morfs: list[str] = []
+    abs_files: dict[str, dict[str, list[Any]]] = {}
+    for rel in target_paths:
+        abs_p = (root / rel).resolve()
+        if not abs_p.is_file():
+            continue
+        abs_str = str(abs_p)
+        morfs.append(abs_str)
+        fcov = merged_cached.get(rel)
+        if fcov:
+            abs_files[abs_str] = {
+                "lines": [int(ln) for ln in (fcov.get("lines") or ())],
+                "arcs": [[int(a[0]), int(a[1])] for a in (fcov.get("arcs") or ())],
+            }
+    if not morfs:
+        return {}, 0, None
+
+    cov_rc_file = tmp_dir / ".invaris_cached_coveragerc"
+    cov_rc_file.write_text("[run]\nbranch = True\nparallel = False\n", encoding="utf-8")
+    payload_file = tmp_dir / "cached_cov_input.json"
+    payload_file.write_text(
+        json.dumps({"morfs": morfs, "files": abs_files}, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    cov_db_file = tmp_dir / ".coverage.cached"
+    cov_json_file = tmp_dir / "cov_cached.json"
+    res = run_command(
+        [
+            python_exe,
+            "-c",
+            _CACHED_COV_EXPORT_SCRIPT,
+            str(payload_file),
+            str(cov_rc_file),
+            str(cov_db_file),
+            str(cov_json_file),
+        ],
+        cwd=root,
+        timeout_s=min(20.0, max(5.0, timeout_s)),
+        env=env,
+    )
+    if res.timed_out:
+        return (
+            {},
+            res.elapsed_ms,
+            (
+                "timeout",
+                f"cached coverage json export timed out after {timeout_s:.1f}s.",
+                res.combined_output,
+            ),
+        )
+    if res.returncode != 0 or not cov_json_file.is_file():
+        return (
+            {},
+            res.elapsed_ms,
+            (
+                "coverage_error",
+                f"cached coverage json export failed (rc={res.returncode}): "
+                f"{res.combined_output.strip()[:160]}",
+                res.combined_output,
+            ),
+        )
+    raw_files = json.loads(cov_json_file.read_text(encoding="utf-8")).get("files") or {}
+    norm: dict[str, dict] = {}
+    for raw_p, fdata in raw_files.items():
+        norm[to_rel_path(raw_p, root)] = fdata
+    return norm, res.elapsed_ms, None
+
+
+def _lookup_cached_test_files(
+    file_groups: Mapping[str, list[str]],
+    closure_fn: Callable[[str, Sequence[str]], str],
+    db: EvidenceDB,
+    tool_ver: str,
+    *,
+    bypass_cache: bool,
+    queue_on_miss: bool,
+    maps_to_changed_fn: Callable[[str], bool] | None = None,
+    closure_hashes_out: dict[str, str] | None = None,
+) -> tuple[
+    int,
+    int,
+    list[TestFailure],
+    list[str],
+    int,
+    int,
+    bool,
+    dict[str, dict[str, dict[str, list[Any]]]],
+]:
+    """Look up per-test-file cache hits and collect remaining nodes to run."""
+    cache_hits = cached_tests = raw_bytes = raw_tokens = 0
+    cached_failures: list[TestFailure] = []
+    nodes_to_run: list[str] = []
+    cached_cov_by_file: dict[str, dict[str, dict[str, list[Any]]]] = {}
+    all_hit = True
+    for tfile, fnodes in sorted(file_groups.items()):
+        chash = closure_fn(tfile, fnodes)
+        if closure_hashes_out is not None:
+            closure_hashes_out[tfile] = chash
+        hit = None if bypass_cache else db.lookup_cache(f"gate1.pytest:{tfile}", chash, tool_ver)
+        # Fail-safe: legacy cache rows lacking stored coverage payload that map to a changed
+        # production file must re-run under coverage instead of risking false 0% diff coverage.
+        if (
+            hit is not None
+            and hit.get("coverage") is None
+            and maps_to_changed_fn is not None
+            and maps_to_changed_fn(tfile)
+        ):
+            hit = None
+        if hit is not None:
+            cache_hits += 1
+            cached_tests += len(fnodes)
+            for raw_f in hit["summary"].get("failures", []):
+                cached_failures.append(TestFailure.from_plugin_dict(raw_f))
+            raw_b = int(hit["summary"].get("raw_bytes", 0))
+            raw_bytes += raw_b
+            raw_tokens += int(hit["summary"].get("raw_tokens", raw_b // 4))
+            cov_payload = hit.get("coverage")
+            if isinstance(cov_payload, dict):
+                cached_cov_by_file[tfile] = cov_payload
+        else:
+            all_hit = False
+            if queue_on_miss:
+                nodes_to_run.extend(fnodes)
+    return (
+        cache_hits,
+        cached_tests,
+        cached_failures,
+        nodes_to_run,
+        raw_bytes,
+        raw_tokens,
+        all_hit,
+        cached_cov_by_file,
+    )
+
+
+def _store_test_file_cache(
+    db: EvidenceDB,
+    tfile: str,
+    fnodes: Sequence[str],
+    closure_hash: str,
+    tool_ver: str,
+    status: str,
+    failures_payload: list[dict],
+    pytest_bytes: int,
+    pytest_tokens: int,
+    n_ran_total: int,
+    artifact_path: str,
+    *,
+    coverage_payload: dict[str, dict[str, list[Any]]] | None = None,
+) -> None:
+    share_b = max(1, (pytest_bytes * len(fnodes)) // n_ran_total)
+    share_t = max(1, (pytest_tokens * len(fnodes)) // n_ran_total)
+    db.store_cache(
+        f"gate1.pytest:{tfile}",
+        closure_hash,
+        tool_ver,
+        status,
+        {"failures": failures_payload, "raw_bytes": share_b, "raw_tokens": share_t},
+        artifact_path,
+        coverage=coverage_payload,
+    )
+
+
+def _evaluate_diff_coverage(
+    contract: Contract,
+    db: EvidenceDB,
+    run_id: str,
+    prod_changes: Sequence[tuple[FileChange, str, float, set[int]]],
+    dc_closures: Mapping[str, str],
+    cov_files_norm: Mapping[str, dict],
+    tool_ver: str,
+    pytest_art_rel: str,
+    *,
+    no_cache: bool,
+    gaps: list[str],
+) -> tuple[list[Finding], float | None, str]:
+    diff_cov_findings: list[Finding] = []
+    tot_cov_items = tot_exec_items = 0
+    diff_cov_records: list[dict] = []
+
+    for ch, tier, min_cov, _changed_l in prod_changes:
         cov_entry = cov_files_norm.get(ch.path)
         dc_key = f"gate1.diffcov:{ch.path}"
-        covering_tests = sorted(
-            {nid.split("::", 1)[0] for nid in db.tests_impacted_by_files([ch.path])}
-        )
-        dc_closure = compute_closure_hash(
-            root,
-            [ch.path, *covering_tests],
-            extra_tokens=[dc_key, snapshot.base_sha, tool_ver, f"lines:{sorted(changed_l)}"],
-        )
+        dc_closure = dc_closures[ch.path]
 
         if cov_entry is not None:
             dc = _compute_file_diff_coverage(ch, cov_entry)
@@ -606,10 +832,24 @@ def run_gate1(
         for nid in collected_nodeids:
             nodes_by_file.setdefault(nid.split("::", 1)[0], []).append(nid)
 
-        def _test_file_closure_hash(tfile: str, nodes: Sequence[str]) -> str:
-            deps = bfs([tfile], imports_of)
-            cov_files_prev = db.covered_files_for_test_file(tfile)
+        prod_changes = _eligible_prod_changes(snapshot, contract)
+        changed_prod_paths = {ch.path for ch, _t, _mc, _cl in prod_changes}
+
+        tf_deps_cache: dict[str, set[str]] = {}
+
+        def _test_file_deps(tfile: str) -> set[str]:
+            cached_deps = tf_deps_cache.get(tfile)
+            if cached_deps is not None:
+                return cached_deps
             conftests = conftest_chain(tfile, repo_file_set)
+            deps = bfs([tfile, *conftests], imports_of)
+            tf_deps_cache[tfile] = deps
+            return deps
+
+        def _test_file_closure_hash(tfile: str, nodes: Sequence[str]) -> str:
+            conftests = conftest_chain(tfile, repo_file_set)
+            deps = _test_file_deps(tfile)
+            cov_files_prev = db.covered_files_for_test_file(tfile)
             closure_paths = sorted(
                 (deps | cov_files_prev | set(conftests) | set(pytest_cfg_present)) & repo_file_set
             )
@@ -619,9 +859,18 @@ def run_gate1(
                 extra_tokens=[f"gate1.pytest:{tfile}", tool_ver, *extra_args, *sorted(nodes)],
             )
 
+        def _test_file_maps_to_changed(tfile: str) -> bool:
+            if not changed_prod_paths:
+                return False
+            if db.covered_files_for_test_file(tfile) & changed_prod_paths:
+                return True
+            return bool(_test_file_deps(tfile) & changed_prod_paths)
+
         cache_hits = cached_tests = 0
         cached_failures: list[TestFailure] = []
         nodes_to_run: list[str] = []
+        cached_cov_by_file: dict[str, dict[str, dict[str, list[Any]]]] = {}
+        tf_closure_hashes: dict[str, str] = {}
 
         if selected_nodes:
             selected_by_file: dict[str, list[str]] = {}
@@ -635,6 +884,7 @@ def run_gate1(
                 hit_b,
                 hit_t,
                 _all_hit,
+                cached_cov_by_file,
             ) = _lookup_cached_test_files(
                 selected_by_file,
                 _test_file_closure_hash,
@@ -642,6 +892,8 @@ def run_gate1(
                 tool_ver,
                 bypass_cache=no_cache or seeding_run,
                 queue_on_miss=True,
+                maps_to_changed_fn=_test_file_maps_to_changed,
+                closure_hashes_out=tf_closure_hashes,
             )
             raw_bytes_total += hit_b
             raw_tokens_total += hit_t
@@ -654,6 +906,7 @@ def run_gate1(
                 hit_b,
                 hit_t,
                 all_hit,
+                cached_cov_by_file,
             ) = _lookup_cached_test_files(
                 nodes_by_file,
                 _test_file_closure_hash,
@@ -661,11 +914,17 @@ def run_gate1(
                 tool_ver,
                 bypass_cache=no_cache,
                 queue_on_miss=no_cache,
+                maps_to_changed_fn=_test_file_maps_to_changed,
+                closure_hashes_out=tf_closure_hashes,
             )
             raw_bytes_total += hit_b
             raw_tokens_total += hit_t
             if all_hit and cached_tests > 0:
                 skipped_by_impact = 0
+
+        cached_union_for_changed = _union_coverage_payloads(
+            cached_cov_by_file.values(), changed_prod_paths
+        )
 
         ran_tests = pytest_bytes = pytest_tokens = 0
         run_failures: list[TestFailure] = []
@@ -673,6 +932,7 @@ def run_gate1(
         pytest_art_rel = col_art
         ran_by_file: dict[str, list[str]] = {}
         fail_by_file: dict[str, list[dict]] = {}
+        fresh_cov_payload_by_file: dict[str, dict[str, dict[str, list[Any]]]] = {}
 
         if nodes_to_run:
             run_remaining = deadline - time.monotonic()
@@ -768,7 +1028,22 @@ def run_gate1(
                     run_res.combined_output,
                 )
 
+            if run_res.returncode in (0, 1):
+                for nid in nodes_to_run:
+                    ran_by_file.setdefault(nid.split("::", 1)[0], []).append(nid)
+                for raw_f in run_data.get("failures") or []:
+                    fail_by_file.setdefault(
+                        str(raw_f.get("nodeid", "")).split("::", 1)[0], []
+                    ).append(raw_f)
+
             if cov_data_file.is_file():
+                # Extract fresh per-test-file coverage & impact map BEFORE merging cached arcs.
+                impact_map, fresh_raw_tf_cov, fresh_import_cov, sqlite_ok = (
+                    _extract_coverage_from_sqlite(cov_data_file, root)
+                )
+                if cached_union_for_changed:
+                    _merge_coverage_into_sqlite(cov_data_file, root, cached_union_for_changed)
+
                 cj_timeout = min(20.0, max(5.0, deadline - time.monotonic()))
                 cj_res = run_command(
                     [
@@ -798,10 +1073,19 @@ def run_gate1(
                     raw_files = json.loads(cov_text).get("files") or {}
                     for raw_p, fdata in raw_files.items():
                         cov_files_norm[to_rel_path(raw_p, root)] = fdata
-                    impact_map = _extract_impact_mapping_from_sqlite(cov_data_file, root)
                     if not impact_map:
                         impact_map = _extract_impact_mapping(raw_files, root)
                     db.update_impact_map(impact_map, snapshot.base_sha)
+                    if sqlite_ok:
+                        for tfile in ran_by_file:
+                            fresh_cov_payload_by_file[tfile] = _build_test_file_coverage_payload(
+                                tfile,
+                                fresh_raw_tf_cov.get(tfile, {}),
+                                fresh_import_cov,
+                                imports_of,
+                                repo_file_set,
+                                contract.integrity.protected_test_globs,
+                            )
                 elif run_res.returncode in (0, 1) and ran_tests > 0 and cj_res.returncode != 0:
                     # "No data to report" (rc=1 when no source lines executed) is valid;
                     # any other error must fail closed instead of reporting false 0% diff cov.
@@ -814,20 +1098,16 @@ def run_gate1(
                         )
 
             if run_res.returncode in (0, 1):
-                for nid in nodes_to_run:
-                    ran_by_file.setdefault(nid.split("::", 1)[0], []).append(nid)
-                for raw_f in run_data.get("failures") or []:
-                    fail_by_file.setdefault(
-                        str(raw_f.get("nodeid", "")).split("::", 1)[0], []
-                    ).append(raw_f)
                 n_ran_total = max(1, len(nodes_to_run))
                 for tfile, fnodes in ran_by_file.items():
+                    updated_hash = _test_file_closure_hash(tfile, fnodes)
+                    tf_closure_hashes[tfile] = updated_hash
                     if not fail_by_file.get(tfile):
                         _store_test_file_cache(
                             db,
                             tfile,
                             fnodes,
-                            _test_file_closure_hash(tfile, fnodes),
+                            updated_hash,
                             tool_ver,
                             CHECK_PASS,
                             [],
@@ -835,6 +1115,7 @@ def run_gate1(
                             pytest_tokens,
                             n_ran_total,
                             pytest_art_rel,
+                            coverage_payload=fresh_cov_payload_by_file.get(tfile),
                         )
 
         all_failures = collect_failures + cached_failures + run_failures
@@ -890,7 +1171,7 @@ def run_gate1(
                     db,
                     tfile,
                     fnodes,
-                    _test_file_closure_hash(tfile, fnodes),
+                    tf_closure_hashes.get(tfile) or _test_file_closure_hash(tfile, fnodes),
                     tool_ver,
                     CHECK_FAIL,
                     enriched,
@@ -898,6 +1179,7 @@ def run_gate1(
                     pytest_tokens,
                     n_ran_total,
                     pytest_art_rel,
+                    coverage_payload=fresh_cov_payload_by_file.get(tfile),
                 )
 
             groups = deduplicate_failures(
@@ -929,12 +1211,64 @@ def run_gate1(
                 run_id, "gate1.findings.json", json.dumps(detail_records, indent=2) + "\n"
             )
 
+        dc_closures: dict[str, str] = {}
+        missing_cached_paths: list[str] = []
+        for ch, _tier, _min_cov, changed_l in prod_changes:
+            covering_tfs = sorted(
+                (
+                    {nid.split("::", 1)[0] for nid in db.tests_impacted_by_files([ch.path])}
+                    | {tf for tf in nodes_by_file if ch.path in _test_file_deps(tf)}
+                )
+                & set(nodes_by_file)
+            )
+            tf_tokens = [
+                f"tf:{tf}:"
+                f"{tf_closure_hashes.get(tf) or _test_file_closure_hash(tf, nodes_by_file[tf])}"
+                for tf in covering_tfs
+            ]
+            dc_hash = compute_closure_hash(
+                root,
+                [ch.path],
+                extra_tokens=[
+                    f"gate1.diffcov:{ch.path}",
+                    "v2",
+                    snapshot.base_sha,
+                    tool_ver,
+                    f"lines:{sorted(changed_l)}",
+                    *tf_tokens,
+                ],
+            )
+            dc_closures[ch.path] = dc_hash
+            if ch.path not in cov_files_norm and ch.path in cached_union_for_changed:
+                dc_hit = (
+                    None
+                    if no_cache
+                    else db.lookup_cache(f"gate1.diffcov:{ch.path}", dc_hash, tool_ver)
+                )
+                if dc_hit is None:
+                    missing_cached_paths.append(ch.path)
+
+        if missing_cached_paths:
+            cached_norm, cached_export_ms, export_err = _export_merged_cached_coverage_json(
+                python_exe,
+                root,
+                tmp_dir,
+                cached_union_for_changed,
+                missing_cached_paths,
+                max(5.0, deadline - time.monotonic()),
+                env,
+            )
+            tool_ms_total += cached_export_ms
+            if export_err is not None:
+                return _fail_closed(export_err[0], export_err[1], export_err[2])
+            cov_files_norm.update(cached_norm)
+
         diff_cov_findings, diff_cov_pct, dc_art_rel = _evaluate_diff_coverage(
-            root,
-            snapshot,
             contract,
             db,
             run_id,
+            prod_changes,
+            dc_closures,
             cov_files_norm,
             tool_ver,
             pytest_art_rel,

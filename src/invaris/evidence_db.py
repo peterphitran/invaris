@@ -6,9 +6,10 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding, estimate_tokens
 
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS check_cache (
     summary_json TEXT NOT NULL,
     artifact_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    coverage_json TEXT,
     PRIMARY KEY (check_key, closure_hash, tool_version)
 );
 
@@ -136,6 +138,9 @@ class EvidenceDB:
                 "UPDATE runs SET raw_output_tokens_est = (raw_bytes_suppressed + 3) / 4 "
                 "WHERE raw_output_tokens_est = 0 AND raw_bytes_suppressed > 0"
             )
+        cc_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(check_cache)").fetchall()}
+        if "coverage_json" not in cc_cols:
+            self._conn.execute("ALTER TABLE check_cache ADD COLUMN coverage_json TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -168,7 +173,7 @@ class EvidenceDB:
     ) -> dict | None:
         row = self._conn.execute(
             """
-            SELECT status, summary_json, artifact_path, created_at
+            SELECT status, summary_json, artifact_path, created_at, coverage_json
             FROM check_cache
             WHERE check_key = ? AND closure_hash = ? AND tool_version = ?
             """,
@@ -180,11 +185,21 @@ class EvidenceDB:
             summary = json.loads(row["summary_json"])
         except json.JSONDecodeError:
             return None
+        coverage_payload: dict | None = None
+        raw_cov = row["coverage_json"]
+        if raw_cov is not None:
+            try:
+                parsed_cov = json.loads(raw_cov)
+                if isinstance(parsed_cov, dict):
+                    coverage_payload = parsed_cov
+            except json.JSONDecodeError:
+                coverage_payload = None
         return {
             "status": row["status"],
             "summary": summary,
             "artifact_path": row["artifact_path"],
             "created_at": row["created_at"],
+            "coverage": coverage_payload,
         }
 
     def store_cache(
@@ -195,16 +210,23 @@ class EvidenceDB:
         status: str,
         summary: dict,
         artifact_path: str,
+        *,
+        coverage: dict | None = None,
     ) -> None:
         """Cache ONLY deterministic `pass`/`fail` outcomes (never `inconclusive`)."""
         if status not in (CHECK_PASS, CHECK_FAIL):
             return
+        cov_json = (
+            json.dumps(coverage, separators=(",", ":"), sort_keys=True)
+            if coverage is not None
+            else None
+        )
         self._conn.execute(
             """
             INSERT OR REPLACE INTO check_cache
                 (check_key, closure_hash, tool_version, status, summary_json, artifact_path,
-                 created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 created_at, coverage_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 check_key,
@@ -214,6 +236,7 @@ class EvidenceDB:
                 json.dumps(summary, sort_keys=True),
                 artifact_path,
                 _utc_now(),
+                cov_json,
             ),
         )
         self._conn.commit()
@@ -766,74 +789,237 @@ class EvidenceDB:
         }
 
 
-def extract_impact_mapping_from_sqlite(
+def _norm_rel_path(raw_path: str, root: Path) -> str:
+    p = Path(raw_path)
+    try:
+        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+        return resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return raw_path.replace("\\", "/").lstrip("./")
+
+
+def _decode_numbits(numbits: bytes) -> list[int]:
+    lines: list[int] = []
+    for byte_idx, byte_val in enumerate(numbits):
+        if byte_val:
+            base_ln = byte_idx * 8
+            for bit in range(8):
+                if byte_val & (1 << bit):
+                    lines.append(base_ln + bit)
+    return lines
+
+
+def _encode_numbits(lines: Iterable[int]) -> bytes:
+    pos = [int(ln) for ln in lines if int(ln) > 0]
+    if not pos:
+        return b""
+    buf = bytearray(max(pos) // 8 + 1)
+    for ln in pos:
+        buf[ln // 8] |= 1 << (ln % 8)
+    return bytes(buf)
+
+
+def extract_coverage_from_sqlite(
     cov_data_file: Path,
     repo_root: Path,
-) -> dict[str, dict[str, list[int]]]:
-    """Read `{test_node_id: {rel_file: [lines...]}}` directly from coverage.py's SQLite DB."""
+) -> tuple[
+    dict[str, dict[str, list[int]]],
+    dict[str, dict[str, dict[str, list[Any]]]],
+    dict[str, dict[str, list[Any]]],
+    bool,
+]:
+    """Read impact map, per-test-file coverage, and import-time coverage from `.coverage` SQLite.
+
+    Returns `(impact_map, test_file_cov, import_cov, ok)`:
+    - `impact_map`: `{test_node_id: {rel_file: [lines...]}}` (non-empty test contexts only)
+    - `test_file_cov`: `{test_file: {rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}}`
+    - `import_cov`: `{rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}` (context `""`)
+    - `ok`: `True` when `cov_data_file` was a readable coverage SQLite DB.
+    """
     if not cov_data_file.is_file():
-        return {}
+        return {}, {}, {}, False
     root = repo_root.resolve()
 
-    def _rel(raw_path: str) -> str:
-        p = Path(raw_path)
-        try:
-            resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-            return resolved.relative_to(root).as_posix()
-        except (OSError, ValueError):
-            return raw_path.replace("\\", "/").lstrip("./")
+    impact_lines: dict[str, dict[str, set[int]]] = {}
+    tf_lines: dict[str, dict[str, set[int]]] = {}
+    tf_arcs: dict[str, dict[str, set[tuple[int, int]]]] = {}
+    import_lines: dict[str, set[int]] = {}
+    import_arcs: dict[str, set[tuple[int, int]]] = {}
 
-    mapping: dict[str, dict[str, set[int]]] = {}
     conn = sqlite3.connect(str(cov_data_file))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "context" not in tables or "file" not in tables:
-            return {}
+            return {}, {}, {}, False
         contexts = {
-            int(cid): str(ctx)
-            for cid, ctx in conn.execute("SELECT id, context FROM context WHERE context != ''")
+            int(cid): str(ctx) for cid, ctx in conn.execute("SELECT id, context FROM context")
         }
-        if not contexts:
-            return {}
         files = {
-            int(fid): _rel(str(fpath)) for fid, fpath in conn.execute("SELECT id, path FROM file")
+            int(fid): _norm_rel_path(str(fpath), root)
+            for fid, fpath in conn.execute("SELECT id, path FROM file")
         }
+        saw_arc = False
         if "arc" in tables:
             for fid, cid, fromno, tono in conn.execute(
                 "SELECT file_id, context_id, fromno, tono FROM arc"
             ):
+                saw_arc = True
                 ctx = contexts.get(cid)
                 rel = files.get(fid)
-                if not ctx or not rel:
+                if ctx is None or not rel or ctx == "__invaris_cached__":
                     continue
-                lines = mapping.setdefault(ctx, {}).setdefault(rel, set())
-                if fromno > 0:
-                    lines.add(int(fromno))
-                if tono > 0:
-                    lines.add(int(tono))
-        if not mapping and "line_bits" in tables:
+                pair = (int(fromno), int(tono))
+                if ctx == "":
+                    import_arcs.setdefault(rel, set()).add(pair)
+                    if pair[0] > 0:
+                        import_lines.setdefault(rel, set()).add(pair[0])
+                    if pair[1] > 0:
+                        import_lines.setdefault(rel, set()).add(pair[1])
+                else:
+                    tfile = ctx.split("::", 1)[0].replace("\\", "/").lstrip("./")
+                    tf_arcs.setdefault(tfile, {}).setdefault(rel, set()).add(pair)
+                    imp_s = impact_lines.setdefault(ctx, {}).setdefault(rel, set())
+                    tf_s = tf_lines.setdefault(tfile, {}).setdefault(rel, set())
+                    if pair[0] > 0:
+                        imp_s.add(pair[0])
+                        tf_s.add(pair[0])
+                    if pair[1] > 0:
+                        imp_s.add(pair[1])
+                        tf_s.add(pair[1])
+        if not saw_arc and "line_bits" in tables:
             for fid, cid, numbits in conn.execute(
                 "SELECT file_id, context_id, numbits FROM line_bits"
             ):
                 ctx = contexts.get(cid)
                 rel = files.get(fid)
-                if not ctx or not rel or not numbits:
+                if ctx is None or not rel or not numbits or ctx == "__invaris_cached__":
                     continue
-                lines = mapping.setdefault(ctx, {}).setdefault(rel, set())
-                for byte_idx, byte_val in enumerate(numbits):
-                    if byte_val:
-                        base_ln = byte_idx * 8
-                        for bit in range(8):
-                            if byte_val & (1 << bit):
-                                lines.add(base_ln + bit)
+                decoded = _decode_numbits(bytes(numbits))
+                if not decoded:
+                    continue
+                if ctx == "":
+                    import_lines.setdefault(rel, set()).update(decoded)
+                else:
+                    tfile = ctx.split("::", 1)[0].replace("\\", "/").lstrip("./")
+                    impact_lines.setdefault(ctx, {}).setdefault(rel, set()).update(decoded)
+                    tf_lines.setdefault(tfile, {}).setdefault(rel, set()).update(decoded)
     except sqlite3.Error:
-        return {}
+        return {}, {}, {}, False
     finally:
         conn.close()
-    return {
+
+    impact_out = {
         ctx: {rel: sorted(lines) for rel, lines in fdict.items() if lines}
-        for ctx, fdict in mapping.items()
+        for ctx, fdict in impact_lines.items()
     }
+    test_file_out: dict[str, dict[str, dict[str, list[Any]]]] = {}
+    for tfile in sorted(set(tf_lines) | set(tf_arcs)):
+        per_file: dict[str, dict[str, list[Any]]] = {}
+        l_map = tf_lines.get(tfile, {})
+        a_map = tf_arcs.get(tfile, {})
+        for rel in sorted(set(l_map) | set(a_map)):
+            ls = sorted(l_map.get(rel, ()))
+            arcs_sorted = [[a, b] for a, b in sorted(a_map.get(rel, ()))]
+            if ls or arcs_sorted:
+                per_file[rel] = {"lines": ls, "arcs": arcs_sorted}
+        if per_file:
+            test_file_out[tfile] = per_file
+
+    import_out: dict[str, dict[str, list[Any]]] = {}
+    for rel in sorted(set(import_lines) | set(import_arcs)):
+        ls = sorted(import_lines.get(rel, ()))
+        arcs_sorted = [[a, b] for a, b in sorted(import_arcs.get(rel, ()))]
+        if ls or arcs_sorted:
+            import_out[rel] = {"lines": ls, "arcs": arcs_sorted}
+
+    return impact_out, test_file_out, import_out, True
+
+
+def extract_impact_mapping_from_sqlite(
+    cov_data_file: Path,
+    repo_root: Path,
+) -> dict[str, dict[str, list[int]]]:
+    """Read `{test_node_id: {rel_file: [lines...]}}` directly from coverage.py's SQLite DB."""
+    impact_map, _tf_cov, _imp_cov, _ok = extract_coverage_from_sqlite(cov_data_file, repo_root)
+    return impact_map
+
+
+def merge_coverage_into_sqlite(
+    cov_data_file: Path,
+    repo_root: Path,
+    merged_files: Mapping[str, Mapping[str, Sequence[Any]]],
+    *,
+    context_name: str = "__invaris_cached__",
+) -> bool:
+    """Merge cached `(lines, arcs)` payloads into an existing `.coverage` SQLite DB."""
+    if not cov_data_file.is_file() or not merged_files:
+        return False
+    root = repo_root.resolve()
+    conn = sqlite3.connect(str(cov_data_file))
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "file" not in tables or "context" not in tables:
+            return False
+        has_arcs = "arc" in tables
+        if "meta" in tables:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'has_arcs'").fetchone()
+            if row is not None:
+                has_arcs = str(row[0]) not in ("0", "false", "False", "")
+
+        existing_files: dict[str, int] = {
+            _norm_rel_path(str(fpath), root): int(fid)
+            for fid, fpath in conn.execute("SELECT id, path FROM file").fetchall()
+        }
+        conn.execute("INSERT OR IGNORE INTO context (context) VALUES (?)", (context_name,))
+        ctx_row = conn.execute(
+            "SELECT id FROM context WHERE context = ?", (context_name,)
+        ).fetchone()
+        if ctx_row is None:
+            return False
+        ctx_id = int(ctx_row[0])
+
+        for rel, fcov in merged_files.items():
+            abs_path = (root / rel).resolve()
+            if not abs_path.is_file():
+                continue
+            fid = existing_files.get(rel)
+            if fid is None:
+                abs_str = str(abs_path)
+                conn.execute("INSERT OR IGNORE INTO file (path) VALUES (?)", (abs_str,))
+                frow = conn.execute("SELECT id FROM file WHERE path = ?", (abs_str,)).fetchone()
+                if frow is None:
+                    continue
+                fid = int(frow[0])
+                existing_files[rel] = fid
+
+            arcs = fcov.get("arcs") or ()
+            lines = fcov.get("lines") or ()
+            if has_arcs and "arc" in tables:
+                if arcs:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO arc (file_id, context_id, fromno, tono) "
+                        "VALUES (?, ?, ?, ?)",
+                        [(fid, ctx_id, int(pair[0]), int(pair[1])) for pair in arcs],
+                    )
+            elif "line_bits" in tables and lines:
+                existing_bits = conn.execute(
+                    "SELECT numbits FROM line_bits WHERE file_id = ? AND context_id = ?",
+                    (fid, ctx_id),
+                ).fetchone()
+                merged_lines = {int(ln) for ln in lines if int(ln) > 0}
+                if existing_bits is not None and existing_bits[0]:
+                    merged_lines.update(_decode_numbits(bytes(existing_bits[0])))
+                conn.execute(
+                    "INSERT OR REPLACE INTO line_bits (file_id, context_id, numbits) "
+                    "VALUES (?, ?, ?)",
+                    (fid, ctx_id, _encode_numbits(merged_lines)),
+                )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
 
 
 def empty_stats(db_path: Path) -> dict:
