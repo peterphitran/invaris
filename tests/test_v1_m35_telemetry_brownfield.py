@@ -7,12 +7,15 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 from _helpers import git as _git
 from _helpers import init_git_repo as _init_git_repo
 from invaris.cli import main as cli_main
 from invaris.contract import init_repo, load_contract
 from invaris.evidence_db import EvidenceDB, query_evidence
 from invaris.funnel import verify_patch
+from invaris.head_baseline import HeadStaticBaselineResult, _HeadWorktree
 from invaris.mcp_server import handle_message
 from invaris.mutator import _copy_repo_to_mirror
 from invaris.verdict import FAIL, INCONCLUSIVE, PASS, estimate_tokens
@@ -373,9 +376,10 @@ def test_clean_tree_pre_existing_mypy_and_ruff_never_attributed_patch_introduced
     assert r_cached["telemetry"]["cache_hits"] >= 2
     assert all(pf["attribution"] == "pre_existing" for pf in r_cached["pre_existing_failures"])
 
-    # (c) Editing `legacy.py` catches its mypy + ruff findings as blocking `patch_introduced`
+    # (c) Editing `legacy.py` and introducing NEW lint/typecheck errors catches the new errors
+    # as blocking `patch_introduced`, while pre-existing HEAD errors stay `pre_existing`.
     legacy_file.write_text(
-        "import os\n\ndef bad(x: int) -> int:\n    return 'still not an int'\n",
+        "import os\nimport sys\n\n\ndef bad(x: int) -> int:\n    return x + 'new error'\n",
         encoding="utf-8",
     )
     r_edited = verify_patch(repo, max_gate=0)
@@ -385,6 +389,10 @@ def test_clean_tree_pre_existing_mypy_and_ruff_never_attributed_patch_introduced
     }
     assert {"lint", "typecheck"} <= edited_kinds
     assert all(f["attribution"] == "patch_introduced" for f in r_edited["findings"])
+    assert any(
+        pf["kind"] == "lint" and pf["attribution"] == "pre_existing" and "os" in pf["summary"]
+        for pf in r_edited["pre_existing_failures"]
+    )
 
     # (d) Reverting `legacy.py` and enabling `fail_on_pre_existing = true` blocks as FAIL
     # while STILL attributing untouched-file errors as `pre_existing` (never `patch_introduced`).
@@ -402,6 +410,192 @@ def test_clean_tree_pre_existing_mypy_and_ruff_never_attributed_patch_introduced
     assert r_strict["verdict"] == FAIL
     assert any(f["location"].startswith("src/demo/legacy.py") for f in r_strict["findings"])
     assert all(f["attribution"] == "pre_existing" for f in r_strict["findings"])
+
+
+def test_gate0_lazy_head_static_baseline_multiset_cache_and_config_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lazy HEAD static baseline attribution for edited files with pre-existing mypy/ruff errors.
+
+    Verifies:
+    1. Editing a file with pre-existing mypy+ruff errors (including shifting line numbers) PASSES
+       Gate 0 with those errors reclassified as `pre_existing`.
+    2. Second edit-loop run hits the SQLite HEAD static cache with 0 extra HEAD worktree runs.
+    3. Introducing a brand-new error OR duplicating an existing error (excess multiset count)
+       FAILS Gate 0 as `patch_introduced`.
+    4. Modifying tool config (`pyproject.toml`) disables subtraction immediately.
+    5. `fail_on_pre_existing = true` still blocks on reclassified `pre_existing` findings.
+    """
+    repo = _init_git_repo(tmp_path, "lazy_head_static")
+    _write_clean_repo(repo)
+    # Pin typecheck to mypy explicitly so error codes/summaries are deterministic.
+    cpath = repo / ".invaris" / "contract.toml"
+    cpath.write_text(
+        cpath.read_text(encoding="utf-8").replace(
+            'typecheck = ["pyright", "--outputjson"]',
+            'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+        ),
+        encoding="utf-8",
+    )
+    legacy_file = repo / "src" / "demo" / "legacy.py"
+    legacy_file.write_text(
+        'import os\n\n\ndef pre_bad() -> int:\n    return "legacy"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".invaris/contract.toml", "src/demo/legacy.py")
+    _git(repo, "commit", "-m", "commit legacy file with pre-existing lint and mypy errors")
+
+    ensure_calls = 0
+    orig_ensure = _HeadWorktree.ensure
+
+    def _counting_ensure(self: _HeadWorktree, *, timeout_s: float = 30.0) -> str:
+        nonlocal ensure_calls
+        if not self.created:
+            ensure_calls += 1
+        return orig_ensure(self, timeout_s=timeout_s)
+
+    monkeypatch.setattr(_HeadWorktree, "ensure", _counting_ensure)
+
+    # (1) Edit `legacy.py` cleanly (shifting line numbers) -> PASS, both pre-existing errors
+    # reclassified as `pre_existing`, and only 1 shared HEAD worktree created on cold cache miss.
+    legacy_file.write_text(
+        "# harmless comment shifting line numbers\n"
+        "import os\n\n\n"
+        "def pre_bad() -> int:\n"
+        '    return "legacy"\n\n\n'
+        "def clean_helper(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    r1 = verify_patch(repo, max_gate=0)
+    assert r1["verdict"] == PASS
+    assert r1["findings"] == []
+    pe_kinds = {
+        pf["kind"] for pf in r1["pre_existing_failures"] if pf["location"].startswith("src/demo/")
+    }
+    assert {"lint", "typecheck"} <= pe_kinds
+    assert all(pf["attribution"] == "pre_existing" for pf in r1["pre_existing_failures"])
+    assert r1["telemetry"]["invaris_overhead_ms"] >= 0
+    assert ensure_calls == 1
+
+    # (2) Second edit to `legacy.py` (invalidates candidate cache) -> hits SQLite HEAD static cache
+    # with ZERO additional HEAD worktree runs!
+    legacy_file.write_text(
+        "# second edit shifting lines further\n"
+        "# another comment\n"
+        "import os\n\n\n"
+        "def pre_bad() -> int:\n"
+        '    return "legacy"\n\n\n'
+        "def clean_helper(x: int) -> int:\n"
+        "    return x + 2\n",
+        encoding="utf-8",
+    )
+    r2 = verify_patch(repo, max_gate=0)
+    assert r2["verdict"] == PASS
+    assert r2["findings"] == []
+    assert ensure_calls == 1  # 0 extra HEAD worktree runs!
+    assert r2["telemetry"]["cache_hits"] >= 2  # both lint and typecheck HEAD baselines cached
+
+    # (3a) Duplicate occurrence of the same mypy error (count 2 vs HEAD count 1) -> 1 pre_existing,
+    # 1 excess blocks as `patch_introduced` FAIL!
+    legacy_file.write_text(
+        "import os\n\n\n"
+        "def pre_bad() -> int:\n"
+        '    return "legacy"\n\n\n'
+        "def second_bad() -> int:\n"
+        '    return "duplicate"\n',
+        encoding="utf-8",
+    )
+    r3_dup = verify_patch(repo, max_gate=0)
+    assert r3_dup["verdict"] == FAIL
+    tc_blocking = [f for f in r3_dup["findings"] if f["kind"] == "typecheck"]
+    tc_pe = [pf for pf in r3_dup["pre_existing_failures"] if pf["kind"] == "typecheck"]
+    assert len(tc_blocking) == 1
+    assert tc_blocking[0]["attribution"] == "patch_introduced"
+    assert len(tc_pe) == 1
+    assert tc_pe[0]["attribution"] == "pre_existing"
+    assert ensure_calls == 1  # still cached!
+
+    # (3b) Brand-new lint error (`import sys`) in same file -> FAILS as `patch_introduced`.
+    legacy_file.write_text(
+        'import os\nimport sys\n\n\ndef pre_bad() -> int:\n    return "legacy"\n',
+        encoding="utf-8",
+    )
+    r3_new = verify_patch(repo, max_gate=0)
+    assert r3_new["verdict"] == FAIL
+    lint_blocking = [f for f in r3_new["findings"] if f["kind"] == "lint"]
+    assert len(lint_blocking) == 1
+    assert lint_blocking[0]["attribution"] == "patch_introduced"
+    assert "sys" in lint_blocking[0]["summary"]
+    assert ensure_calls == 1
+
+    # (4) Modifying tool config (`pyproject.toml`) disables HEAD subtraction immediately.
+    legacy_file.write_text(
+        "# clean edit alongside config change\n"
+        "import os\n\n\n"
+        "def pre_bad() -> int:\n"
+        '    return "legacy"\n',
+        encoding="utf-8",
+    )
+    pp = repo / "pyproject.toml"
+    orig_pp = pp.read_text(encoding="utf-8")
+    pp.write_text(orig_pp + '\n[tool.ruff.lint]\nselect = ["E", "F"]\n', encoding="utf-8")
+    r4_cfg = verify_patch(repo, max_gate=0, allow_protected_edits=True)
+    assert r4_cfg["verdict"] == FAIL
+    assert any(
+        f["kind"] in ("lint", "typecheck") and f["attribution"] == "patch_introduced"
+        for f in r4_cfg["findings"]
+    )
+    assert ensure_calls == 1  # config edited -> HEAD subtraction disabled, no worktree run
+    pp.write_text(orig_pp, encoding="utf-8")
+
+    # (5) `fail_on_pre_existing = true` still fails on reclassified `pre_existing` findings.
+    cpath.write_text(
+        cpath.read_text(encoding="utf-8").replace(
+            "fail_on_pre_existing = false", "fail_on_pre_existing = true"
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".invaris/contract.toml")
+    _git(repo, "commit", "-m", "enable fail_on_pre_existing")
+    r5_strict = verify_patch(repo, max_gate=0)
+    assert r5_strict["verdict"] == FAIL
+    assert any(
+        f["kind"] == "typecheck" and f["attribution"] == "pre_existing"
+        for f in r5_strict["findings"]
+    )
+    assert any(
+        f["kind"] == "lint" and f["attribution"] == "pre_existing" for f in r5_strict["findings"]
+    )
+
+
+def test_gate0_head_static_baseline_fail_closed_on_head_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the HEAD static baseline run fails/crashes, never downgrade candidate findings."""
+    repo = _init_git_repo(tmp_path, "head_static_fail_closed")
+    _write_clean_repo(repo)
+    legacy_file = repo / "src" / "demo" / "legacy.py"
+    legacy_file.write_text("import os\n\n\ndef ok() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "src/demo/legacy.py")
+    _git(repo, "commit", "-m", "legacy lint error")
+
+    def _boom(*_args: object, **_kwargs: object) -> HeadStaticBaselineResult:
+        return HeadStaticBaselineResult(
+            counts=None, elapsed_ms=5, tool_elapsed_ms=4, error="simulated head failure"
+        )
+
+    monkeypatch.setattr("invaris.funnel.run_head_static_baseline", _boom)
+
+    legacy_file.write_text(
+        "# shift line\nimport os\n\n\ndef ok() -> int:\n    return 2\n", encoding="utf-8"
+    )
+    res = verify_patch(repo, max_gate=0)
+    assert res["verdict"] == FAIL
+    assert any(
+        f["kind"] == "lint" and f["attribution"] == "patch_introduced" for f in res["findings"]
+    )
+    assert any("head_static_baseline_unavailable" in g for g in res["gaps"])
 
 
 def test_mirror_copy_respects_gitignore_and_mutant_diff_is_bounded(tmp_path: Path) -> None:

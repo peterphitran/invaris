@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -101,6 +102,16 @@ CREATE TABLE IF NOT EXISTS base_probe_cache (
     artifact_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (base_sha, changed_test_files_hash, target_nodeids_hash)
+);
+
+CREATE TABLE IF NOT EXISTS head_static_cache (
+    base_sha TEXT NOT NULL,
+    check_name TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    cmd_hash TEXT NOT NULL,
+    counts_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (base_sha, check_name, tool_version, cmd_hash)
 );
 """
 
@@ -301,6 +312,73 @@ class EvidenceDB:
                 status,
                 json.dumps(summary, sort_keys=True),
                 artifact_path,
+                _utc_now(),
+            ),
+        )
+        self._conn.commit()
+
+    def lookup_head_static_cache(
+        self,
+        base_sha: str,
+        check_name: str,
+        tool_version: str,
+        cmd_hash: str,
+    ) -> Counter[tuple[str, str, str]] | None:
+        row = self._conn.execute(
+            """
+            SELECT counts_json
+            FROM head_static_cache
+            WHERE base_sha = ?
+              AND check_name = ?
+              AND tool_version = ?
+              AND cmd_hash = ?
+            """,
+            (base_sha, check_name, tool_version, cmd_hash),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            raw = json.loads(row["counts_json"])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(raw, list):
+            return None
+        counts: Counter[tuple[str, str, str]] = Counter()
+        for entry in raw:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 4
+                or not isinstance(entry[0], str)
+                or not isinstance(entry[1], str)
+                or not isinstance(entry[2], str)
+                or not isinstance(entry[3], int)
+            ):
+                return None
+            if entry[3] > 0:
+                counts[(entry[0], entry[1], entry[2])] = entry[3]
+        return counts
+
+    def store_head_static_cache(
+        self,
+        base_sha: str,
+        check_name: str,
+        tool_version: str,
+        cmd_hash: str,
+        counts: Mapping[tuple[str, str, str], int],
+    ) -> None:
+        payload = [[k[0], k[1], k[2], int(v)] for k, v in sorted(counts.items()) if int(v) > 0]
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO head_static_cache
+                (base_sha, check_name, tool_version, cmd_hash, counts_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                base_sha,
+                check_name,
+                tool_version,
+                cmd_hash,
+                json.dumps(payload, separators=(",", ":")),
                 _utc_now(),
             ),
         )

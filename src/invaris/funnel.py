@@ -7,6 +7,7 @@ import os
 import secrets
 import shutil
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from invaris.adapters.typecheck import run_typecheck
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence_db import EvidenceDB
+from invaris.head_baseline import _HeadWorktree, run_head_static_baseline
 from invaris.import_graph import bfs, build_import_graph
 from invaris.integrity import (
     INTEGRITY_CHECK_ID,
@@ -52,6 +54,10 @@ from invaris.verdict import (
 )
 
 MAX_INLINE_FINDINGS = 5
+_HEAD_STATIC_ATTRIBUTION_CHECKS = frozenset({"gate0.typecheck", "gate0.lint"})
+_TYPECHECK_CONFIG_FILES = frozenset(
+    {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
+)
 
 
 def _new_run_id() -> str:
@@ -413,6 +419,7 @@ def verify_patch(
         ]
 
         gate0_pre_existing: list[tuple[Finding, str]] = []
+        head_static_cache_hits = 0
         shared_repo_files: list[str] | None = None
         shared_import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
         if not halt_gate0:
@@ -435,142 +442,228 @@ def verify_patch(
                 else None
             )
             typecheck_affected: set[str] | None = set() if not changed_set else None
-            if changed_set and not (
-                changed_set
-                & {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
+            if changed_set and not any(
+                p in _TYPECHECK_CONFIG_FILES or Path(p).name in _TYPECHECK_CONFIG_FILES
+                for p in changed_set
             ):
                 shared_import_graph = build_import_graph(root, shared_repo_files)
                 typecheck_affected = bfs(changed_py, shared_import_graph[1]) | changed_set
 
-            for check_id, cmd, adapter_fn, cfg_names in static_specs:
-                if cmd is None:
-                    continue
-                bin_ok = _binary_exists(cmd, repo_root=root, env=env)
-                tool_ver = _cached_tool_version(cmd, root, db, env) if bin_ok else "missing"
-                extra_tokens: list[str] = [check_id, *cmd]
-                if check_id == "gate0.format":
-                    if format_target_files is not None:
-                        extra_tokens.extend(["scope:files", *format_target_files])
-                    else:
-                        extra_tokens.append("scope:full")
-                closure_h = _hash_from_precomputed(
-                    file_hashes, cfg_names, extra_tokens=extra_tokens
-                )
-                cached = (
-                    None
-                    if (no_cache or not bin_ok)
-                    else db.lookup_cache(check_id, closure_h, tool_ver)
-                )
-                if (
-                    cached is None
-                    and check_id == "gate0.format"
-                    and format_target_files is not None
-                    and not no_cache
-                    and bin_ok
-                ):
-                    full_h = _hash_from_precomputed(
-                        file_hashes, cfg_names, extra_tokens=[check_id, *cmd, "scope:full"]
+            head_static_wt: _HeadWorktree | None = None
+            try:
+                for check_id, cmd, adapter_fn, cfg_names in static_specs:
+                    if cmd is None:
+                        continue
+                    bin_ok = _binary_exists(cmd, repo_root=root, env=env)
+                    tool_ver = _cached_tool_version(cmd, root, db, env) if bin_ok else "missing"
+                    extra_tokens: list[str] = [check_id, *cmd]
+                    if check_id == "gate0.format":
+                        if format_target_files is not None:
+                            extra_tokens.extend(["scope:files", *format_target_files])
+                        else:
+                            extra_tokens.append("scope:full")
+                    closure_h = _hash_from_precomputed(
+                        file_hashes, cfg_names, extra_tokens=extra_tokens
                     )
-                    full_hit = db.lookup_cache(check_id, full_h, tool_ver)
-                    if full_hit is not None and full_hit["status"] == CHECK_PASS:
-                        cached = full_hit
-                if cached is not None:
-                    out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
-                    raw_bytes_suppressed += out.raw_bytes
-                    raw_tokens_suppressed += out.raw_tokens_est
-                else:
-                    remaining = gate0_deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        empty_res = CommandResult(
-                            command=list(cmd),
-                            returncode=None,
-                            stdout="",
-                            stderr="",
-                            elapsed_ms=0,
-                            timed_out=True,
-                            error=f"gate0 budget ({contract.budgets.gate0_timeout_s}s) exhausted",
-                        )
-                        out = inconclusive_outcome(
-                            check_id,
-                            0,
-                            "timeout",
-                            empty_res.error,
-                            empty_res,
-                            tool_version=tool_ver,
-                        )
-                    elif check_id == "gate0.format" and bin_ok:
-                        out = run_ruff_format(
-                            cmd,
-                            root,
-                            remaining,
-                            env=env,
-                            target_files=format_target_files,
-                            tool_version=tool_ver,
-                        )
-                    else:
-                        out = adapter_fn(cmd, root, remaining, env=env, tool_version=tool_ver)
-
-                    art_text = (
-                        out.raw_output
-                        if out.raw_output
-                        else f"[{check_id}] {out.status}: {out.reason}\n"
+                    cached = (
+                        None
+                        if (no_cache or not bin_ok)
+                        else db.lookup_cache(check_id, closure_h, tool_ver)
                     )
-                    art_rel, art_bytes = db.write_artifact(run_id, f"{check_id}.log", art_text)
-                    art_tokens = estimate_tokens(art_text)
-                    out.artifact_path = art_rel
-                    out.raw_bytes = art_bytes
-                    out.raw_tokens_est = art_tokens
-                    raw_bytes_suppressed += art_bytes
-                    raw_tokens_suppressed += art_tokens
-
-                    if out.status in (CHECK_PASS, CHECK_FAIL):
-                        db.store_cache(
-                            check_id,
-                            closure_h,
-                            out.tool_version or tool_ver,
-                            out.status,
-                            {
-                                "reason": out.reason,
-                                "raw_bytes": art_bytes,
-                                "raw_tokens": art_tokens,
-                                "findings": [f.to_cache_dict() for f in out.findings],
-                            },
-                            art_rel,
+                    if (
+                        cached is None
+                        and check_id == "gate0.format"
+                        and format_target_files is not None
+                        and not no_cache
+                        and bin_ok
+                    ):
+                        full_h = _hash_from_precomputed(
+                            file_hashes, cfg_names, extra_tokens=[check_id, *cmd, "scope:full"]
                         )
+                        full_hit = db.lookup_cache(check_id, full_h, tool_ver)
+                        if full_hit is not None and full_hit["status"] == CHECK_PASS:
+                            cached = full_hit
+                    if cached is not None:
+                        out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
+                        raw_bytes_suppressed += out.raw_bytes
+                        raw_tokens_suppressed += out.raw_tokens_est
+                    else:
+                        remaining = gate0_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            empty_res = CommandResult(
+                                command=list(cmd),
+                                returncode=None,
+                                stdout="",
+                                stderr="",
+                                elapsed_ms=0,
+                                timed_out=True,
+                                error=(
+                                    f"gate0 budget ({contract.budgets.gate0_timeout_s}s) exhausted"
+                                ),
+                            )
+                            out = inconclusive_outcome(
+                                check_id,
+                                0,
+                                "timeout",
+                                empty_res.error,
+                                empty_res,
+                                tool_version=tool_ver,
+                            )
+                        elif check_id == "gate0.format" and bin_ok:
+                            out = run_ruff_format(
+                                cmd,
+                                root,
+                                remaining,
+                                env=env,
+                                target_files=format_target_files,
+                                tool_version=tool_ver,
+                            )
+                        else:
+                            out = adapter_fn(cmd, root, remaining, env=env, tool_version=tool_ver)
 
-                # Brownfield safety: when tool configs were not edited, file-scoped static
-                # findings in untouched files (including on a clean working tree) are
-                # pre-existing, never patch-introduced.
-                onboarding_cfgs = (
-                    {CONTRACT_REL_PATH.as_posix(), "tach.toml"} if contract_newly_added else set()
-                )
-                tool_cfg_set = set(cfg_names) - onboarding_cfgs
-                cfg_edited = bool(changed_set & tool_cfg_set)
-                if out.status == CHECK_FAIL and not cfg_edited:
-                    affected = typecheck_affected if check_id == "gate0.typecheck" else changed_set
-                    if affected is not None:
-                        kept: list[Finding] = []
-                        moved: list[Finding] = []
-                        for f in out.findings:
-                            if not f.file_path or f.file_path in affected:
-                                kept.append(f)
-                            else:
-                                f.attribution = "pre_existing"
-                                if contract.gate1.fail_on_pre_existing:
+                        art_text = (
+                            out.raw_output
+                            if out.raw_output
+                            else f"[{check_id}] {out.status}: {out.reason}\n"
+                        )
+                        art_rel, art_bytes = db.write_artifact(run_id, f"{check_id}.log", art_text)
+                        art_tokens = estimate_tokens(art_text)
+                        out.artifact_path = art_rel
+                        out.raw_bytes = art_bytes
+                        out.raw_tokens_est = art_tokens
+                        raw_bytes_suppressed += art_bytes
+                        raw_tokens_suppressed += art_tokens
+
+                        if out.status in (CHECK_PASS, CHECK_FAIL):
+                            db.store_cache(
+                                check_id,
+                                closure_h,
+                                out.tool_version or tool_ver,
+                                out.status,
+                                {
+                                    "reason": out.reason,
+                                    "raw_bytes": art_bytes,
+                                    "raw_tokens": art_tokens,
+                                    "findings": [f.to_cache_dict() for f in out.findings],
+                                },
+                                art_rel,
+                            )
+
+                    # Brownfield safety: when tool configs were not edited, file-scoped static
+                    # findings in untouched files (including on a clean working tree) are
+                    # pre-existing, never patch-introduced.
+                    onboarding_cfgs = (
+                        {CONTRACT_REL_PATH.as_posix(), "tach.toml"}
+                        if contract_newly_added
+                        else set()
+                    )
+                    tool_cfg_set = set(cfg_names) - onboarding_cfgs
+                    cfg_edited = any(
+                        p in tool_cfg_set or Path(p).name in tool_cfg_set for p in changed_set
+                    )
+                    moved_count = 0
+                    if out.status == CHECK_FAIL and not cfg_edited:
+                        affected = (
+                            typecheck_affected if check_id == "gate0.typecheck" else changed_set
+                        )
+                        if affected is not None:
+                            kept: list[Finding] = []
+                            moved: list[Finding] = []
+                            for f in out.findings:
+                                if not f.file_path or f.file_path in affected:
                                     kept.append(f)
                                 else:
-                                    moved.append(f)
-                        if moved:
-                            for mf in moved:
-                                gate0_pre_existing.append((mf, out.artifact_path))
-                            out.findings = kept
-                            if not kept:
-                                out.status = CHECK_PASS
-                                out.reason = (
-                                    f"clean on patch ({len(moved)} pre-existing in untouched files)"
-                                )
+                                    f.attribution = "pre_existing"
+                                    if contract.gate1.fail_on_pre_existing:
+                                        kept.append(f)
+                                    else:
+                                        moved.append(f)
+                            if moved:
+                                moved_count += len(moved)
+                                for mf in moved:
+                                    gate0_pre_existing.append((mf, out.artifact_path))
+                                out.findings = kept
+                                if not kept:
+                                    out.status = CHECK_PASS
+                                    out.reason = (
+                                        f"clean on patch ({moved_count} pre-existing "
+                                        f"in untouched files)"
+                                    )
 
-                outcomes.append(out)
+                    # Lazy HEAD static baseline attribution: when a non-empty patch without config
+                    # edits still has patch_introduced lint/typecheck findings, subtract the cached
+                    # untouched-HEAD error multiset so pre-existing errors inside edited files or
+                    # their reverse-import closure do not falsely block the patch.
+                    if (
+                        changed_set
+                        and snapshot.base_sha
+                        and check_id in _HEAD_STATIC_ATTRIBUTION_CHECKS
+                        and out.status == CHECK_FAIL
+                        and not cfg_edited
+                        and any(
+                            f.file_path and f.attribution == "patch_introduced"
+                            for f in out.findings
+                        )
+                    ):
+                        if head_static_wt is None:
+                            head_static_wt = _HeadWorktree(
+                                root, snapshot.base_sha, prefix="head-g0"
+                            )
+                        head_rem = max(0.0, gate0_deadline - time.monotonic())
+                        head_res = run_head_static_baseline(
+                            root,
+                            snapshot.base_sha,
+                            check_id,
+                            cmd,
+                            adapter_fn,
+                            head_rem,
+                            tool_version=out.tool_version or tool_ver,
+                            db=db,
+                            no_cache=no_cache,
+                            env=env,
+                            worktree=head_static_wt,
+                        )
+                        out.tool_elapsed_ms += head_res.tool_elapsed_ms
+                        out.elapsed_ms += head_res.elapsed_ms
+                        if head_res.cached:
+                            head_static_cache_hits += 1
+                        if head_res.counts is None:
+                            if head_res.error:
+                                gaps.append(
+                                    f"head_static_baseline_unavailable ({check_id}): "
+                                    f"{head_res.error}"
+                                )
+                        else:
+                            remaining_head = Counter(head_res.counts)
+                            kept_h: list[Finding] = []
+                            moved_h: list[Finding] = []
+                            for f in out.findings:
+                                if f.file_path and f.attribution == "patch_introduced":
+                                    key = (f.file_path, f.rule, f.summary)
+                                    if remaining_head.get(key, 0) > 0:
+                                        remaining_head[key] -= 1
+                                        f.attribution = "pre_existing"
+                                        if contract.gate1.fail_on_pre_existing:
+                                            kept_h.append(f)
+                                        else:
+                                            moved_h.append(f)
+                                        continue
+                                kept_h.append(f)
+                            out.findings = kept_h
+                            if moved_h:
+                                moved_count += len(moved_h)
+                                for mf in moved_h:
+                                    gate0_pre_existing.append((mf, out.artifact_path))
+                                if not kept_h:
+                                    out.status = CHECK_PASS
+                                    out.reason = (
+                                        f"clean on patch ({moved_count} pre-existing at HEAD)"
+                                    )
+
+                    outcomes.append(out)
+            finally:
+                if head_static_wt is not None:
+                    head_static_wt.close()
 
         gate0_sec = time.monotonic() - t_gate0
         gate0_verdict, _g0_reason = aggregate_verdict(outcomes)
@@ -700,6 +793,7 @@ def verify_patch(
 
         cache_hits = (
             gate0_cache_hits
+            + head_static_cache_hits
             + (g1_result.cache_hits if g1_result is not None else 0)
             + (g2_result.cache_hits if g2_result is not None else 0)
         )

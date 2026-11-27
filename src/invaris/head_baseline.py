@@ -6,6 +6,7 @@ Provides `_HeadWorktree` and `run_head_pytest` shared by Gate 1 failure attribut
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -14,12 +15,14 @@ import subprocess
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from invaris.adapters.base import CommandResult, run_command
+from invaris.adapters.base import CommandResult, resolve_command, run_command
 from invaris.dedup import TestFailure
 from invaris.pytest_targets import (
     PLUGIN_DIR,
@@ -27,6 +30,12 @@ from invaris.pytest_targets import (
     build_pytest_env,
     build_pytest_target_plan,
 )
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome
+
+if TYPE_CHECKING:
+    from invaris.evidence_db import EvidenceDB
+
+StaticFindingKey = tuple[str, str, str]
 
 _VENV_PATH_PARTS = frozenset({".venv", "venv", "site-packages", "dist-packages"})
 _ISOLATE_TEMPLATE = PLUGIN_DIR / "_worktree_isolate.py"
@@ -58,6 +67,15 @@ class HeadPytestResult:
     raw_log: str = ""
 
 
+@dataclass
+class HeadStaticBaselineResult:
+    counts: Counter[StaticFindingKey] | None
+    elapsed_ms: int
+    tool_elapsed_ms: int = 0
+    cached: bool = False
+    error: str = ""
+
+
 def _git_cmd(
     repo_root: Path, *args: str, timeout: float = 30.0
 ) -> subprocess.CompletedProcess[str]:
@@ -74,31 +92,32 @@ def _git_cmd(
 
 def _sanitized_base_env(repo_root: Path, env: Mapping[str, str] | None) -> dict[str, str]:
     base = dict(env) if env is not None else dict(os.environ)
-    existing = base.get("PYTHONPATH", "")
-    if not existing:
-        return base
     root_res = repo_root.resolve()
     plugin_res = PLUGIN_DIR.resolve()
-    kept: list[str] = []
-    for entry in existing.split(os.pathsep):
-        if not entry:
+    for var_name in ("PYTHONPATH", "MYPYPATH"):
+        existing = base.get(var_name, "")
+        if not existing:
             continue
-        try:
-            ep = Path(entry).resolve()
-            if (
-                ep != plugin_res
-                and not ep.is_relative_to(plugin_res)
-                and ep.is_relative_to(root_res)
-                and not any(part in _VENV_PATH_PARTS for part in ep.relative_to(root_res).parts)
-            ):
+        kept: list[str] = []
+        for entry in existing.split(os.pathsep):
+            if not entry:
                 continue
-        except OSError:
-            pass
-        kept.append(entry)
-    if kept:
-        base["PYTHONPATH"] = os.pathsep.join(kept)
-    else:
-        base.pop("PYTHONPATH", None)
+            try:
+                ep = Path(entry).resolve()
+                if (
+                    ep != plugin_res
+                    and not ep.is_relative_to(plugin_res)
+                    and ep.is_relative_to(root_res)
+                    and not any(part in _VENV_PATH_PARTS for part in ep.relative_to(root_res).parts)
+                ):
+                    continue
+            except OSError:
+                pass
+            kept.append(entry)
+        if kept:
+            base[var_name] = os.pathsep.join(kept)
+        else:
+            base.pop(var_name, None)
     return base
 
 
@@ -441,3 +460,126 @@ def attribute_failures(
             worktree_error=f"HEAD baseline attribution error: {exc}",
             raw_output="\n".join(raw_logs),
         )
+
+
+def static_cmd_hash(cmd: Sequence[str]) -> str:
+    """Return a deterministic SHA-256 hex digest for a static check argv."""
+    h = hashlib.sha256()
+    for tok in cmd:
+        h.update(f"{tok}\0".encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def _resolve_head_static_cmd(
+    cmd: Sequence[str],
+    repo_root: Path,
+    env: Mapping[str, str] | None,
+) -> list[str]:
+    """Resolve `cmd[0]` against the candidate repo so the same binary runs inside a worktree."""
+    resolved = resolve_command(cmd, env=env, repo_root=repo_root)
+    if not resolved:
+        return resolved
+    exe = resolved[0]
+    if os.path.sep in exe or (os.path.altsep and os.path.altsep in exe):
+        p = Path(exe)
+        if not p.is_absolute():
+            resolved[0] = str((repo_root / p).resolve())
+    return resolved
+
+
+def run_head_static_baseline(
+    repo_root: Path,
+    base_sha: str,
+    check_id: str,
+    cmd: Sequence[str],
+    adapter_fn: Callable[..., CheckOutcome],
+    timeout_s: float,
+    *,
+    tool_version: str = "",
+    db: EvidenceDB | None = None,
+    no_cache: bool = False,
+    env: Mapping[str, str] | None = None,
+    worktree: _HeadWorktree | None = None,
+) -> HeadStaticBaselineResult:
+    """Run a Gate 0 static check on untouched `HEAD` and return multiset finding counts.
+
+    Cached in SQLite by `(base_sha, check_id, tool_version, cmd_hash)`.
+    Fail-closed: returns `counts=None` on worktree error, timeout, crash, or unparseable output.
+    """
+    t0 = time.monotonic()
+    if not base_sha:
+        return HeadStaticBaselineResult(
+            counts=None,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            error="no base_sha available for HEAD static baseline",
+        )
+
+    resolved_cmd = _resolve_head_static_cmd(cmd, repo_root, env)
+    cmd_h = static_cmd_hash(resolved_cmd)
+    if db is not None and not no_cache:
+        cached_counts = db.lookup_head_static_cache(base_sha, check_id, tool_version, cmd_h)
+        if cached_counts is not None:
+            return HeadStaticBaselineResult(
+                counts=cached_counts,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=0,
+                cached=True,
+            )
+
+    if timeout_s <= 0.1:
+        return HeadStaticBaselineResult(
+            counts=None,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            error="gate0 budget exhausted before HEAD static baseline",
+        )
+
+    owned_wt = worktree is None
+    wt = worktree if worktree is not None else _HeadWorktree(repo_root, base_sha, prefix="head-g0")
+    tool_ms = 0
+    try:
+        wt_err = wt.ensure(timeout_s=min(30.0, timeout_s))
+        if wt_err or wt.wt_dir is None:
+            return HeadStaticBaselineResult(
+                counts=None,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                error=wt_err or "worktree setup failed",
+            )
+        rem = timeout_s - (time.monotonic() - t0)
+        if rem <= 0.1:
+            return HeadStaticBaselineResult(
+                counts=None,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                error="gate0 budget exhausted during HEAD worktree setup",
+            )
+        sanitized_env = _sanitized_base_env(repo_root, env)
+        out = adapter_fn(resolved_cmd, wt.wt_dir, rem, env=sanitized_env, tool_version=tool_version)
+        tool_ms = out.tool_elapsed_ms
+        if out.status == CHECK_PASS:
+            counts: Counter[StaticFindingKey] = Counter()
+        elif out.status == CHECK_FAIL:
+            counts = Counter((f.file_path, f.rule, f.summary) for f in out.findings if f.file_path)
+        else:
+            return HeadStaticBaselineResult(
+                counts=None,
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                tool_elapsed_ms=tool_ms,
+                error=f"HEAD {check_id} baseline inconclusive: {out.reason}",
+            )
+        if db is not None:
+            db.store_head_static_cache(base_sha, check_id, tool_version, cmd_h, counts)
+        return HeadStaticBaselineResult(
+            counts=counts,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms,
+            cached=False,
+        )
+    except Exception as exc:
+        return HeadStaticBaselineResult(
+            counts=None,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            tool_elapsed_ms=tool_ms,
+            error=f"HEAD {check_id} baseline error: {exc}",
+        )
+    finally:
+        if owned_wt:
+            wt.close()
