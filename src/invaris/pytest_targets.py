@@ -40,10 +40,15 @@ def build_pytest_env(
     report_path: Path | None = None,
     coverage_context: bool = False,
     nodeids_file: Path | None = None,
+    sitecustomize_dir: Path | None = None,
+    candidate_root: Path | None = None,
+    worktree_root: Path | None = None,
 ) -> dict[str, str]:
-    """Build subprocess env prepending `repo_root/src`, `repo_root`, and optional plugin dir."""
+    """Build subprocess env prepending optional `sitecustomize`, `src`, repo root, and plugin."""
     env = dict(base_env) if base_env is not None else dict(os.environ)
     py_paths: list[str] = []
+    if sitecustomize_dir is not None:
+        py_paths.append(str(sitecustomize_dir))
     if (repo_root / "src").is_dir():
         py_paths.append(str(repo_root / "src"))
     py_paths.append(str(repo_root))
@@ -56,6 +61,13 @@ def build_pytest_env(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["INVARIS_COVERAGE_CONTEXT"] = "1" if coverage_context else "0"
     env["INVARIS_REPO_ROOT"] = str(repo_root)
+    env["INVARIS_PLUGIN_DIR"] = str(PLUGIN_DIR.resolve())
+    if candidate_root is not None:
+        env["INVARIS_CANDIDATE_ROOT"] = str(candidate_root.resolve())
+        env["INVARIS_WORKTREE_ROOT"] = str((worktree_root or repo_root).resolve())
+    else:
+        env.pop("INVARIS_CANDIDATE_ROOT", None)
+        env.pop("INVARIS_WORKTREE_ROOT", None)
     if report_path is not None:
         env["INVARIS_PYTEST_REPORT"] = str(report_path)
     else:
@@ -75,6 +87,7 @@ _FLAGS_WITH_VALUE = frozenset(
         "-c",
         "-o",
         "-n",
+        "-W",
         "--rootdir",
         "--basetemp",
         "--junitxml",
@@ -87,8 +100,56 @@ _FLAGS_WITH_VALUE = frozenset(
         "--durations",
         "--durations-min",
         "--log-level",
+        "--import-mode",
+        "--asyncio-mode",
     }
 )
+
+
+def extract_extra_pytest_args(test_cmd: Sequence[str] | None) -> list[str]:
+    """Return user-configured pytest arguments stripped of the leading `pytest` executable."""
+    if not test_cmd:
+        return ["-q"]
+    args = list(test_cmd)
+    if args and Path(args[0]).name.startswith("pytest"):
+        args = args[1:]
+    elif len(args) >= 3 and args[1] == "-m" and args[2] == "pytest":
+        args = args[3:]
+    return args or ["-q"]
+
+
+def extract_probe_pytest_flags(test_cmd: Sequence[str] | None) -> list[str]:
+    """Extract flag-only pytest args from `[tools].test` for isolated HEAD probe runs."""
+    raw = extract_extra_pytest_args(test_cmd)
+    flags: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--":
+            break
+        if tok in ("-q", "--quiet", "-x", "--exitfirst", "--no-header"):
+            i += 1
+            continue
+        if tok == "--maxfail":
+            i += 2
+            continue
+        if tok.startswith("--maxfail="):
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_VALUE:
+            flags.append(tok)
+            if i + 1 < len(raw):
+                flags.append(raw[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-"):
+            flags.append(tok)
+            i += 1
+            continue
+        i += 1
+    return flags
 
 
 @dataclass(frozen=True)
@@ -113,6 +174,7 @@ def build_pytest_target_plan(
     *,
     known_counts_by_file: Mapping[str, int] | None = None,
     from_file_level_ast: bool = False,
+    allow_whole_file_collapse: bool = True,
     collapse_threshold: float = DEFAULT_COLLAPSE_THRESHOLD,
     max_argv_targets: int = MAX_ARGV_TARGETS,
     tag: str = "targets",
@@ -151,7 +213,7 @@ def build_pytest_target_plan(
         is_whole = (
             from_file_level_ast
             or (tfile in bare_file_requested)
-            or (known > 0 and ratio >= collapse_threshold)
+            or (allow_whole_file_collapse and known > 0 and ratio >= collapse_threshold)
         )
         if is_whole:
             whole_files.append(tfile)

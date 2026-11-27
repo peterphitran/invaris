@@ -16,14 +16,28 @@ import hashlib
 import shlex
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from typing import Literal
 
 # Top-level verdicts
 PASS = "PASS"
 FAIL = "FAIL"
 INCONCLUSIVE = "INCONCLUSIVE"
 
-# Finding kinds
-KIND_TAUTOLOGICAL_NEW_TESTS = "tautological_new_tests"
+FindingKind = Literal[
+    "tamper",
+    "lint",
+    "format",
+    "typecheck",
+    "architecture",
+    "test_failure",
+    "fixture_error",
+    "collection_error",
+    "diff_coverage",
+    "surviving_mutant",
+    "tautological_new_tests",
+    "tool_error",
+]
+KIND_TAUTOLOGICAL_NEW_TESTS: Literal["tautological_new_tests"] = "tautological_new_tests"
 MAX_PROBE_SAMPLE_NODEIDS = 10
 
 # Per-check statuses
@@ -53,9 +67,7 @@ def make_root_cause_hash(*parts: str) -> str:
 @dataclass
 class Finding:
     gate: int
-    # tamper | lint | format | typecheck | architecture | test_failure | diff_coverage |
-    # surviving_mutant | tautological_new_tests
-    kind: str
+    kind: FindingKind
     attribution: str  # patch_introduced | pre_existing | unknown | environment
     location: str  # "path/to/file.py:42" or "path/to/file.py" or ""
     rule: str

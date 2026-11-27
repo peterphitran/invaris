@@ -26,6 +26,7 @@ from invaris.pytest_targets import (
     assert_safe_pytest_argv,
     build_pytest_env,
     build_pytest_target_plan,
+    extract_extra_pytest_args,
 )
 from invaris.snapshot import (
     FileChange,
@@ -129,17 +130,6 @@ def _probe_gate1_tools(
         )
     ver = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "pytest+coverage"
     return ver, "", "", ms
-
-
-def _extra_pytest_args(test_cmd: Sequence[str] | None) -> list[str]:
-    if not test_cmd:
-        return ["-q"]
-    args = list(test_cmd)
-    if args and Path(args[0]).name.startswith("pytest"):
-        args = args[1:]
-    elif len(args) >= 3 and args[1] == "-m" and args[2] == "pytest":
-        args = args[3:]
-    return args or ["-q"]
 
 
 def _ast_executable_lines(source: str) -> set[int]:
@@ -540,7 +530,7 @@ def run_gate1(
         import_graph if import_graph is not None else build_import_graph(root, repo_file_list)
     )
     pytest_cfg_present = [f for f in PYTEST_CONFIG_FILES if f in repo_file_set]
-    extra_args = _extra_pytest_args(contract.tools.test)
+    extra_args = extract_extra_pytest_args(contract.tools.test)
 
     with tempfile.TemporaryDirectory(prefix="inv24-g1-") as tmp_str:
         tmp_dir = Path(tmp_str)

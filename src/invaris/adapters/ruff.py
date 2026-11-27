@@ -15,7 +15,7 @@ from invaris.adapters.base import (
     run_command,
     to_rel_path,
 )
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding, FindingKind
 
 RUFF_CONFIG_FILES = frozenset({"pyproject.toml", "ruff.toml", ".ruff.toml"})
 _RUFF_FORMAT_VALUE_FLAGS = frozenset(
@@ -83,7 +83,7 @@ def _parse_ruff_json(
     stdout: str,
     repo_root: Path,
     *,
-    kind: str,
+    kind: FindingKind,
     default_rule: str,
 ) -> list[Finding] | None:
     text = stdout.strip()

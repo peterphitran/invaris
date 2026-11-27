@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from invaris.contract import matches_any_glob
-from invaris.verdict import Finding, make_root_cause_hash
+from invaris.verdict import Finding, FindingKind, make_root_cause_hash
 
 _ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _NON_PROJECT_MARKERS = ("site-packages/", "dist-packages/", "/_pytest/", "/pluggy/", "<frozen ")
@@ -75,6 +75,7 @@ class FailureGroup:
         return " ".join(shlex.quote(x) for x in base)
 
     def to_finding(self, test_cmd: Sequence[str] = ("pytest", "-q")) -> Finding:
+        kind: FindingKind
         if self.phase == "setup":
             kind = "fixture_error"
             prefix = (

@@ -10,16 +10,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - **Gate 1 new-test fail-on-base probe (`[gate1].new_test_base_probe`).**
-  - Configurable mode (`"off"`, `"advisory"` default, or `"strict"`), backward-compatible with existing `.invaris/contract.toml` files.
-  - Triggers at the end of Gate 1 only when Gate 1 passed on the candidate tree and both production and test files changed.
-  - Selects targets via scoped nodeid diff (`candidate_nodeids - head_nodeids`) with an AST-diff fallback for modified existing tests, skipping cleanly when no test logic changed.
-  - Checks out `HEAD` in an isolated temporary worktree (always removed in `finally`), overlays only changed/added test files, `conftest.py`, and test helpers while keeping production code at `HEAD`, and runs fail-fast `pytest -x` via `INVARIS_NODEIDS_FILE` (`ARG_MAX`-safe).
-  - Classifies exit codes `1` and `2` (including `ImportError` for brand-new production symbols) as discriminating `PASS`, exit code `0` as `tautological_new_tests` (advisory `gaps[]` entry capped at 10 sample nodeids, or blocking Gate 1 `FAIL` with `invaris repro` support in `strict` mode), and exit codes `3`/`4`/`5` or timeout as fail-closed `INCONCLUSIVE` (never cached).
-  - Caches deterministic base-probe verdicts in SQLite (`base_probe_cache` keyed by `(base_sha, changed_test_files_hash, target_nodeids_hash)`) so subsequent production-only edits reuse cached verdicts without re-running `HEAD`, and attributes probe subprocess latency accurately to `tool_elapsed_ms`.
+  - Supports `"off"`, `"advisory"` (default), and `"strict"`, backward-compatible with existing `.invaris/contract.toml` files.
+  - Runs at the end of Gate 1 only when Gate 1 passed on the candidate tree and both production and test files changed.
+  - Selects targets via scoped nodeid diff (`candidate_nodeids - head_nodeids`) with a semantic AST-diff fallback for modified existing tests, skipping when no test logic changed.
+  - Checks out `HEAD` in an isolated temporary worktree (guarded cleanup in `finally` with startup-level `sitecustomize.py` isolation against editable `.pth` and PEP 660 `sys.meta_path` installs). Overlays only changed/added/deleted test files, `conftest.py`, and dedicated test-directory helpers while keeping production code at `HEAD`, and runs fail-fast `pytest -x` with forwarded `[tools].test` flags via `INVARIS_NODEIDS_FILE`.
+  - Classifies verified target/overlay failures on exit codes `1` and `2` (including `ImportError` for new production symbols) as discriminating `PASS`. Exit code `0` with at least one passed test is classified as `tautological_new_tests` (an advisory `gaps[]` entry capped at 10 sample nodeids, or a blocking Gate 1 `FAIL` with isolated `HEAD` `invaris repro --exec` support in `strict` mode). Exit codes `3`/`4`/`5`, unattributed failures, all-skipped runs, isolation breaches, or timeouts are never cached: `strict` mode returns fail-closed `INCONCLUSIVE`, and `advisory` mode records a `gaps[]` entry.
+  - Caches deterministic verdicts in SQLite (`base_probe_cache` keyed by `(base_sha, changed_test_files_hash, target_nodeids_hash)`) so subsequent production-only edits reuse cached results without re-running `HEAD`, and attributes probe subprocess time to `tool_elapsed_ms`.
 
 ### Fixed
 
-- **First-commit contract onboarding.** Gate 0 integrity now permits newly added `.invaris/contract.toml` (and `.invaris/.gitignore`) when `.invaris/contract.toml` does not yet exist in `HEAD`, allowing initial onboarding commits to pass the pre-commit hook without `--no-verify` while continuing to block edits or deletions of already-committed contracts.
+- **First-commit contract onboarding.** Gate 0 integrity checks actual `HEAD` (`git cat-file -e HEAD:.invaris/contract.toml`) rather than `base_ref`. When `.invaris/contract.toml` does not yet exist in `HEAD`, newly added `.invaris/contract.toml`, `.invaris/.gitignore`, and `tach.toml` pass Gate 0 without `--no-verify`. Edits or deletions of already-committed contracts remain blocked, even under older `--base-ref` values.
 - **Adapter package import order.** Made `invaris.adapters` re-export `Gate1Result` and `run_gate1` lazily so importing `invaris.head_baseline` standalone never triggers a circular import.
 
 ## [1.0.0] - 2026-11-25

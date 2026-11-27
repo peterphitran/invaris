@@ -159,10 +159,13 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         print(f"error: finding {args.finding_id} not found in {args.run_id}", file=sys.stderr)
         return 1
 
-    # Enrich Gate 1 / Gate 2 findings with minimal command, affected tests, and mutant diff
     minimal_cmd = ""
     nodeids: list[str] = []
     unified_diff = ""
+    probe_base_sha = ""
+    probe_overlay_paths: list[str] = []
+    probe_deleted_overlay: list[str] = []
+    probe_extra_flags: list[str] = []
     if row["details_path"] and row["details_path"].endswith(".json"):
         dpath = root / row["details_path"]
         if dpath.is_file():
@@ -174,6 +177,10 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                             minimal_cmd = str(rec.get("minimal_command") or "")
                             nodeids = list(rec.get("nodeids") or rec.get("impacted_tests") or [])
                             unified_diff = str(rec.get("unified_diff") or "")
+                            probe_base_sha = str(rec.get("base_sha") or "")
+                            probe_overlay_paths = list(rec.get("overlay_paths") or [])
+                            probe_deleted_overlay = list(rec.get("deleted_overlay_paths") or [])
+                            probe_extra_flags = list(rec.get("extra_flags") or [])
                             if not minimal_cmd and nodeids:
                                 minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
                             break
@@ -187,17 +194,51 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         row["nodeids"] = nodeids[:10]
     if unified_diff:
         row["unified_diff"] = unified_diff
+    if probe_base_sha and row["kind"] == "tautological_new_tests":
+        row["base_sha"] = probe_base_sha
+        row["reproduces_against"] = f"base_sha:{probe_base_sha}"
 
     if args.exec:
-        if not minimal_cmd:
-            print("error: no executable minimal command recorded for this finding", file=sys.stderr)
-            return 1
-        argv = shlex.split(minimal_cmd)
         py_exe = sys.executable
         try:
             py_exe = resolve_repo_python(root, load_contract(root))
         except ContractError:
             pass
+        if row["kind"] == "tautological_new_tests":
+            if not probe_base_sha or not nodeids:
+                print(
+                    "error: missing base_sha or target nodeids for tautological_new_tests replay",
+                    file=sys.stderr,
+                )
+                return 1
+            from invaris.base_probe import replay_tautological_on_base
+
+            rc_replay, out_s, err_s = replay_tautological_on_base(
+                root,
+                probe_base_sha,
+                nodeids,
+                probe_overlay_paths,
+                probe_deleted_overlay,
+                py_exe,
+                extra_flags=probe_extra_flags,
+            )
+            if out_s:
+                sys.stdout.write(out_s)
+            if err_s:
+                sys.stderr.write(err_s)
+            with EvidenceDB(root) as db:
+                db.record_follow_up(
+                    run_id=args.run_id,
+                    tool_name="cli.repro",
+                    query_type="repro_exec",
+                    returned_tokens_est=estimate_tokens(out_s + err_s),
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                )
+            return rc_replay
+        if not minimal_cmd:
+            print("error: no executable minimal command recorded for this finding", file=sys.stderr)
+            return 1
+        argv = shlex.split(minimal_cmd)
         if argv and Path(argv[0]).name.startswith("pytest"):
             argv = [py_exe, "-m", "pytest", *argv[1:]]
         elif argv:
@@ -232,6 +273,11 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         if loc:
             lines.append(f"  location: {loc}")
         lines.append(f"  summary:  {row['summary']}")
+        if probe_base_sha and row["kind"] == "tautological_new_tests":
+            lines.append(
+                f"  base_sha: {probe_base_sha[:12]} "
+                "(replays against untouched base with overlaid tests via `--exec`)"
+            )
         if minimal_cmd:
             lines.append(f"  command:  {minimal_cmd}")
         if nodeids:

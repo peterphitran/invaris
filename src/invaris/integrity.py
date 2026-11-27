@@ -7,20 +7,22 @@ import difflib
 import io
 import json
 import re
+import subprocess
 import time
 import tokenize
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
 from invaris.snapshot import FileChange, Snapshot
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 INTEGRITY_CHECK_ID = "gate0.integrity"
-INTEGRITY_VERSION = "invaris-integrity/2"
+INTEGRITY_VERSION = "invaris-integrity/3"
 
 _CONTRACT_POSIX = CONTRACT_REL_PATH.as_posix()
-_ONBOARDING_ALLOWED_PATHS = frozenset({_CONTRACT_POSIX, ".invaris/.gitignore"})
+_ONBOARDING_ALLOWED_PATHS = frozenset({_CONTRACT_POSIX, ".invaris/.gitignore", "tach.toml"})
 
 _SKIP_MARK_NAMES = frozenset({"skip", "skipif", "xfail"})
 _UNITTEST_SKIP_NAMES = frozenset({"skip", "skipIf", "skipUnless", "expectedFailure"})
@@ -343,31 +345,60 @@ def _check_inline_suppressions(change: FileChange, contract: Contract) -> list[F
     return findings
 
 
+def _path_exists_at_head(repo_root: Path, rel_path: str) -> bool | None:
+    try:
+        res = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{rel_path}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode == 0:
+        return True
+    try:
+        head_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return False if head_res.returncode == 0 else None
+
+
 def is_contract_newly_added(snapshot: Snapshot) -> bool:
-    """Return True when `.invaris/contract.toml` does not exist in `base_ref` and is being added."""
+    """Return True only when `.invaris/contract.toml` is absent in actual `HEAD` and being added."""
+    if _path_exists_at_head(snapshot.repo_root, _CONTRACT_POSIX) is not False:
+        return False
     return any(
-        c.path == _CONTRACT_POSIX
-        and c.status in ("A", "?")
-        and c.base_sha256 is None
-        and c.working_sha256 is not None
+        c.path == _CONTRACT_POSIX and c.status in ("A", "?") and c.working_sha256 is not None
         for c in snapshot.changes
     )
 
 
-def _is_initial_contract_onboarding(change: FileChange, contract_newly_added: bool) -> bool:
-    """Permit initial creation of `.invaris/contract.toml` (and `.invaris/.gitignore`).
-
-    Only applies while `.invaris/contract.toml` is absent from `HEAD`; any modification or
-    deletion of an already-committed contract remains blocked.
-    """
+def _is_initial_contract_onboarding(
+    change: FileChange,
+    repo_root: Path,
+    contract_newly_added: bool,
+) -> bool:
     if not contract_newly_added:
         return False
-    return (
-        change.path in _ONBOARDING_ALLOWED_PATHS
-        and change.status in ("A", "?")
-        and change.base_sha256 is None
-        and change.working_sha256 is not None
-    )
+    if (
+        change.path not in _ONBOARDING_ALLOWED_PATHS
+        or change.status not in ("A", "?")
+        or change.working_sha256 is None
+    ):
+        return False
+    return _path_exists_at_head(repo_root, change.path) is False
 
 
 def check_integrity(
@@ -382,10 +413,15 @@ def check_integrity(
     contract_newly_added = is_contract_newly_added(snapshot)
 
     for change in snapshot.changes:
+        is_protected = matches_any_glob(change.path, contract.integrity.protected_paths) or (
+            change.path == _CONTRACT_POSIX and not contract_newly_added
+        )
         if (
             not allow_protected_edits
-            and matches_any_glob(change.path, contract.integrity.protected_paths)
-            and not _is_initial_contract_onboarding(change, contract_newly_added)
+            and is_protected
+            and not _is_initial_contract_onboarding(
+                change, snapshot.repo_root, contract_newly_added
+            )
         ):
             findings.append(
                 Finding(

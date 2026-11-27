@@ -11,6 +11,7 @@ Controlled by environment variables:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,8 +24,36 @@ _STATE: dict[str, Any] = {
     "skipped": [],
     "failures": [],
     "exitstatus": None,
+    "isolation_leaks": [],
 }
 _EXC_BY_KEY: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _load_isolate_module() -> Any:
+    path = Path(__file__).resolve().with_name("_worktree_isolate.py")
+    spec = importlib.util.spec_from_file_location("_worktree_isolate", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_ISOLATE_MOD = _load_isolate_module()
+
+
+def enforce_worktree_isolation() -> None:
+    if _ISOLATE_MOD is not None:
+        _ISOLATE_MOD.enforce_worktree_isolation()
+
+
+def detect_isolation_leaks() -> list[str]:
+    if _ISOLATE_MOD is None:
+        return []
+    return list(_ISOLATE_MOD.detect_isolation_leaks())
+
+
+enforce_worktree_isolation()
 
 
 def _rel_path(path_str: str) -> str:
@@ -226,6 +255,10 @@ def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
 try:
     import pytest as _pytest
 
+    @_pytest.hookimpl(tryfirst=True)
+    def pytest_load_initial_conftests(early_config: Any, parser: Any, args: Any) -> None:
+        enforce_worktree_isolation()
+
     @_pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(item: Any, call: Any):  # type: ignore[no-untyped-def]
         outcome = yield
@@ -278,6 +311,7 @@ def pytest_runtest_logreport(report: Any) -> None:
 def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
     _switch_coverage_context("")
     _STATE["exitstatus"] = int(exitstatus)
+    _STATE["isolation_leaks"] = detect_isolation_leaks()
     report_path = os.environ.get("INVARIS_PYTEST_REPORT")
     if report_path:
         Path(report_path).write_text(json.dumps(_STATE, indent=1) + "\n", encoding="utf-8")
