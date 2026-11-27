@@ -30,6 +30,7 @@ results/
 .invaris/evidence.db*
 .invaris/runs/
 .invaris-m4/
+.invaris-m5/
 
 # Experiment outputs (keep configs, not results)
 experiments/**/runs/

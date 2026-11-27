@@ -13,7 +13,12 @@ from pathlib import Path
 from invaris.adapters.base import run_command, to_rel_path
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
 from invaris.dedup import TestFailure, deduplicate_failures
-from invaris.evidence_db import EvidenceDB
+from invaris.evidence_db import (
+    EvidenceDB,
+)
+from invaris.evidence_db import (
+    extract_impact_mapping_from_sqlite as _extract_impact_mapping_from_sqlite,
+)
 from invaris.head_baseline import attribute_failures
 from invaris.import_graph import (
     PYTEST_CONFIG_FILES,
@@ -764,6 +769,7 @@ def run_gate1(
                 )
 
             if cov_data_file.is_file():
+                cj_timeout = min(20.0, max(5.0, deadline - time.monotonic()))
                 cj_res = run_command(
                     [
                         python_exe,
@@ -771,25 +777,41 @@ def run_gate1(
                         "coverage",
                         "json",
                         f"--rcfile={cov_rc_file}",
-                        "--show-contexts",
                         f"--data-file={cov_data_file}",
                         "-o",
                         str(cov_json_file),
                     ],
                     cwd=root,
-                    timeout_s=min(15.0, max(3.0, deadline - time.monotonic())),
+                    timeout_s=cj_timeout,
                     env=env,
                 )
                 tool_ms_total += cj_res.elapsed_ms
+                if cj_res.timed_out:
+                    return _fail_closed(
+                        "timeout",
+                        f"coverage json export timed out after {cj_timeout:.1f}s.",
+                        cj_res.combined_output,
+                    )
                 if cj_res.returncode == 0 and cov_json_file.is_file():
                     cov_text = cov_json_file.read_text(encoding="utf-8")
                     db.write_artifact(run_id, "gate1.coverage.json", cov_text)
                     raw_files = json.loads(cov_text).get("files") or {}
                     for raw_p, fdata in raw_files.items():
                         cov_files_norm[to_rel_path(raw_p, root)] = fdata
-                    db.update_impact_map(
-                        _extract_impact_mapping(raw_files, root), snapshot.base_sha
-                    )
+                    impact_map = _extract_impact_mapping_from_sqlite(cov_data_file, root)
+                    if not impact_map:
+                        impact_map = _extract_impact_mapping(raw_files, root)
+                    db.update_impact_map(impact_map, snapshot.base_sha)
+                elif run_res.returncode in (0, 1) and ran_tests > 0 and cj_res.returncode != 0:
+                    # "No data to report" (rc=1 when no source lines executed) is valid;
+                    # any other error must fail closed instead of reporting false 0% diff cov.
+                    if "no data to report" not in cj_res.combined_output.lower():
+                        return _fail_closed(
+                            "coverage_error",
+                            f"coverage json export failed (rc={cj_res.returncode}): "
+                            f"{cj_res.combined_output.strip()[:160]}",
+                            cj_res.combined_output,
+                        )
 
             if run_res.returncode in (0, 1):
                 for nid in nodes_to_run:

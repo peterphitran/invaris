@@ -100,10 +100,11 @@ def run_tach(
     timeout_s: float,
     *,
     env: Mapping[str, str] | None = None,
+    tool_version: str | None = None,
 ) -> CheckOutcome:
     """Run Tach import-boundary verification; report unconfigured/broken config as INCONCLUSIVE."""
     check_id = "gate0.architecture"
-    ver = get_tool_version(cmd, repo_root, env=env)
+    ver = tool_version if tool_version is not None else get_tool_version(cmd, repo_root, env=env)
     argv = _ensure_json_flag(cmd)
     res = run_command(argv, cwd=repo_root, timeout_s=timeout_s, env=env)
     if err_out := check_command_error(res, check_id, 0, tool_version=ver):

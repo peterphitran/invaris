@@ -132,6 +132,8 @@ def _integrity_closure_hash(
     snapshot: Snapshot,
     contract: Contract,
     allow_protected_edits: bool,
+    *,
+    contract_newly_added: bool,
 ) -> str:
     contract_sha = (
         sha256_file(contract.source_path) if contract.source_path is not None else "in-memory"
@@ -142,7 +144,7 @@ def _integrity_closure_hash(
         f"base:{snapshot.base_sha}",
         f"contract:{contract_sha or 'MISSING'}",
         f"allow_protected:{allow_protected_edits}",
-        f"contract_newly_added:{is_contract_newly_added(snapshot)}",
+        f"contract_newly_added:{contract_newly_added}",
     ]
     for ch in snapshot.changes:
         tokens.append(f"chg:{ch.status}:{ch.path}:{ch.base_sha256}:{ch.working_sha256}")
@@ -326,7 +328,13 @@ def verify_patch(
 
     with EvidenceDB(root) as db:
         # --- Gate 0a: AST test-integrity & protected-path anti-tamper check ---
-        integ_hash = _integrity_closure_hash(snapshot, contract, allow_protected_edits)
+        contract_newly_added = is_contract_newly_added(snapshot)
+        integ_hash = _integrity_closure_hash(
+            snapshot,
+            contract,
+            allow_protected_edits,
+            contract_newly_added=contract_newly_added,
+        )
         cached = (
             None if no_cache else db.lookup_cache(INTEGRITY_CHECK_ID, integ_hash, INTEGRITY_VERSION)
         )
@@ -497,9 +505,10 @@ def verify_patch(
                             remaining,
                             env=env,
                             target_files=format_target_files,
+                            tool_version=tool_ver,
                         )
                     else:
-                        out = adapter_fn(cmd, root, remaining, env=env)
+                        out = adapter_fn(cmd, root, remaining, env=env, tool_version=tool_ver)
 
                     art_text = (
                         out.raw_output
@@ -532,9 +541,7 @@ def verify_patch(
                 # Brownfield safety: when verifying a non-empty patch whose tool configs were not
                 # edited, static errors strictly in unrelated untouched files are pre-existing.
                 onboarding_cfgs = (
-                    {CONTRACT_REL_PATH.as_posix(), "tach.toml"}
-                    if is_contract_newly_added(snapshot)
-                    else set()
+                    {CONTRACT_REL_PATH.as_posix(), "tach.toml"} if contract_newly_added else set()
                 )
                 tool_cfg_set = set(cfg_names) - onboarding_cfgs
                 cfg_edited = bool(changed_set & tool_cfg_set)

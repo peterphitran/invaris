@@ -137,10 +137,11 @@ def run_typecheck(
     timeout_s: float,
     *,
     env: Mapping[str, str] | None = None,
+    tool_version: str | None = None,
 ) -> CheckOutcome:
     """Run configured typechecker (`pyright` or `mypy`) with fail-closed error classification."""
     check_id = "gate0.typecheck"
-    ver = get_tool_version(cmd, repo_root, env=env)
+    ver = tool_version if tool_version is not None else get_tool_version(cmd, repo_root, env=env)
     res = run_command(cmd, cwd=repo_root, timeout_s=timeout_s, env=env)
     if err_out := check_command_error(res, check_id, 0, tool_version=ver):
         return err_out

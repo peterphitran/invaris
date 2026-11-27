@@ -128,9 +128,10 @@ def run_ruff_format(
     *,
     env: Mapping[str, str] | None = None,
     target_files: Sequence[str] | None = None,
+    tool_version: str | None = None,
 ) -> CheckOutcome:
     check_id = "gate0.format"
-    ver = get_tool_version(cmd, repo_root, env=env)
+    ver = tool_version if tool_version is not None else get_tool_version(cmd, repo_root, env=env)
     if target_files is not None and len(target_files) == 0:
         return CheckOutcome(
             check_id=check_id,
@@ -245,9 +246,10 @@ def run_ruff_lint(
     timeout_s: float,
     *,
     env: Mapping[str, str] | None = None,
+    tool_version: str | None = None,
 ) -> CheckOutcome:
     check_id = "gate0.lint"
-    ver = get_tool_version(cmd, repo_root, env=env)
+    ver = tool_version if tool_version is not None else get_tool_version(cmd, repo_root, env=env)
     argv = _ensure_json_flag(cmd)
     res = run_command(argv, cwd=repo_root, timeout_s=timeout_s, env=env)
     if err_out := check_command_error(res, check_id, 0, tool_version=ver):

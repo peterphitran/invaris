@@ -1146,3 +1146,103 @@ def test_conftest_and_helper_overlay_works_on_head_worktree(tmp_path: Path) -> N
     assert p["verdict"] == FAIL
     assert len(p["findings"]) == 1
     assert p["findings"][0]["kind"] == "tautological_new_tests"
+
+
+def test_sqlite_coverage_impact_extraction_and_fail_closed_json_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import invaris.adapters.pytest_cov as pytest_cov_mod
+    from invaris.adapters.pytest_cov import _extract_impact_mapping_from_sqlite
+
+    # 1. Verify direct SQLite extraction works for both `arc` (branch) and `line_bits` tables.
+    repo_root = tmp_path / "cov_repo"
+    (repo_root / "src").mkdir(parents=True)
+    arc_db = tmp_path / "arc.coverage"
+    conn = sqlite3.connect(arc_db)
+    conn.executescript(
+        """
+        CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT);
+        CREATE TABLE context (id INTEGER PRIMARY KEY, context TEXT);
+        CREATE TABLE arc (file_id INTEGER, context_id INTEGER, fromno INTEGER, tono INTEGER);
+        INSERT INTO file VALUES (1, 'placeholder');
+        INSERT INTO context VALUES (1, ''), (2, 'tests/test_a.py::test_one');
+        INSERT INTO arc VALUES (1, 1, -1, 1), (1, 2, -1, 4), (1, 2, 4, 5), (1, 2, 5, -1);
+        """,
+    )
+    conn.execute("UPDATE file SET path = ? WHERE id = 1", (str(repo_root / "src" / "a.py"),))
+    conn.commit()
+    conn.close()
+    assert _extract_impact_mapping_from_sqlite(arc_db, repo_root) == {
+        "tests/test_a.py::test_one": {"src/a.py": [4, 5]}
+    }
+
+    bits_db = tmp_path / "bits.coverage"
+    conn2 = sqlite3.connect(bits_db)
+    conn2.executescript(
+        """
+        CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT);
+        CREATE TABLE context (id INTEGER PRIMARY KEY, context TEXT);
+        CREATE TABLE line_bits (file_id INTEGER, context_id INTEGER, numbits BLOB);
+        INSERT INTO file VALUES (1, 'placeholder');
+        INSERT INTO context VALUES (1, 'tests/test_b.py::test_two');
+        INSERT INTO line_bits VALUES (1, 1, X'0A');
+        """
+    )
+    conn2.execute("UPDATE file SET path = ? WHERE id = 1", (str(repo_root / "src" / "b.py"),))
+    conn2.commit()
+    conn2.close()
+    assert _extract_impact_mapping_from_sqlite(bits_db, repo_root) == {
+        "tests/test_b.py::test_two": {"src/b.py": [1, 3]}
+    }
+
+    # 2. Verify `coverage json` timeout returns INCONCLUSIVE (never silent 0% diff_coverage FAIL).
+    repo = _make_probe_repo(tmp_path, "cov_timeout_repo")
+    real_run = pytest_cov_mod.run_command
+
+    def _timeout_cov_json(cmd: Any, *args: Any, **kwargs: Any) -> CommandResult:
+        cmd_list = list(cmd)
+        if "coverage" in cmd_list and "json" in cmd_list:
+            return CommandResult(cmd_list, None, "", "timed out", 500, timed_out=True)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(pytest_cov_mod, "run_command", _timeout_cov_json)
+    p = verify_patch(repo, max_gate=1)
+    assert p["verdict"] == INCONCLUSIVE
+    assert any(f["rule"] == "timeout" for f in p["findings"])
+
+
+def test_detect_test_globs_string_testpaths_and_no_redundant_version_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import invaris.adapters.ruff as ruff_mod
+    import invaris.adapters.typecheck as tc_mod
+    from invaris.contract import _detect_test_globs
+
+    str_repo = tmp_path / "str_testpaths"
+    str_repo.mkdir()
+    (str_repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = "testing"\n', encoding="utf-8"
+    )
+    assert _detect_test_globs(str_repo) == ("testing/**/*.py",)
+
+    repo = _make_probe_repo(tmp_path, "ver_cache_repo")
+    adapter_ver_calls = 0
+    real_ruff_ver = ruff_mod.get_tool_version
+    real_tc_ver = tc_mod.get_tool_version
+
+    def _spy_ruff_ver(*args: Any, **kwargs: Any) -> str:
+        nonlocal adapter_ver_calls
+        adapter_ver_calls += 1
+        return real_ruff_ver(*args, **kwargs)
+
+    def _spy_tc_ver(*args: Any, **kwargs: Any) -> str:
+        nonlocal adapter_ver_calls
+        adapter_ver_calls += 1
+        return real_tc_ver(*args, **kwargs)
+
+    monkeypatch.setattr(ruff_mod, "get_tool_version", _spy_ruff_ver)
+    monkeypatch.setattr(tc_mod, "get_tool_version", _spy_tc_ver)
+
+    p = verify_patch(repo, max_gate=0)
+    assert p["verdict"] == PASS
+    assert adapter_ver_calls == 0

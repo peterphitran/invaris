@@ -504,6 +504,8 @@ def _detect_test_globs(repo_root: Path) -> tuple[str, ...]:
             tp = (data.get("tool", {}).get("pytest", {}).get("ini_options", {}) or {}).get(
                 "testpaths"
             )
+            if isinstance(tp, str) and tp.strip():
+                return (f"{tp.strip().rstrip('/')}/**/*.py",)
             if isinstance(tp, list) and tp and all(isinstance(x, str) and x for x in tp):
                 return tuple(f"{x.rstrip('/')}/**/*.py" for x in tp)
         except (OSError, tomllib.TOMLDecodeError):

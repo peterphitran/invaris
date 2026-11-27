@@ -766,6 +766,76 @@ class EvidenceDB:
         }
 
 
+def extract_impact_mapping_from_sqlite(
+    cov_data_file: Path,
+    repo_root: Path,
+) -> dict[str, dict[str, list[int]]]:
+    """Read `{test_node_id: {rel_file: [lines...]}}` directly from coverage.py's SQLite DB."""
+    if not cov_data_file.is_file():
+        return {}
+    root = repo_root.resolve()
+
+    def _rel(raw_path: str) -> str:
+        p = Path(raw_path)
+        try:
+            resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+            return resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            return raw_path.replace("\\", "/").lstrip("./")
+
+    mapping: dict[str, dict[str, set[int]]] = {}
+    conn = sqlite3.connect(str(cov_data_file))
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "context" not in tables or "file" not in tables:
+            return {}
+        contexts = {
+            int(cid): str(ctx)
+            for cid, ctx in conn.execute("SELECT id, context FROM context WHERE context != ''")
+        }
+        if not contexts:
+            return {}
+        files = {
+            int(fid): _rel(str(fpath)) for fid, fpath in conn.execute("SELECT id, path FROM file")
+        }
+        if "arc" in tables:
+            for fid, cid, fromno, tono in conn.execute(
+                "SELECT file_id, context_id, fromno, tono FROM arc"
+            ):
+                ctx = contexts.get(cid)
+                rel = files.get(fid)
+                if not ctx or not rel:
+                    continue
+                lines = mapping.setdefault(ctx, {}).setdefault(rel, set())
+                if fromno > 0:
+                    lines.add(int(fromno))
+                if tono > 0:
+                    lines.add(int(tono))
+        if not mapping and "line_bits" in tables:
+            for fid, cid, numbits in conn.execute(
+                "SELECT file_id, context_id, numbits FROM line_bits"
+            ):
+                ctx = contexts.get(cid)
+                rel = files.get(fid)
+                if not ctx or not rel or not numbits:
+                    continue
+                lines = mapping.setdefault(ctx, {}).setdefault(rel, set())
+                for byte_idx, byte_val in enumerate(numbits):
+                    if byte_val:
+                        base_ln = byte_idx * 8
+                        for bit in range(8):
+                            if byte_val & (1 << bit):
+                                lines.add(base_ln + bit)
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return {
+        ctx: {rel: sorted(lines) for rel, lines in fdict.items() if lines}
+        for ctx, fdict in mapping.items()
+    }
+
+
 def empty_stats(db_path: Path) -> dict:
     """Return the canonical zero-runs ROI stats structure."""
     return {
