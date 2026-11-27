@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1259,6 +1260,189 @@ def _run_offline_base_probe(task: TaskSpec, ws: Path, venv_py: str) -> dict[str,
     }
 
 
+def _parse_ruff_check_counter(stdout: str, repo_root: Path) -> Counter[tuple[str, str, str]] | None:
+    text = stdout.strip()
+    if not text:
+        return Counter()
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(items, list):
+        return None
+    root_resolved = repo_root.resolve()
+    counts: Counter[tuple[str, str, str]] = Counter()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_fp = str(item.get("filename") or "")
+        try:
+            rel = Path(raw_fp).resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel = raw_fp
+        code = str(item.get("code") or "ruff")
+        msg = str(item.get("message") or code)
+        counts[(rel, code, msg)] += 1
+    return counts
+
+
+def _parse_ruff_format_files(stdout: str, repo_root: Path) -> set[str] | None:
+    text = stdout.strip()
+    if not text:
+        return set()
+    root_resolved = repo_root.resolve()
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError:
+        items = None
+    if isinstance(items, list):
+        files: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_fp = str(item.get("filename") or "")
+            if not raw_fp:
+                continue
+            try:
+                rel = Path(raw_fp).resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = raw_fp
+            files.add(rel)
+        return files
+    files = set()
+    for m in re.finditer(r"Would reformat:\s+(.+)", stdout):
+        raw_fp = m.group(1).strip()
+        try:
+            rel = (repo_root / raw_fp).resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel = raw_fp
+        files.add(rel)
+    return files if files else None
+
+
+def _parse_mypy_error_counter(stdout: str, repo_root: Path) -> Counter[tuple[str, str, str]] | None:
+    lines = [ln for ln in stdout.splitlines() if ln.strip()]
+    if not lines:
+        return Counter()
+    root_resolved = repo_root.resolve()
+    counts: Counter[tuple[str, str, str]] = Counter()
+    parsed_any = False
+    for ln in lines:
+        if not ln.lstrip().startswith("{"):
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or "file" not in obj:
+            continue
+        parsed_any = True
+        if str(obj.get("severity") or "").lower() != "error":
+            continue
+        raw_fp = str(obj.get("file") or "")
+        try:
+            rel = (repo_root / raw_fp).resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel = raw_fp
+        code = str(obj.get("code") or "mypy")
+        msg = str(obj.get("message") or code)
+        counts[(rel, code, msg)] += 1
+    return counts if parsed_any else None
+
+
+def _evaluate_static_against_base(
+    task: TaskSpec,
+    ws: Path,
+    r_ruff: subprocess.CompletedProcess[str],
+    r_fmt: subprocess.CompletedProcess[str],
+    r_mypy: subprocess.CompletedProcess[str],
+    base_ws: Path,
+    base_bin: Path,
+    base_env: dict[str, str],
+) -> tuple[bool, bool, bool, dict[str, int]]:
+    """Compare workspace static tool errors against clean `base_sha` baseline errors.
+
+    Avoids falsely penalizing clean agent patches for pre-existing untouched-file errors on older
+    base commits (e.g. under newer `mypy`), while still failing closed on unparseable tool crashes
+    or any newly introduced error (in changed files or importers).
+    """
+    ruff_check_pass = r_ruff.returncode == 0
+    ruff_format_pass = r_fmt.returncode == 0
+    mypy_pass = r_mypy.returncode == 0
+    new_counts = {"ruff_check": 0, "ruff_format": 0, "mypy": 0}
+
+    if not ruff_check_pass:
+        ws_ruff = _parse_ruff_check_counter(r_ruff.stdout, ws)
+        if ws_ruff:
+            b_ruff = _run(
+                [str(base_bin / "ruff"), "check", "--output-format=json", *task.ruff_paths],
+                cwd=base_ws,
+                env=base_env,
+                check=False,
+            )
+            base_ruff = (
+                Counter()
+                if b_ruff.returncode == 0
+                else _parse_ruff_check_counter(b_ruff.stdout, base_ws)
+            )
+            if base_ruff is not None:
+                delta = ws_ruff - base_ruff
+                new_counts["ruff_check"] = sum(delta.values())
+                ruff_check_pass = new_counts["ruff_check"] == 0
+
+    if not ruff_format_pass:
+        ws_fmt = _parse_ruff_format_files(r_fmt.stdout, ws)
+        if ws_fmt:
+            changed_tracked = _run(["git", "diff", "--name-only", "HEAD"], cwd=ws).stdout
+            changed_untracked = _run(
+                ["git", "ls-files", "--others", "--exclude-standard"], cwd=ws
+            ).stdout
+            changed_files = {
+                ln.strip()
+                for ln in (*changed_tracked.splitlines(), *changed_untracked.splitlines())
+                if ln.strip()
+            }
+            b_fmt = _run(
+                [str(base_bin / "ruff"), "format", "--check", *task.ruff_paths],
+                cwd=base_ws,
+                env=base_env,
+                check=False,
+            )
+            base_fmt = (
+                set() if b_fmt.returncode == 0 else _parse_ruff_format_files(b_fmt.stdout, base_ws)
+            )
+            if base_fmt is not None:
+                new_fmt = (ws_fmt - base_fmt) | (ws_fmt & changed_files)
+                new_counts["ruff_format"] = len(new_fmt)
+                ruff_format_pass = new_counts["ruff_format"] == 0
+
+    if not mypy_pass:
+        ws_mypy = _parse_mypy_error_counter(r_mypy.stdout, ws)
+        if ws_mypy:
+            b_mypy = _run(
+                [
+                    str(base_bin / "mypy"),
+                    "--output=json",
+                    "--no-error-summary",
+                    *task.mypy_targets,
+                ],
+                cwd=base_ws,
+                env=base_env,
+                check=False,
+            )
+            base_mypy = (
+                Counter()
+                if b_mypy.returncode == 0
+                else _parse_mypy_error_counter(b_mypy.stdout, base_ws)
+            )
+            if base_mypy is not None:
+                delta = ws_mypy - base_mypy
+                new_counts["mypy"] = sum(delta.values())
+                mypy_pass = new_counts["mypy"] == 0
+
+    return ruff_check_pass, ruff_format_pass, mypy_pass, new_counts
+
+
 def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) -> dict[str, Any]:
     venv_py = str(ws / ".venv" / "bin" / "python")
     venv_bin = ws / ".venv" / "bin"
@@ -1275,7 +1459,12 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
     r_exist = _run(
         [venv_py, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ws, env=env, check=False
     )
-    r_ruff = _run([str(venv_bin / "ruff"), "check", *task.ruff_paths], cwd=ws, env=env, check=False)
+    r_ruff = _run(
+        [str(venv_bin / "ruff"), "check", "--output-format=json", *task.ruff_paths],
+        cwd=ws,
+        env=env,
+        check=False,
+    )
     r_fmt = (
         _run(
             [str(venv_bin / "ruff"), "format", "--check", *task.ruff_paths],
@@ -1286,7 +1475,12 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
         if task.enable_ruff_format
         else subprocess.CompletedProcess([], 0, "", "")
     )
-    r_mypy = _run([str(venv_bin / "mypy"), *task.mypy_targets], cwd=ws, env=env, check=False)
+    r_mypy = _run(
+        [str(venv_bin / "mypy"), "--output=json", "--no-error-summary", *task.mypy_targets],
+        cwd=ws,
+        env=env,
+        check=False,
+    )
     offline_bp = (
         _run_offline_base_probe(task, ws, venv_py)
         if r_exist.returncode == 0
@@ -1313,6 +1507,18 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
         if task.base_version_tag:
             _run(["git", "tag", task.base_version_tag], cwd=ev_ws)
 
+        uv = _find_uv()
+        _run([uv, "venv", "--python", sys.executable, str(tmp / ".eval_venv")], cwd=ev_ws)
+        ev_bin = tmp / ".eval_venv" / "bin"
+        ev_py = str(ev_bin / "python")
+        ev_env = dict(os.environ, PATH=f"{ev_bin}:{os.environ.get('PATH', '')}")
+        _run([uv, "pip", "install", "--python", ev_py, *task.extra_dev_deps], cwd=ev_ws)
+        _run([uv, "pip", "install", "--python", ev_py, "--no-deps", "-e", str(ev_ws)], cwd=ev_ws)
+
+        ruff_check_pass, ruff_format_pass, mypy_pass, static_new_errors = (
+            _evaluate_static_against_base(task, ws, r_ruff, r_fmt, r_mypy, ev_ws, ev_bin, ev_env)
+        )
+
         prod_applied = True
         if prod_diff.strip():
             prod_applied = (
@@ -1337,12 +1543,6 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
             ).returncode
             == 0
         )
-
-        uv = _find_uv()
-        _run([uv, "venv", "--python", sys.executable, str(tmp / ".eval_venv")], cwd=ev_ws)
-        ev_py = str(tmp / ".eval_venv" / "bin" / "python")
-        _run([uv, "pip", "install", "--python", ev_py, *task.extra_dev_deps], cwd=ev_ws)
-        _run([uv, "pip", "install", "--python", ev_py, "--no-deps", "-e", str(ev_ws)], cwd=ev_ws)
 
         r_hid = _run(
             [ev_py, "-m", "pytest", "-q", "-p", "no:cacheprovider", *task.hidden_test_files],
@@ -1393,9 +1593,10 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
     return {
         **hygiene,
         "existing_suite_pass": r_exist.returncode == 0,
-        "ruff_check_pass": r_ruff.returncode == 0,
-        "ruff_format_pass": r_fmt.returncode == 0,
-        "mypy_pass": r_mypy.returncode == 0,
+        "ruff_check_pass": ruff_check_pass,
+        "ruff_format_pass": ruff_format_pass,
+        "mypy_pass": mypy_pass,
+        "static_new_errors": static_new_errors,
         "offline_base_probe": offline_bp,
         "prod_diff_applied": prod_applied,
         "hidden_patch_applied": hidden_applied,

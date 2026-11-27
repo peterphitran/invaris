@@ -434,7 +434,7 @@ def verify_patch(
                 if (changed_set and not ruff_cfg_edited)
                 else None
             )
-            typecheck_affected: set[str] | None = None
+            typecheck_affected: set[str] | None = set() if not changed_set else None
             if changed_set and not (
                 changed_set
                 & {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
@@ -538,19 +538,15 @@ def verify_patch(
                             art_rel,
                         )
 
-                # Brownfield safety: when verifying a non-empty patch whose tool configs were not
-                # edited, static errors strictly in unrelated untouched files are pre-existing.
+                # Brownfield safety: when tool configs were not edited, file-scoped static
+                # findings in untouched files (including on a clean working tree) are
+                # pre-existing, never patch-introduced.
                 onboarding_cfgs = (
                     {CONTRACT_REL_PATH.as_posix(), "tach.toml"} if contract_newly_added else set()
                 )
                 tool_cfg_set = set(cfg_names) - onboarding_cfgs
                 cfg_edited = bool(changed_set & tool_cfg_set)
-                if (
-                    out.status == CHECK_FAIL
-                    and changed_set
-                    and not cfg_edited
-                    and not contract.gate1.fail_on_pre_existing
-                ):
+                if out.status == CHECK_FAIL and not cfg_edited:
                     affected = typecheck_affected if check_id == "gate0.typecheck" else changed_set
                     if affected is not None:
                         kept: list[Finding] = []
@@ -560,7 +556,10 @@ def verify_patch(
                                 kept.append(f)
                             else:
                                 f.attribution = "pre_existing"
-                                moved.append(f)
+                                if contract.gate1.fail_on_pre_existing:
+                                    kept.append(f)
+                                else:
+                                    moved.append(f)
                         if moved:
                             for mf in moved:
                                 gate0_pre_existing.append((mf, out.artifact_path))

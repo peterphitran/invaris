@@ -387,13 +387,17 @@ def test_scoped_ruff_format_ignores_untouched_messy_files_and_scopes_reproducer(
     repro_data = json.loads(capsys.readouterr().out)
     assert repro_data["minimal_command"] == "ruff format --check src/fmtscope/clean_mod.py"
 
-    # (c) Revert `clean_mod.py` -> empty diff triggers full-repo `ruff format --check .`
+    # (c) Revert `clean_mod.py` -> clean working tree runs full-repo `ruff format --check .`,
+    # surfaces `untouched_messy.py` as `pre_existing`, and returns PASS (never `patch_introduced`).
     _git(repo, "checkout", "--", "src/fmtscope/clean_mod.py")
     r_full = verify_patch(repo, max_gate=0)
-    assert r_full["verdict"] == FAIL
+    assert r_full["verdict"] == PASS
+    assert r_full["findings"] == []
     assert any(
-        f["kind"] == "format" and f["location"].startswith("src/fmtscope/untouched_messy.py:")
-        for f in r_full["findings"]
+        f["kind"] == "format"
+        and f["attribution"] == "pre_existing"
+        and f["location"].startswith("src/fmtscope/untouched_messy.py:")
+        for f in r_full["pre_existing_failures"]
     )
 
     # (d) Modifying pyproject.toml (Ruff config) also triggers full-repo check

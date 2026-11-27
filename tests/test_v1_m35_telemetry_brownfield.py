@@ -307,9 +307,15 @@ def test_brownfield_gate0_pre_existing_static_attribution(tmp_path: Path) -> Non
     _git(repo, "add", "src/demo/legacy.py")
     _git(repo, "commit", "-m", "pre-existing legacy errors")
 
-    # On an empty diff (full-repo check), legacy errors still block as FAIL
+    # On a clean working tree (empty diff), untouched legacy errors must be classified as
+    # `pre_existing` and allow Gate 0 to PASS (consistent with diff-scoped verification).
     r_empty = verify_patch(repo, max_gate=0)
-    assert r_empty["verdict"] == FAIL
+    assert r_empty["verdict"] == PASS
+    assert r_empty["findings"] == []
+    assert any(
+        pf["location"].startswith("src/demo/legacy.py") for pf in r_empty["pre_existing_failures"]
+    )
+    assert all(pf["attribution"] == "pre_existing" for pf in r_empty["pre_existing_failures"])
 
     # When editing an unrelated clean file (`calc.py`), legacy errors in untouched `legacy.py`
     # must be routed to `pre_existing_failures` so Gate 0 PASSES on the clean patch!
@@ -329,6 +335,73 @@ def test_brownfield_gate0_pre_existing_static_attribution(tmp_path: Path) -> Non
         pf["location"].startswith("src/demo/legacy.py") for pf in r_patch["pre_existing_failures"]
     )
     assert all(pf["attribution"] == "pre_existing" for pf in r_patch["pre_existing_failures"])
+
+
+def test_clean_tree_pre_existing_mypy_and_ruff_never_attributed_patch_introduced(
+    tmp_path: Path,
+) -> None:
+    """Regression test for clean-tree brownfield attribution (discovered on m5_werkzeug_04).
+
+    On a clean working tree (`changed_set == set()`), file-scoped mypy/ruff errors in untouched
+    files must return PASS with `pre_existing` attribution (never `patch_introduced`), including
+    on cached re-runs; editing that file must catch its findings as `patch_introduced`.
+    """
+    repo = _init_git_repo(tmp_path, "clean_tree_brownfield")
+    _write_clean_repo(repo)
+
+    legacy_file = repo / "src" / "demo" / "legacy.py"
+    legacy_file.write_text(
+        "import os\n\ndef bad(x:int)->int:\n    return 'not an int'\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "src/demo/legacy.py")
+    _git(repo, "commit", "-m", "commit pre-existing mypy and ruff errors")
+
+    # (a) Clean working tree: PASS, zero blocking findings, mypy & ruff surfaced as pre_existing
+    r_clean = verify_patch(repo, max_gate=0)
+    assert r_clean["verdict"] == PASS
+    assert r_clean["findings"] == []
+    pe = r_clean["pre_existing_failures"]
+    pe_kinds = {pf["kind"] for pf in pe if pf["location"].startswith("src/demo/legacy.py")}
+    assert {"format", "lint", "typecheck"} <= pe_kinds
+    assert all(pf["attribution"] == "pre_existing" for pf in pe)
+
+    # (b) Cached clean-tree re-run preserves PASS and pre_existing attribution
+    r_cached = verify_patch(repo, max_gate=0)
+    assert r_cached["verdict"] == PASS
+    assert r_cached["findings"] == []
+    assert r_cached["telemetry"]["cache_hits"] >= 2
+    assert all(pf["attribution"] == "pre_existing" for pf in r_cached["pre_existing_failures"])
+
+    # (c) Editing `legacy.py` catches its mypy + ruff findings as blocking `patch_introduced`
+    legacy_file.write_text(
+        "import os\n\ndef bad(x: int) -> int:\n    return 'still not an int'\n",
+        encoding="utf-8",
+    )
+    r_edited = verify_patch(repo, max_gate=0)
+    assert r_edited["verdict"] == FAIL
+    edited_kinds = {
+        f["kind"] for f in r_edited["findings"] if f["location"].startswith("src/demo/legacy.py")
+    }
+    assert {"lint", "typecheck"} <= edited_kinds
+    assert all(f["attribution"] == "patch_introduced" for f in r_edited["findings"])
+
+    # (d) Reverting `legacy.py` and enabling `fail_on_pre_existing = true` blocks as FAIL
+    # while STILL attributing untouched-file errors as `pre_existing` (never `patch_introduced`).
+    _git(repo, "checkout", "--", "src/demo/legacy.py")
+    cpath = repo / ".invaris" / "contract.toml"
+    cpath.write_text(
+        cpath.read_text(encoding="utf-8").replace(
+            "fail_on_pre_existing = false", "fail_on_pre_existing = true"
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".invaris/contract.toml")
+    _git(repo, "commit", "-m", "enable fail_on_pre_existing")
+    r_strict = verify_patch(repo, max_gate=0)
+    assert r_strict["verdict"] == FAIL
+    assert any(f["location"].startswith("src/demo/legacy.py") for f in r_strict["findings"])
+    assert all(f["attribution"] == "pre_existing" for f in r_strict["findings"])
 
 
 def test_mirror_copy_respects_gitignore_and_mutant_diff_is_bounded(tmp_path: Path) -> None:
