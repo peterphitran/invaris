@@ -32,7 +32,6 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
         if ch == "*":
             if i + 1 < n and pat[i + 1] == "*":
                 if i + 2 < n and pat[i + 2] == "/":
-                    # `**/` matches zero or more directory levels
                     parts.append("(?:.*/)?")
                     i += 3
                 else:

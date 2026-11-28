@@ -29,7 +29,7 @@ All 11 tasks come from 3 stateful pure-Python OSS repositories (`pallets/werkzeu
 1. **Multi-file scope:** $\ge 2$ production `.py` files modified and 25 to 150 production lines changed (additions plus deletions, excluding docs, changelogs, version files, and tests).
 2. **Public-API hidden tests:** $\ge 3$ distinct behavioral assertions or edge cases using public APIs only (zero private helper imports).
 3. **On-disk V4V verification:** At `base_sha` (`fix_sha^1`), the full existing `pytest` suite passes (`rc=0`); applying the hidden test patch to `base_sha` fails deterministically (`rc!=0`); at `fix_sha`, both the hidden test files and full suite pass (`rc=0`).
-4. **Commit recency transparency:** 8 of 11 tasks were merged in 2026 (5 in Aug–Nov 2026). `python-attrs/attrs` had only one qualifying multi-file public-API commit in Aug–Nov 2026 (`4b5b295bb8`, 2026-08-01), so `m5_attrs_02` and `m5_attrs_03` use the next two most recent qualifying commits (Aug 2024).
+4. **Commit recency transparency:** 8 of 11 tasks were merged in 2026 (5 between Aug and Nov 2026). `python-attrs/attrs` had only one qualifying multi-file public-API commit between Aug and Nov 2026 (`4b5b295bb8`, 2026-08-01), so `m5_attrs_02` and `m5_attrs_03` use the next two most recent qualifying commits (Aug 2024).
 
 | # | Task ID | Repository | Date | `base_sha` | `fix_sha` | Prod files / lines | Hidden tests / checks | V4V | Summary |
 |---:|---|---|---|---|---|---:|---:|---|---|

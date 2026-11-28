@@ -50,8 +50,8 @@ def sha256_file(path: Path) -> str | None:
 
 @dataclass
 class FileChange:
-    path: str  # POSIX relative path
-    status: str  # M | A | D | T | ?
+    path: str
+    status: str
     base_content: str | None
     working_content: str | None
     base_sha256: str | None
@@ -63,7 +63,7 @@ class Snapshot:
     repo_root: Path
     base_ref: str
     base_sha: str
-    candidate_hash: str  # "sha256:<hex>"
+    candidate_hash: str
     changes: list[FileChange] = field(default_factory=list)
     diff_bytes: int = 0
     diff_tokens_est: int = 0
@@ -131,7 +131,6 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         )
     base_sha = rev_lines[-1]
 
-    # Tracked changes (staged + unstaged) relative to base_ref
     diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_ref, text=False)
     if diff_ns.returncode != 0:
         raise SnapshotError(f"git diff failed: {diff_ns.stderr.decode('utf-8', 'replace').strip()}")
@@ -149,7 +148,6 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
             continue
         status_by_path[rel] = st_b.decode("utf-8", "replace")[:1]
 
-    # Untracked, non-ignored files
     untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", text=False)
     if untracked.returncode == 0:
         for path_b in untracked.stdout.split(b"\x00"):
@@ -179,7 +177,6 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         )
         cand.update(f"{st}\0{rel}\0{work_h or 'DELETED'}\n".encode())
 
-    # Estimate diff size directly from in-memory changes (avoids an extra `git diff` subprocess).
     diff_bytes = 0
     for ch in changes:
         if ch.working_content is not None and ch.base_content is not None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -80,7 +81,7 @@ def _switch_coverage_context(ctx: str) -> None:
         cov = coverage.Coverage.current()
         if cov is not None:
             cov.switch_context(ctx)
-    except Exception:  # noqa: BLE001
+    except (ImportError, AttributeError, RuntimeError):
         pass
 
 
@@ -215,7 +216,6 @@ def _matches_selector(
     base_no_param = nid.split("[", 1)[0]
     if base_no_param in bare_prefixes:
         return True
-    # Support class/module prefixes like `tests/test_a.py::TestCls` matching `::TestCls::test_m[1]`.
     parts = base_no_param.split("::")
     prefix = parts[0]
     for part in parts[1:-1]:
@@ -260,12 +260,12 @@ try:
         enforce_worktree_isolation()
 
     @_pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(item: Any, call: Any):  # type: ignore[no-untyped-def]
+    def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None]:
         outcome = yield
         rep = outcome.get_result()
         if call.excinfo is not None and rep.failed:
             _EXC_BY_KEY[(str(rep.nodeid), str(rep.when))] = _extract_from_excinfo(call.excinfo)
-except Exception:  # noqa: BLE001
+except ImportError:
     pass
 
 

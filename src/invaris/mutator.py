@@ -246,8 +246,6 @@ def _extract_nodeid_from_summary_line(line: str) -> str | None:
         return None
     if not rest:
         return None
-    # Scan with balanced brackets so parametrized IDs containing ` - ` (e.g. `test_x[a - b]`)
-    # are not prematurely split before the ` - <reason>` suffix.
     depth = 0
     end_idx = len(rest)
     i = 0
@@ -293,8 +291,6 @@ def _parse_killing_test_from_output(
             elif token in active_test_files:
                 return token, None
 
-    # Safe fallback: if only a single test file executed, we know the killing test file
-    # deterministically even if pytest output could not be parsed; fall back to Tier-1-only.
     if len(active_test_files) == 1:
         return next(iter(active_test_files)), None
     return None, None
@@ -556,7 +552,6 @@ def _plan_file_mutations(
                 and matches_any_glob(f, contract.integrity.protected_test_globs)
             )
             from_ast_fallback = True
-        # Only skip uncovered lines when impacted tests exist, so untested files still fail.
         uncov = uncovered_by_file.get(ch.path, set()) if impacted_nodes else set()
         muts = generate_mutants(ch.working_content or "", ch.path, changed_l, uncovered_lines=uncov)
         if not muts:
@@ -867,12 +862,9 @@ def run_gate2(
             return None
 
         cur_closure_h, cur_non_test_h = _get_closure_hashes(killer_file, item.change.path)
-        # Tier 1: untouched killing test file + full transitive closure match.
         if cur_closure_h == entry["killing_file_closure_hash"]:
             return ("tier1", killer_file, killer_nodeid)
 
-        # Tier 2: non-test transitive deps match + test module preamble unchanged +
-        # killing test node still exists with identical semantic AST hash.
         stored_preamble = entry["module_preamble_hash"]
         stored_node_hash = entry["killing_nodeid_ast_hash"]
         if (
@@ -1111,7 +1103,6 @@ def run_gate2(
                     )
                     all_records_with_blocking.append((rec, work.blocking))
 
-                    # Store ONLY deterministic `killed` outcomes (never survived/timeout/error).
                     if m_status == "killed" and exec_killer_file:
                         k_closure_h, k_non_test_h = _get_closure_hashes(
                             exec_killer_file, work.file_path

@@ -105,9 +105,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    from invaris.evidence_db import load_repo_stats
+    from invaris.evidence_db import EvidenceQueryError, load_repo_stats
 
-    stats, has_db = load_repo_stats(Path(args.repo))
+    try:
+        stats, has_db = load_repo_stats(Path(args.repo))
+    except EvidenceQueryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if not has_db:
         if args.json:
             print(json.dumps(stats, indent=2))
@@ -145,7 +149,7 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     import time
 
     from invaris.contract import ContractError, load_contract, resolve_repo_python
-    from invaris.evidence_db import DB_REL_PATH, EvidenceDB
+    from invaris.evidence_db import DB_REL_PATH, EvidenceDB, EvidenceDBError
     from invaris.verdict import estimate_tokens
 
     t0 = time.monotonic()
@@ -153,8 +157,12 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     if not (root / DB_REL_PATH).is_file():
         print(f"error: no evidence database at {root / DB_REL_PATH}", file=sys.stderr)
         return 1
-    with EvidenceDB(root) as db:
-        row = db.get_finding(args.run_id, args.finding_id)
+    try:
+        with EvidenceDB(root, read_only=True) as db:
+            row = db.get_finding(args.run_id, args.finding_id)
+    except EvidenceDBError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if row is None:
         print(f"error: finding {args.finding_id} not found in {args.run_id}", file=sys.stderr)
         return 1
@@ -395,7 +403,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="{init,sync,verify,query,repro,stats,guard,mcp}",
     )
 
-    # --- Commands ---
     p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--force", action="store_true", help="overwrite existing .invaris/contract.toml")

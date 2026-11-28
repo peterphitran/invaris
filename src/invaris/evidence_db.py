@@ -3,30 +3,53 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
-import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding, estimate_tokens
+from invaris.coverage_sqlite import (
+    extract_coverage_from_sqlite,
+    extract_impact_mapping_from_sqlite,
+    merge_coverage_into_sqlite,
+)
+from invaris.evidence_query import (
+    VALID_QUERY_TYPES,
+    EvidenceQueryError,
+    execute_query,
+    query_evidence,
+    safe_run_artifact,
+)
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding
+
+__all__ = [
+    "DB_REL_PATH",
+    "RUNS_REL_DIR",
+    "SCHEMA_VERSION",
+    "VALID_QUERY_TYPES",
+    "EvidenceDB",
+    "EvidenceDBError",
+    "EvidenceQueryError",
+    "empty_stats",
+    "extract_coverage_from_sqlite",
+    "extract_impact_mapping_from_sqlite",
+    "load_repo_stats",
+    "merge_coverage_into_sqlite",
+    "query_evidence",
+]
 
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
-VALID_QUERY_TYPES = (
-    "list_runs",
-    "finding_detail",
-    "uncovered_lines",
-    "mutant_diff",
-    "raw_log_slice",
-)
+SCHEMA_VERSION = 3
+_SQLITE_TIMEOUT_S = 10.0
+_SQLITE_BUSY_TIMEOUT_MS = 10_000
+_SQLITE_IN_CHUNK = 500
 
 
-class EvidenceQueryError(ValueError):
-    """Raised on invalid or unsafe read-only evidence queries."""
+class EvidenceDBError(RuntimeError):
+    """Raised when `.invaris/evidence.db` cannot be opened, migrated, or read cleanly."""
 
 
 _SCHEMA = """
@@ -137,6 +160,13 @@ CREATE TABLE IF NOT EXISTS mutant_cache (
 );
 """
 
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_test_impact_covered_file "
+    "ON test_impact_map(covered_file, test_node_id)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_timestamp ON runs(timestamp DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_follow_up_run_id ON follow_up_events(run_id)",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -145,36 +175,92 @@ def _utc_now() -> str:
 class EvidenceDB:
     """SQLite-backed local evidence and edit-loop cache stored under `.invaris/evidence.db`."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, *, read_only: bool = False) -> None:
         self.repo_root = repo_root.resolve()
         self.invaris_dir = self.repo_root / ".invaris"
         self.db_path = self.repo_root / DB_REL_PATH
         self.runs_dir = self.repo_root / RUNS_REL_DIR
+        self.read_only = read_only
+
+        if read_only:
+            try:
+                ro_uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                self._conn = sqlite3.connect(ro_uri, uri=True, timeout=_SQLITE_TIMEOUT_S)
+                self._conn.row_factory = sqlite3.Row
+                self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+                self._conn.execute("PRAGMA query_only=ON")
+                self._conn.execute("PRAGMA temp_store=MEMORY")
+                self._conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            except (OSError, sqlite3.Error) as exc:
+                self._safe_close()
+                raise EvidenceDBError(f"cannot open evidence DB read-only: {exc}") from exc
+            return
+
         self.invaris_dir.mkdir(parents=True, exist_ok=True)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            self._conn = sqlite3.connect(self.db_path, timeout=_SQLITE_TIMEOUT_S)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._migrate_schema()
+        except sqlite3.Error as exc:
+            self._safe_close()
+            raise EvidenceDBError(f"evidence DB error at {self.db_path}: {exc}") from exc
+
+    def _safe_close(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _existing_tables(self) -> set[str]:
+        return {
+            str(r[0])
+            for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+
+    def _has_column(self, table: str, column: str) -> bool:
+        return any(str(r[1]) == column for r in self._conn.execute(f"PRAGMA table_info({table})"))
+
+    def _migrate_schema(self) -> None:
+        ver_row = self._conn.execute("PRAGMA user_version").fetchone()
+        version = int(ver_row[0]) if ver_row is not None else 0
+        if version >= SCHEMA_VERSION:
+            row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='check_cache'"
+            ).fetchone()
+            if row is not None and "coverage_json" in str(row[0]):
+                return
+
         self._conn.executescript(_SCHEMA)
-        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
-        for col, ddl in (
-            ("tests_skipped", "INTEGER NOT NULL DEFAULT 0"),
-            ("raw_output_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
-            ("tool_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("invaris_overhead_ms", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if col not in cols:
-                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
-        if "raw_output_tokens_est" not in cols:
-            self._conn.execute(
-                "UPDATE runs SET raw_output_tokens_est = (raw_bytes_suppressed + 3) / 4 "
-                "WHERE raw_output_tokens_est = 0 AND raw_bytes_suppressed > 0"
-            )
-        cc_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(check_cache)").fetchall()}
-        if "coverage_json" not in cc_cols:
-            self._conn.execute("ALTER TABLE check_cache ADD COLUMN coverage_json TEXT")
-        self._conn.commit()
+        with self._conn:
+            cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            for col, ddl in (
+                ("tests_skipped", "INTEGER NOT NULL DEFAULT 0"),
+                ("raw_output_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+                ("tool_elapsed_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("invaris_overhead_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {ddl}")
+            if "raw_output_tokens_est" not in cols:
+                self._conn.execute(
+                    "UPDATE runs SET raw_output_tokens_est = (raw_bytes_suppressed + 3) / 4 "
+                    "WHERE raw_output_tokens_est = 0 AND raw_bytes_suppressed > 0"
+                )
+            if not self._has_column("check_cache", "coverage_json"):
+                self._conn.execute("ALTER TABLE check_cache ADD COLUMN coverage_json TEXT")
+            for idx_ddl in _INDEXES:
+                self._conn.execute(idx_ddl)
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         self._conn.close()
@@ -254,25 +340,25 @@ class EvidenceDB:
             if coverage is not None
             else None
         )
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO check_cache
-                (check_key, closure_hash, tool_version, status, summary_json, artifact_path,
-                 created_at, coverage_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                check_key,
-                closure_hash,
-                tool_version,
-                status,
-                json.dumps(summary, sort_keys=True),
-                artifact_path,
-                _utc_now(),
-                cov_json,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO check_cache
+                    (check_key, closure_hash, tool_version, status, summary_json, artifact_path,
+                     created_at, coverage_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    check_key,
+                    closure_hash,
+                    tool_version,
+                    status,
+                    json.dumps(summary, sort_keys=True),
+                    artifact_path,
+                    _utc_now(),
+                    cov_json,
+                ),
+            )
 
     def lookup_base_probe_cache(
         self,
@@ -320,24 +406,24 @@ class EvidenceDB:
         """Cache ONLY deterministic base-probe outcomes (`pass`/`fail`), never `inconclusive`."""
         if status not in (CHECK_PASS, CHECK_FAIL):
             return
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO base_probe_cache
-                (base_sha, changed_test_files_hash, target_nodeids_hash,
-                 status, summary_json, artifact_path, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                base_sha,
-                changed_test_files_hash,
-                target_nodeids_hash,
-                status,
-                json.dumps(summary, sort_keys=True),
-                artifact_path,
-                _utc_now(),
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO base_probe_cache
+                    (base_sha, changed_test_files_hash, target_nodeids_hash,
+                     status, summary_json, artifact_path, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    base_sha,
+                    changed_test_files_hash,
+                    target_nodeids_hash,
+                    status,
+                    json.dumps(summary, sort_keys=True),
+                    artifact_path,
+                    _utc_now(),
+                ),
+            )
 
     def lookup_head_static_cache(
         self,
@@ -389,22 +475,22 @@ class EvidenceDB:
         counts: Mapping[tuple[str, str, str], int],
     ) -> None:
         payload = [[k[0], k[1], k[2], int(v)] for k, v in sorted(counts.items()) if int(v) > 0]
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO head_static_cache
-                (base_sha, check_name, tool_version, cmd_hash, counts_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                base_sha,
-                check_name,
-                tool_version,
-                cmd_hash,
-                json.dumps(payload, separators=(",", ":")),
-                _utc_now(),
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO head_static_cache
+                    (base_sha, check_name, tool_version, cmd_hash, counts_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    base_sha,
+                    check_name,
+                    tool_version,
+                    cmd_hash,
+                    json.dumps(payload, separators=(",", ":")),
+                    _utc_now(),
+                ),
+            )
 
     def lookup_mutant_cache(
         self,
@@ -483,31 +569,31 @@ class EvidenceDB:
             and non_test_deps_hash
         ):
             return
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO mutant_cache
-                (prod_rel_path, prod_file_hash, mutant_fingerprint, mutator_version,
-                 pytest_flags_hash, killing_test_file, killing_nodeid,
-                 killing_file_closure_hash, non_test_deps_hash, module_preamble_hash,
-                 killing_nodeid_ast_hash, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                prod_rel_path,
-                prod_file_hash,
-                mutant_fingerprint,
-                mutator_version,
-                pytest_flags_hash,
-                killing_test_file,
-                killing_nodeid,
-                killing_file_closure_hash,
-                non_test_deps_hash,
-                module_preamble_hash,
-                killing_nodeid_ast_hash,
-                _utc_now(),
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO mutant_cache
+                    (prod_rel_path, prod_file_hash, mutant_fingerprint, mutator_version,
+                     pytest_flags_hash, killing_test_file, killing_nodeid,
+                     killing_file_closure_hash, non_test_deps_hash, module_preamble_hash,
+                     killing_nodeid_ast_hash, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    prod_rel_path,
+                    prod_file_hash,
+                    mutant_fingerprint,
+                    mutator_version,
+                    pytest_flags_hash,
+                    killing_test_file,
+                    killing_nodeid,
+                    killing_file_closure_hash,
+                    non_test_deps_hash,
+                    module_preamble_hash,
+                    killing_nodeid_ast_hash,
+                    _utc_now(),
+                ),
+            )
 
     def record_run(
         self,
@@ -526,32 +612,32 @@ class EvidenceDB:
         tool_elapsed_ms: int = 0,
         invaris_overhead_ms: int = 0,
     ) -> None:
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO runs
-                (run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
-                 elapsed_ms, tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
-                 raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                run_id,
-                _utc_now(),
-                base_sha,
-                candidate_hash,
-                verdict,
-                stopped_at_gate,
-                elapsed_ms,
-                tool_elapsed_ms,
-                invaris_overhead_ms,
-                raw_bytes_suppressed,
-                raw_output_tokens_est,
-                returned_tokens_est,
-                cache_hits,
-                tests_skipped,
-            ),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO runs
+                    (run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
+                     elapsed_ms, tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
+                     raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    _utc_now(),
+                    base_sha,
+                    candidate_hash,
+                    verdict,
+                    stopped_at_gate,
+                    elapsed_ms,
+                    tool_elapsed_ms,
+                    invaris_overhead_ms,
+                    raw_bytes_suppressed,
+                    raw_output_tokens_est,
+                    returned_tokens_est,
+                    cache_hits,
+                    tests_skipped,
+                ),
+            )
 
     def record_follow_up(
         self,
@@ -562,15 +648,15 @@ class EvidenceDB:
         returned_tokens_est: int,
         elapsed_ms: int,
     ) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO follow_up_events
-                (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, _utc_now()),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO follow_up_events
+                    (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, tool_name, query_type, returned_tokens_est, elapsed_ms, _utc_now()),
+            )
 
     def record_findings(
         self,
@@ -579,33 +665,35 @@ class EvidenceDB:
     ) -> None:
         if not findings:
             return
-        self._conn.executemany(
-            """
-            INSERT OR REPLACE INTO findings
-                (finding_id, run_id, gate, kind, attribution, file_path, line_no,
-                 root_cause_hash, summary, repro_cmd, details_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    f.id,
-                    run_id,
-                    f.gate,
-                    f.kind,
-                    f.attribution,
-                    f.file_path,
-                    f.line_no,
-                    f.root_cause_hash,
-                    f.summary,
-                    f.reproducer,
-                    details_path,
-                )
-                for f, details_path in findings
-            ],
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO findings
+                    (finding_id, run_id, gate, kind, attribution, file_path, line_no,
+                     root_cause_hash, summary, repro_cmd, details_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        f.id,
+                        run_id,
+                        f.gate,
+                        f.kind,
+                        f.attribution,
+                        f.file_path,
+                        f.line_no,
+                        f.root_cause_hash,
+                        f.summary,
+                        f.reproducer,
+                        details_path,
+                    )
+                    for f, details_path in findings
+                ],
+            )
 
     def get_finding(self, run_id: str, finding_id: str) -> dict | None:
+        if self.read_only and "findings" not in self._existing_tables():
+            return None
         row = self._conn.execute(
             """
             SELECT finding_id, run_id, gate, kind, attribution, file_path, line_no,
@@ -617,9 +705,9 @@ class EvidenceDB:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    # --- test_impact_map helpers (Gate 1) ---
-
     def has_impact_map(self) -> bool:
+        if self.read_only and "test_impact_map" not in self._existing_tables():
+            return False
         row = self._conn.execute("SELECT 1 FROM test_impact_map LIMIT 1").fetchone()
         return row is not None
 
@@ -631,13 +719,18 @@ class EvidenceDB:
         """Replace coverage rows for each executed `test_node_id` in `mapping`."""
         if not mapping:
             return
-        for node_id, files_dict in mapping.items():
-            self._conn.execute(
-                "DELETE FROM test_impact_map WHERE test_node_id = ?",
-                (node_id,),
-            )
+        with self._conn:
+            node_ids = list(mapping.keys())
+            for i in range(0, len(node_ids), _SQLITE_IN_CHUNK):
+                chunk = node_ids[i : i + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM test_impact_map WHERE test_node_id IN ({placeholders})",
+                    chunk,
+                )
             rows = [
                 (node_id, fpath, json.dumps(sorted(set(lines))), sha)
+                for node_id, files_dict in mapping.items()
                 for fpath, lines in files_dict.items()
                 if lines
             ]
@@ -650,103 +743,162 @@ class EvidenceDB:
                     """,
                     rows,
                 )
-        self._conn.commit()
 
     def prune_impact_map(self, valid_node_ids: set[str]) -> None:
         existing = {
-            r[0]
+            str(r[0])
             for r in self._conn.execute(
                 "SELECT DISTINCT test_node_id FROM test_impact_map"
             ).fetchall()
         }
-        stale = existing - valid_node_ids
-        if stale:
-            self._conn.executemany(
-                "DELETE FROM test_impact_map WHERE test_node_id = ?",
-                [(nid,) for nid in stale],
-            )
-            self._conn.commit()
+        stale = sorted(existing - valid_node_ids)
+        if not stale:
+            return
+        with self._conn:
+            for i in range(0, len(stale), _SQLITE_IN_CHUNK):
+                chunk = stale[i : i + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM test_impact_map WHERE test_node_id IN ({placeholders})",
+                    chunk,
+                )
 
     def tests_impacted_by_files(self, rel_files: Sequence[str]) -> set[str]:
         files = sorted(set(rel_files))
         if not files:
             return set()
-        placeholders = ",".join("?" for _ in files)
-        query = (
-            "SELECT DISTINCT test_node_id FROM test_impact_map "
-            f"WHERE covered_file IN ({placeholders})"
-        )
-        rows = self._conn.execute(query, files).fetchall()
-        return {str(r[0]) for r in rows}
+        if self.read_only and "test_impact_map" not in self._existing_tables():
+            return set()
+        impacted: set[str] = set()
+        for i in range(0, len(files), _SQLITE_IN_CHUNK):
+            chunk = files[i : i + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                "SELECT DISTINCT test_node_id FROM test_impact_map "
+                f"WHERE covered_file IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            impacted.update(str(r[0]) for r in rows)
+        return impacted
 
     def covered_files_for_test_file(self, test_file: str) -> set[str]:
         """Return all source files historically covered by any test node inside `test_file`."""
-        prefix = f"{test_file}::%"
+        if self.read_only and "test_impact_map" not in self._existing_tables():
+            return set()
+        lo = f"{test_file}::"
+        hi = f"{test_file}:;"
         rows = self._conn.execute(
             """
             SELECT DISTINCT covered_file
             FROM test_impact_map
-            WHERE test_node_id = ? OR test_node_id LIKE ?
+            WHERE test_node_id = ? OR (test_node_id >= ? AND test_node_id < ?)
             """,
-            (test_file, prefix),
+            (test_file, lo, hi),
         ).fetchall()
         return {str(r[0]) for r in rows}
 
     def get_stats(self) -> dict:
+        tables = self._existing_tables()
+        if "runs" not in tables:
+            return empty_stats(self.db_path)
+
+        run_cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+        raw_tok_expr = (
+            "COALESCE(SUM(raw_output_tokens_est), 0)"
+            if "raw_output_tokens_est" in run_cols
+            else "COALESCE(SUM((raw_bytes_suppressed + 3) / 4), 0)"
+        )
+        tool_el_expr = "COALESCE(SUM(tool_elapsed_ms), 0)" if "tool_elapsed_ms" in run_cols else "0"
+        ov_el_expr = (
+            "COALESCE(SUM(invaris_overhead_ms), 0)" if "invaris_overhead_ms" in run_cols else "0"
+        )
+        skip_expr = "COALESCE(SUM(tests_skipped), 0)" if "tests_skipped" in run_cols else "0"
+
         agg = self._conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_runs,
                 COALESCE(SUM(raw_bytes_suppressed), 0) AS total_raw_bytes_suppressed,
-                COALESCE(SUM(raw_output_tokens_est), 0) AS total_raw_output_tokens_est,
+                {raw_tok_expr} AS total_raw_output_tokens_est,
                 COALESCE(SUM(returned_tokens_est), 0) AS total_returned_tokens_est,
                 COALESCE(SUM(cache_hits), 0) AS total_cache_hits,
-                COALESCE(SUM(tests_skipped), 0) AS total_tests_skipped,
+                {skip_expr} AS total_tests_skipped,
                 COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms,
-                COALESCE(SUM(tool_elapsed_ms), 0) AS total_tool_elapsed_ms,
-                COALESCE(SUM(invaris_overhead_ms), 0) AS total_invaris_overhead_ms
+                {tool_el_expr} AS total_tool_elapsed_ms,
+                {ov_el_expr} AS total_invaris_overhead_ms
             FROM runs
             """
         ).fetchone()
-        fu = self._conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total_calls,
-                COALESCE(SUM(returned_tokens_est), 0) AS total_tokens,
-                COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms
-            FROM follow_up_events
-            """
-        ).fetchone()
+        if "follow_up_events" in tables:
+            fu = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_calls,
+                    COALESCE(SUM(returned_tokens_est), 0) AS total_tokens,
+                    COALESCE(SUM(elapsed_ms), 0) AS total_elapsed_ms
+                FROM follow_up_events
+                """
+            ).fetchone()
+            fu_calls = int(fu["total_calls"])
+            fu_tokens = int(fu["total_tokens"])
+        else:
+            fu_calls = 0
+            fu_tokens = 0
         verdicts = {
             row["verdict"]: row["cnt"]
             for row in self._conn.execute(
                 "SELECT verdict, COUNT(*) AS cnt FROM runs GROUP BY verdict"
             )
         }
-        by_gate = {
-            str(row["gate"]): row["cnt"]
-            for row in self._conn.execute(
-                "SELECT gate, COUNT(*) AS cnt FROM findings GROUP BY gate"
-            )
-        }
-        by_kind = {
-            row["kind"]: row["cnt"]
-            for row in self._conn.execute(
-                "SELECT kind, COUNT(*) AS cnt FROM findings GROUP BY kind"
-            )
-        }
+        if "findings" in tables:
+            by_gate = {
+                str(row["gate"]): row["cnt"]
+                for row in self._conn.execute(
+                    "SELECT gate, COUNT(*) AS cnt FROM findings GROUP BY gate"
+                )
+            }
+            by_kind = {
+                row["kind"]: row["cnt"]
+                for row in self._conn.execute(
+                    "SELECT kind, COUNT(*) AS cnt FROM findings GROUP BY kind"
+                )
+            }
+        else:
+            by_gate = {}
+            by_kind = {}
+        cache_terms = [
+            f"(SELECT COUNT(*) FROM {tbl})"
+            for tbl in ("check_cache", "base_probe_cache", "mutant_cache")
+            if tbl in tables
+        ]
         cache_entries = (
-            self._conn.execute("SELECT COUNT(*) AS cnt FROM check_cache").fetchone()["cnt"]
-            + self._conn.execute("SELECT COUNT(*) AS cnt FROM base_probe_cache").fetchone()["cnt"]
-            + self._conn.execute("SELECT COUNT(*) AS cnt FROM mutant_cache").fetchone()["cnt"]
+            int(self._conn.execute(f"SELECT {' + '.join(cache_terms)}").fetchone()[0])
+            if cache_terms
+            else 0
         )
+        recent_cols = [
+            "run_id",
+            "timestamp",
+            "verdict",
+            "stopped_at_gate",
+            "elapsed_ms",
+            "tool_elapsed_ms" if "tool_elapsed_ms" in run_cols else "0 AS tool_elapsed_ms",
+            "invaris_overhead_ms"
+            if "invaris_overhead_ms" in run_cols
+            else "0 AS invaris_overhead_ms",
+            "raw_bytes_suppressed",
+            "raw_output_tokens_est"
+            if "raw_output_tokens_est" in run_cols
+            else "(raw_bytes_suppressed + 3) / 4 AS raw_output_tokens_est",
+            "returned_tokens_est",
+            "cache_hits",
+            "tests_skipped" if "tests_skipped" in run_cols else "0 AS tests_skipped",
+        ]
         recent = [
             dict(r)
             for r in self._conn.execute(
-                """
-                SELECT run_id, timestamp, verdict, stopped_at_gate, elapsed_ms,
-                       tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
-                       raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped
+                f"""
+                SELECT {", ".join(recent_cols)}
                 FROM runs
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT 5
@@ -760,8 +912,6 @@ class EvidenceDB:
         total_elapsed = int(agg["total_elapsed_ms"])
         tool_elapsed = int(agg["total_tool_elapsed_ms"])
         overhead_elapsed = int(agg["total_invaris_overhead_ms"])
-        fu_calls = int(fu["total_calls"])
-        fu_tokens = int(fu["total_tokens"])
         failed_runs = int(verdicts.get("FAIL", 0))
         net_returned = returned_tokens + fu_tokens
         comp_ratio = round(raw_tokens / net_returned, 2) if net_returned > 0 else 0.0
@@ -769,7 +919,7 @@ class EvidenceDB:
             "db_path": str(self.db_path),
             "total_runs": total_runs,
             "verdicts": verdicts,
-            "cache_entries": int(cache_entries),
+            "cache_entries": cache_entries,
             "total_cache_hits": int(agg["total_cache_hits"]),
             "tests_skipped_by_impact_or_cache": int(agg["total_tests_skipped"]),
             "total_raw_bytes_suppressed": raw_bytes,
@@ -791,18 +941,8 @@ class EvidenceDB:
             "recent_runs": recent,
         }
 
-    # --- Bounded read-only Code-Mode `query_evidence` operations ---
-
     def _safe_run_artifact(self, run_id: str, artifact: str) -> Path:
-        if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
-            raise EvidenceQueryError(f"invalid run_id {run_id!r}")
-        if not artifact or "/" in artifact or "\\" in artifact or ".." in artifact:
-            raise EvidenceQueryError(f"invalid artifact name {artifact!r}")
-        base = (self.runs_dir / run_id).resolve()
-        target = (base / artifact).resolve()
-        if not target.is_relative_to(base):
-            raise EvidenceQueryError("artifact path escapes run directory")
-        return target
+        return safe_run_artifact(self.runs_dir, run_id, artifact)
 
     def query(
         self,
@@ -819,411 +959,20 @@ class EvidenceDB:
         limit: int = 10,
         max_chars: int = 2000,
     ) -> dict:
-        if query_type not in VALID_QUERY_TYPES:
-            raise EvidenceQueryError(
-                f"unknown query_type {query_type!r}; expected one of {VALID_QUERY_TYPES}"
-            )
-        capped_chars = max(100, min(int(max_chars), 8000))
-
-        if query_type == "list_runs":
-            lim = max(1, min(int(limit), 50))
-            rows = [
-                dict(r)
-                for r in self._conn.execute(
-                    """
-                    SELECT run_id, timestamp, base_sha, verdict, stopped_at_gate, elapsed_ms,
-                           raw_bytes_suppressed, returned_tokens_est, cache_hits, tests_skipped
-                    FROM runs
-                    ORDER BY timestamp DESC, rowid DESC
-                    LIMIT ?
-                    """,
-                    (lim,),
-                )
-            ]
-            return {"query_type": query_type, "count": len(rows), "runs": rows}
-
-        if not run_id:
-            raise EvidenceQueryError(f"query_type {query_type!r} requires `run_id`")
-
-        if query_type == "finding_detail":
-            if not finding_id:
-                raise EvidenceQueryError("finding_detail requires `finding_id`")
-            row = self.get_finding(run_id, finding_id)
-            if row is None:
-                raise EvidenceQueryError(f"finding {finding_id!r} not found in run {run_id!r}")
-            details_text = ""
-            extra: dict = {}
-            dpath = self.repo_root / row["details_path"] if row["details_path"] else None
-            if dpath is not None and dpath.is_file():
-                raw = dpath.read_text(encoding="utf-8", errors="replace")
-                if dpath.suffix == ".json":
-                    try:
-                        parsed = json.loads(raw)
-                        if isinstance(parsed, list):
-                            for rec in parsed:
-                                if isinstance(rec, dict) and (
-                                    rec.get("root_cause_hash") == row["root_cause_hash"]
-                                    or rec.get("finding_id") == finding_id
-                                ):
-                                    extra = {}
-                                    for k, v in rec.items():
-                                        if k in ("longrepr_sample", "unified_diff"):
-                                            continue
-                                        if isinstance(v, list) and len(v) > 10:
-                                            extra[k] = v[:10]
-                                            extra[f"{k}_total"] = len(v)
-                                        else:
-                                            extra[k] = v
-                                    details_text = str(
-                                        rec.get("longrepr_sample")
-                                        or rec.get("unified_diff")
-                                        or json.dumps(rec, indent=2)
-                                    )
-                                    break
-                    except json.JSONDecodeError:
-                        details_text = raw
-                if not details_text:
-                    details_text = raw
-            truncated = len(details_text) > capped_chars
-            return {
-                "query_type": query_type,
-                "finding": row,
-                "metadata": extra,
-                "details": details_text[:capped_chars],
-                "truncated": truncated,
-            }
-
-        if query_type == "uncovered_lines":
-            dc_path = self._safe_run_artifact(run_id, "gate1.diff_coverage.json")
-            if not dc_path.is_file():
-                return {
-                    "query_type": query_type,
-                    "run_id": run_id,
-                    "files": [],
-                    "note": "no diff coverage artifact recorded for this run",
-                }
-            records = json.loads(dc_path.read_text(encoding="utf-8"))
-            if file_path:
-                norm = file_path.replace("\\", "/").lstrip("./")
-                records = [r for r in records if r.get("file") == norm]
-            return {"query_type": query_type, "run_id": run_id, "files": records}
-
-        if query_type == "mutant_diff":
-            mpath = self._safe_run_artifact(run_id, "gate2.mutants.json")
-            if not mpath.is_file():
-                raise EvidenceQueryError(f"no Gate 2 mutant artifact for run {run_id!r}")
-            records = json.loads(mpath.read_text(encoding="utf-8"))
-            rc_hash = None
-            if finding_id:
-                row = self.get_finding(run_id, finding_id)
-                if row is None:
-                    raise EvidenceQueryError(f"finding {finding_id!r} not found in run {run_id!r}")
-                rc_hash = row["root_cause_hash"]
-            matched = None
-            for rec in records:
-                if mutant_id and rec.get("mutant_id") == mutant_id:
-                    matched = rec
-                    break
-                if finding_id and (
-                    rec.get("finding_id") == finding_id
-                    or (rc_hash and rec.get("root_cause_hash") == rc_hash)
-                ):
-                    matched = rec
-                    break
-            if matched is None:
-                raise EvidenceQueryError(
-                    f"no matching mutant for finding_id={finding_id!r}, mutant_id={mutant_id!r}"
-                )
-            diff_text = str(matched.get("unified_diff") or "")
-            raw_impacted = list(matched.get("impacted_tests") or [])
-            return {
-                "query_type": query_type,
-                "run_id": run_id,
-                "finding_id": finding_id or matched.get("finding_id", ""),
-                "mutant_id": matched.get("mutant_id", ""),
-                "file_path": matched.get("file_path", ""),
-                "line_no": matched.get("line_no"),
-                "operator": matched.get("operator", ""),
-                "status": matched.get("status", ""),
-                "original_snippet": matched.get("original_snippet", ""),
-                "mutated_snippet": matched.get("mutated_snippet", ""),
-                "impacted_tests_total": len(raw_impacted),
-                "impacted_tests": raw_impacted[:10],
-                "unified_diff": diff_text[:capped_chars],
-                "truncated": len(diff_text) > capped_chars,
-            }
-
-        # query_type == "raw_log_slice"
-        if not artifact:
-            raise EvidenceQueryError("raw_log_slice requires `artifact` (e.g. 'gate1.pytest.log')")
-        art_path = self._safe_run_artifact(run_id, artifact)
-        if not art_path.is_file():
-            avail = (
-                sorted(p.name for p in (self.runs_dir / run_id).iterdir() if p.is_file())
-                if (self.runs_dir / run_id).is_dir()
-                else []
-            )
-            raise EvidenceQueryError(
-                f"artifact {artifact!r} not found in {run_id!r}; available: {avail}"
-            )
-        all_lines = art_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        total_lines = len(all_lines)
-        if pattern:
-            try:
-                rx = re.compile(pattern)
-            except re.error as exc:
-                raise EvidenceQueryError(f"invalid regex pattern: {exc}") from exc
-            selected = [
-                f"{idx}: {ln}" for idx, ln in enumerate(all_lines, start=1) if rx.search(ln)
-            ][:200]
-        else:
-            s = max(1, int(start_line))
-            e = min(total_lines, max(s, min(int(end_line), s + 199)))
-            selected = [f"{idx}: {all_lines[idx - 1]}" for idx in range(s, e + 1)]
-        joined = "\n".join(selected)
-        truncated = len(joined) > capped_chars
-        return {
-            "query_type": query_type,
-            "run_id": run_id,
-            "artifact": artifact,
-            "total_lines": total_lines,
-            "returned_lines": len(selected),
-            "content": joined[:capped_chars],
-            "truncated": truncated,
-        }
-
-
-def _norm_rel_path(raw_path: str, root: Path) -> str:
-    p = Path(raw_path)
-    try:
-        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-        return resolved.relative_to(root).as_posix()
-    except (OSError, ValueError):
-        return raw_path.replace("\\", "/").lstrip("./")
-
-
-def _decode_numbits(numbits: bytes) -> list[int]:
-    lines: list[int] = []
-    for byte_idx, byte_val in enumerate(numbits):
-        if byte_val:
-            base_ln = byte_idx * 8
-            for bit in range(8):
-                if byte_val & (1 << bit):
-                    lines.append(base_ln + bit)
-    return lines
-
-
-def _encode_numbits(lines: Iterable[int]) -> bytes:
-    pos = [int(ln) for ln in lines if int(ln) > 0]
-    if not pos:
-        return b""
-    buf = bytearray(max(pos) // 8 + 1)
-    for ln in pos:
-        buf[ln // 8] |= 1 << (ln % 8)
-    return bytes(buf)
-
-
-def extract_coverage_from_sqlite(
-    cov_data_file: Path,
-    repo_root: Path,
-) -> tuple[
-    dict[str, dict[str, list[int]]],
-    dict[str, dict[str, dict[str, list[Any]]]],
-    dict[str, dict[str, list[Any]]],
-    bool,
-]:
-    """Read impact map, per-test-file coverage, and import-time coverage from `.coverage` SQLite.
-
-    Returns `(impact_map, test_file_cov, import_cov, ok)`:
-    - `impact_map`: `{test_node_id: {rel_file: [lines...]}}` (non-empty test contexts only)
-    - `test_file_cov`: `{test_file: {rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}}`
-    - `import_cov`: `{rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}` (context `""`)
-    - `ok`: `True` when `cov_data_file` was a readable coverage SQLite DB.
-    """
-    if not cov_data_file.is_file():
-        return {}, {}, {}, False
-    root = repo_root.resolve()
-
-    impact_lines: dict[str, dict[str, set[int]]] = {}
-    tf_lines: dict[str, dict[str, set[int]]] = {}
-    tf_arcs: dict[str, dict[str, set[tuple[int, int]]]] = {}
-    import_lines: dict[str, set[int]] = {}
-    import_arcs: dict[str, set[tuple[int, int]]] = {}
-
-    conn = sqlite3.connect(str(cov_data_file))
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "context" not in tables or "file" not in tables:
-            return {}, {}, {}, False
-        contexts = {
-            int(cid): str(ctx) for cid, ctx in conn.execute("SELECT id, context FROM context")
-        }
-        files = {
-            int(fid): _norm_rel_path(str(fpath), root)
-            for fid, fpath in conn.execute("SELECT id, path FROM file")
-        }
-        saw_arc = False
-        if "arc" in tables:
-            for fid, cid, fromno, tono in conn.execute(
-                "SELECT file_id, context_id, fromno, tono FROM arc"
-            ):
-                saw_arc = True
-                ctx = contexts.get(cid)
-                rel = files.get(fid)
-                if ctx is None or not rel or ctx == "__invaris_cached__":
-                    continue
-                pair = (int(fromno), int(tono))
-                if ctx == "":
-                    import_arcs.setdefault(rel, set()).add(pair)
-                    if pair[0] > 0:
-                        import_lines.setdefault(rel, set()).add(pair[0])
-                    if pair[1] > 0:
-                        import_lines.setdefault(rel, set()).add(pair[1])
-                else:
-                    tfile = ctx.split("::", 1)[0].replace("\\", "/").lstrip("./")
-                    tf_arcs.setdefault(tfile, {}).setdefault(rel, set()).add(pair)
-                    imp_s = impact_lines.setdefault(ctx, {}).setdefault(rel, set())
-                    tf_s = tf_lines.setdefault(tfile, {}).setdefault(rel, set())
-                    if pair[0] > 0:
-                        imp_s.add(pair[0])
-                        tf_s.add(pair[0])
-                    if pair[1] > 0:
-                        imp_s.add(pair[1])
-                        tf_s.add(pair[1])
-        if not saw_arc and "line_bits" in tables:
-            for fid, cid, numbits in conn.execute(
-                "SELECT file_id, context_id, numbits FROM line_bits"
-            ):
-                ctx = contexts.get(cid)
-                rel = files.get(fid)
-                if ctx is None or not rel or not numbits or ctx == "__invaris_cached__":
-                    continue
-                decoded = _decode_numbits(bytes(numbits))
-                if not decoded:
-                    continue
-                if ctx == "":
-                    import_lines.setdefault(rel, set()).update(decoded)
-                else:
-                    tfile = ctx.split("::", 1)[0].replace("\\", "/").lstrip("./")
-                    impact_lines.setdefault(ctx, {}).setdefault(rel, set()).update(decoded)
-                    tf_lines.setdefault(tfile, {}).setdefault(rel, set()).update(decoded)
-    except sqlite3.Error:
-        return {}, {}, {}, False
-    finally:
-        conn.close()
-
-    impact_out = {
-        ctx: {rel: sorted(lines) for rel, lines in fdict.items() if lines}
-        for ctx, fdict in impact_lines.items()
-    }
-    test_file_out: dict[str, dict[str, dict[str, list[Any]]]] = {}
-    for tfile in sorted(set(tf_lines) | set(tf_arcs)):
-        per_file: dict[str, dict[str, list[Any]]] = {}
-        l_map = tf_lines.get(tfile, {})
-        a_map = tf_arcs.get(tfile, {})
-        for rel in sorted(set(l_map) | set(a_map)):
-            ls = sorted(l_map.get(rel, ()))
-            arcs_sorted = [[a, b] for a, b in sorted(a_map.get(rel, ()))]
-            if ls or arcs_sorted:
-                per_file[rel] = {"lines": ls, "arcs": arcs_sorted}
-        if per_file:
-            test_file_out[tfile] = per_file
-
-    import_out: dict[str, dict[str, list[Any]]] = {}
-    for rel in sorted(set(import_lines) | set(import_arcs)):
-        ls = sorted(import_lines.get(rel, ()))
-        arcs_sorted = [[a, b] for a, b in sorted(import_arcs.get(rel, ()))]
-        if ls or arcs_sorted:
-            import_out[rel] = {"lines": ls, "arcs": arcs_sorted}
-
-    return impact_out, test_file_out, import_out, True
-
-
-def extract_impact_mapping_from_sqlite(
-    cov_data_file: Path,
-    repo_root: Path,
-) -> dict[str, dict[str, list[int]]]:
-    """Read `{test_node_id: {rel_file: [lines...]}}` directly from coverage.py's SQLite DB."""
-    impact_map, _tf_cov, _imp_cov, _ok = extract_coverage_from_sqlite(cov_data_file, repo_root)
-    return impact_map
-
-
-def merge_coverage_into_sqlite(
-    cov_data_file: Path,
-    repo_root: Path,
-    merged_files: Mapping[str, Mapping[str, Sequence[Any]]],
-    *,
-    context_name: str = "__invaris_cached__",
-) -> bool:
-    """Merge cached `(lines, arcs)` payloads into an existing `.coverage` SQLite DB."""
-    if not cov_data_file.is_file() or not merged_files:
-        return False
-    root = repo_root.resolve()
-    conn = sqlite3.connect(str(cov_data_file))
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "file" not in tables or "context" not in tables:
-            return False
-        has_arcs = "arc" in tables
-        if "meta" in tables:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'has_arcs'").fetchone()
-            if row is not None:
-                has_arcs = str(row[0]) not in ("0", "false", "False", "")
-
-        existing_files: dict[str, int] = {
-            _norm_rel_path(str(fpath), root): int(fid)
-            for fid, fpath in conn.execute("SELECT id, path FROM file").fetchall()
-        }
-        conn.execute("INSERT OR IGNORE INTO context (context) VALUES (?)", (context_name,))
-        ctx_row = conn.execute(
-            "SELECT id FROM context WHERE context = ?", (context_name,)
-        ).fetchone()
-        if ctx_row is None:
-            return False
-        ctx_id = int(ctx_row[0])
-
-        for rel, fcov in merged_files.items():
-            abs_path = (root / rel).resolve()
-            if not abs_path.is_file():
-                continue
-            fid = existing_files.get(rel)
-            if fid is None:
-                abs_str = str(abs_path)
-                conn.execute("INSERT OR IGNORE INTO file (path) VALUES (?)", (abs_str,))
-                frow = conn.execute("SELECT id FROM file WHERE path = ?", (abs_str,)).fetchone()
-                if frow is None:
-                    continue
-                fid = int(frow[0])
-                existing_files[rel] = fid
-
-            arcs = fcov.get("arcs") or ()
-            lines = fcov.get("lines") or ()
-            if has_arcs and "arc" in tables:
-                if arcs:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO arc (file_id, context_id, fromno, tono) "
-                        "VALUES (?, ?, ?, ?)",
-                        [(fid, ctx_id, int(pair[0]), int(pair[1])) for pair in arcs],
-                    )
-            elif "line_bits" in tables and lines:
-                existing_bits = conn.execute(
-                    "SELECT numbits FROM line_bits WHERE file_id = ? AND context_id = ?",
-                    (fid, ctx_id),
-                ).fetchone()
-                merged_lines = {int(ln) for ln in lines if int(ln) > 0}
-                if existing_bits is not None and existing_bits[0]:
-                    merged_lines.update(_decode_numbits(bytes(existing_bits[0])))
-                conn.execute(
-                    "INSERT OR REPLACE INTO line_bits (file_id, context_id, numbits) "
-                    "VALUES (?, ?, ?)",
-                    (fid, ctx_id, _encode_numbits(merged_lines)),
-                )
-        conn.commit()
-        return True
-    except sqlite3.Error:
-        return False
-    finally:
-        conn.close()
+        return execute_query(
+            self,
+            query_type,
+            run_id=run_id,
+            finding_id=finding_id,
+            mutant_id=mutant_id,
+            file_path=file_path,
+            artifact=artifact,
+            start_line=start_line,
+            end_line=end_line,
+            pattern=pattern,
+            limit=limit,
+            max_chars=max_chars,
+        )
 
 
 def empty_stats(db_path: Path) -> dict:
@@ -1254,38 +1003,15 @@ def empty_stats(db_path: Path) -> dict:
 
 
 def load_repo_stats(repo_root: Path) -> tuple[dict, bool]:
-    """Load ROI stats for `repo_root`, returning `(stats, has_db)` without creating a DB."""
+    """Load ROI stats for `repo_root`, returning `(stats, has_db)` without writing to disk."""
     root = repo_root.resolve()
     db_path = root / DB_REL_PATH
     if not db_path.is_file():
         return empty_stats(db_path), False
-    with EvidenceDB(root) as db:
-        return db.get_stats(), True
-
-
-def query_evidence(
-    repo_root: Path,
-    query_type: str,
-    *,
-    tool_name: str = "query_evidence",
-    **kwargs: object,
-) -> dict:
-    """Read-only entrypoint for CLI (`invaris query`) and MCP (`query_evidence`), with logging."""
-    root = repo_root.resolve()
-    if not (root / DB_REL_PATH).is_file():
-        if query_type == "list_runs":
-            return {"query_type": "list_runs", "count": 0, "runs": []}
-        raise EvidenceQueryError(f"no evidence database at {root / DB_REL_PATH}")
-    t0 = time.monotonic()
-    with EvidenceDB(root) as db:
-        result = db.query(query_type, **kwargs)  # type: ignore[arg-type]
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        toks = estimate_tokens(json.dumps(result, separators=(",", ":")))
-        db.record_follow_up(
-            run_id=str(kwargs.get("run_id") or ""),
-            tool_name=tool_name,
-            query_type=query_type,
-            returned_tokens_est=toks,
-            elapsed_ms=elapsed_ms,
-        )
-        return result
+    try:
+        with EvidenceDB(root, read_only=True) as db:
+            if "runs" not in db._existing_tables():
+                return empty_stats(db_path), False
+            return db.get_stats(), True
+    except EvidenceDBError as exc:
+        raise EvidenceQueryError(str(exc)) from exc

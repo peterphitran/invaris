@@ -258,7 +258,10 @@ def _call_get_roi_stats(args: dict[str, Any]) -> dict[str, Any]:
     repo_root = args.get("repo_root")
     if not isinstance(repo_root, str) or not repo_root.strip():
         return _tool_err("get_roi_stats requires non-empty string `repo_root`")
-    stats, _has_db = load_repo_stats(Path(repo_root))
+    try:
+        stats, _has_db = load_repo_stats(Path(repo_root))
+    except EvidenceQueryError as exc:
+        return _tool_err(str(exc))
     return _tool_ok(stats)
 
 
@@ -279,7 +282,6 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "notifications/initialized":
         return None
     if not has_id:
-        # Other notifications require no response.
         return None
 
     if method == "initialize":
@@ -313,7 +315,7 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             if name == "get_roi_stats":
                 return _rpc_result(req_id, _call_get_roi_stats(arguments))
             return _rpc_error(req_id, -32602, f"Unknown tool: {name!r}")
-        except Exception as exc:  # noqa: BLE001 - never crash the stdio loop
+        except Exception as exc:  # noqa: BLE001
             print(f"invaris mcp tool error ({name}): {exc}", file=sys.stderr, flush=True)
             return _rpc_result(req_id, _tool_err(f"internal tool error: {exc}"))
 

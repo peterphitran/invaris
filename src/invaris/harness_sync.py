@@ -60,11 +60,6 @@ def resolve_targets(repo_root: Path, requested: Sequence[str] | None = None) -> 
     return targets
 
 
-# ---------------------------------------------------------------------------
-# Renderers
-# ---------------------------------------------------------------------------
-
-
 def render_git_hook() -> str:
     py = sys.executable
     return (
@@ -187,11 +182,6 @@ def render_cursor_rule(contract: Contract) -> str:
         "lacks detail needed to act, not reflexively on every failure.\n"
         f"Never modify protected paths ({protected}) or weaken/skip tests.\n"
     )
-
-
-# ---------------------------------------------------------------------------
-# Sync & Drift Check
-# ---------------------------------------------------------------------------
 
 
 def sync_harnesses(
@@ -323,11 +313,6 @@ def sync_harnesses(
     }
 
 
-# ---------------------------------------------------------------------------
-# Claude PreToolUse Guard (`invaris guard --hook claude-pre-tool-use`)
-# ---------------------------------------------------------------------------
-
-
 def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
     p = Path(raw_path)
     root = repo_root.resolve()
@@ -341,7 +326,6 @@ def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
 def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
     if not _MUTATING_BASH_RE.search(command):
         return None
-    # Inspect path-like tokens in the shell command against protected_paths globs.
     for tok in re.findall(r"""[^\s'"`;&|><()]+""", command):
         cleaned = tok.lstrip("./")
         if matches_any_glob(cleaned, protected_globs):

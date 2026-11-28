@@ -30,7 +30,7 @@ from invaris.pytest_targets import (
     build_pytest_env,
     build_pytest_target_plan,
 )
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, Attribution, CheckOutcome
 
 if TYPE_CHECKING:
     from invaris.evidence_db import EvidenceDB
@@ -52,7 +52,7 @@ class PytestExitCode(IntEnum):
 
 @dataclass
 class BaselineAttributionResult:
-    attributions: dict[str, str]
+    attributions: dict[str, Attribution]
     elapsed_ms: int
     tool_elapsed_ms: int = 0
     worktree_error: str = ""
@@ -290,7 +290,7 @@ def attribute_failures(
             worktree_error="no base_sha available for HEAD baseline attribution",
         )
 
-    attributions: dict[str, str] = {}
+    attributions: dict[str, Attribution] = {}
     raw_logs: list[str] = []
     tool_ms = 0
 

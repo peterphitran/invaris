@@ -22,6 +22,7 @@ from invaris.verdict import (
     CHECK_INCONCLUSIVE,
     CHECK_PASS,
     CheckOutcome,
+    CheckStatus,
     Finding,
     estimate_tokens,
     format_tautological_gap,
@@ -868,7 +869,7 @@ def run_gate1_base_probe(
         g1_result.raw_tokens_est += probe_res.raw_tokens_est
 
     def _append_outcome(
-        status: str,
+        status: CheckStatus,
         *,
         decisive: bool,
         findings: list[Finding] | None = None,

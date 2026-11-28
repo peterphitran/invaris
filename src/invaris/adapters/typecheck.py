@@ -178,7 +178,6 @@ def run_typecheck(
             else parse_pyright_json(res.stdout, repo_root)
         )
         if findings is None and not is_mypy:
-            # Fallback in case a custom wrapper emits mypy-style output
             findings = parse_mypy_output(res.stdout, repo_root)
         if findings:
             return CheckOutcome(

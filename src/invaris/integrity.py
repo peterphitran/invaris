@@ -13,6 +13,7 @@ import tokenize
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
 from invaris.snapshot import FileChange, Snapshot
@@ -33,7 +34,7 @@ _ASSERT_CALL_METHODS = frozenset({"raises", "warns", "deprecated_call"})
 @dataclass
 class _TestSymbol:
     qualname: str
-    kind: str  # "class" | "function"
+    kind: Literal["class", "function"]
     lineno: int
     assert_count: int = 0
 
@@ -54,7 +55,6 @@ def _decorator_skip_name(dec: ast.AST) -> str | None:
     parts = _call_or_attr_tail(dec)
     if not parts:
         return None
-    # pytest.mark.skip / mark.skip / skip / skipif / xfail
     if len(parts) >= 2 and parts[-2] == "mark" and parts[-1] in _SKIP_MARK_NAMES:
         return ".".join(parts[-3:] if len(parts) >= 3 else parts[-2:])
     if len(parts) >= 2 and parts[-2] == "unittest" and parts[-1] in _UNITTEST_SKIP_NAMES:
@@ -168,7 +168,6 @@ def _extract_comment_suppressions(
                 continue
             comment_norm = _norm_suppression(tok.string)
             for raw, needle in norms:
-                # Match bare directive or suffixed directive (e.g. noqa: F401, type: ignore[misc]).
                 idx = comment_norm.find(needle)
                 if idx == -1:
                     continue
@@ -177,7 +176,6 @@ def _extract_comment_suppressions(
                     continue
                 results.append((raw, tok.start[0], tok.string.strip()))
     except (tokenize.TokenError, IndentationError):
-        # Fall back to line-based comment scan only if the file is syntactically incomplete.
         for lineno, line in enumerate(source.splitlines(), start=1):
             if "#" not in line:
                 continue

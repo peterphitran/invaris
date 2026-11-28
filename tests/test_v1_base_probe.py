@@ -1152,7 +1152,9 @@ def test_sqlite_coverage_impact_extraction_and_fail_closed_json_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import invaris.adapters.pytest_cov as pytest_cov_mod
-    from invaris.adapters.pytest_cov import _extract_impact_mapping_from_sqlite
+    from invaris.coverage_sqlite import (
+        extract_impact_mapping_from_sqlite as _extract_impact_mapping_from_sqlite,
+    )
 
     # 1. Verify direct SQLite extraction works for both `arc` (branch) and `line_bits` tables.
     repo_root = tmp_path / "cov_repo"

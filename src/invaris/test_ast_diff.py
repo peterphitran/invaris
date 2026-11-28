@@ -302,11 +302,6 @@ def find_modified_test_nodeids(
     return sorted(set(selected))
 
 
-# ---------------------------------------------------------------------------
-# Gate 2 Tier-2 fail-closed AST fingerprinting for killing test files/nodes
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class TestFileAstFingerprint:
     """Fail-closed AST hashes for a test module's shared preamble and individual test nodes."""
@@ -411,8 +406,6 @@ def compute_test_file_ast_fingerprint(
 
     module_preamble_hash = _sha256_parts(preamble_parts)
 
-    # Collect all callable test/method definitions with enclosing class headers.
-    # Duplicate qualified names (e.g., shadowing `def test_x` later in scope) fail closed.
     entries: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, list[str], set[str]]] = []
     qname_counts: dict[str, int] = {}
 
@@ -442,12 +435,9 @@ def compute_test_file_ast_fingerprint(
     node_ast_hashes: dict[str, str] = {}
     for qname, fn_node, enclosing_parts, enclosing_classes in entries:
         if qname_counts.get(qname, 0) != 1:
-            # Shadowed duplicate definition -> fail closed (omit from Tier-2 map).
             continue
         refs = _node_referenced_names(fn_node)
         cross_parts: list[str] = []
-        # If this test references another top-level test_* function or Test* class,
-        # bind that target's full AST so editing it also invalidates this node.
         for ref_name in sorted(refs):
             if ref_name in top_test_funcs and (qname != ref_name):
                 for target_fn in top_test_funcs[ref_name]:

@@ -13,19 +13,14 @@ from typing import Any
 
 from invaris.adapters.base import run_command, to_rel_path
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
-from invaris.dedup import TestFailure, deduplicate_failures
-from invaris.evidence_db import (
-    EvidenceDB,
-)
-from invaris.evidence_db import (
+from invaris.coverage_sqlite import (
     extract_coverage_from_sqlite as _extract_coverage_from_sqlite,
 )
-from invaris.evidence_db import (
-    extract_impact_mapping_from_sqlite as _extract_impact_mapping_from_sqlite,  # noqa: F401
-)
-from invaris.evidence_db import (
+from invaris.coverage_sqlite import (
     merge_coverage_into_sqlite as _merge_coverage_into_sqlite,
 )
+from invaris.dedup import TestFailure, deduplicate_failures
+from invaris.evidence_db import EvidenceDB
 from invaris.head_baseline import attribute_failures
 from invaris.import_graph import (
     PYTEST_CONFIG_FILES,
@@ -567,8 +562,6 @@ def _lookup_cached_test_files(
         if closure_hashes_out is not None:
             closure_hashes_out[tfile] = chash
         hit = None if bypass_cache else db.lookup_cache(f"gate1.pytest:{tfile}", chash, tool_ver)
-        # Fail-safe: legacy cache rows lacking stored coverage payload that map to a changed
-        # production file must re-run under coverage instead of risking false 0% diff coverage.
         if (
             hit is not None
             and hit.get("coverage") is None
@@ -946,7 +939,6 @@ def run_gate1(
             cov_data_file = tmp_dir / ".coverage"
             cov_json_file = tmp_dir / "cov.json"
             cov_rc_file = tmp_dir / ".invaris_coveragerc"
-            # Isolate from repo .coveragerc settings like parallel=true or custom include.
             cov_rc_file.write_text("[run]\nbranch = True\nparallel = False\n", encoding="utf-8")
             run_report_json = tmp_dir / "run.json"
             source_arg = "src" if (root / "src").is_dir() else "."
@@ -1037,7 +1029,6 @@ def run_gate1(
                     ).append(raw_f)
 
             if cov_data_file.is_file():
-                # Extract fresh per-test-file coverage & impact map BEFORE merging cached arcs.
                 impact_map, fresh_raw_tf_cov, fresh_import_cov, sqlite_ok = (
                     _extract_coverage_from_sqlite(cov_data_file, root)
                 )
@@ -1087,8 +1078,7 @@ def run_gate1(
                                 contract.integrity.protected_test_globs,
                             )
                 elif run_res.returncode in (0, 1) and ran_tests > 0 and cj_res.returncode != 0:
-                    # "No data to report" (rc=1 when no source lines executed) is valid;
-                    # any other error must fail closed instead of reporting false 0% diff cov.
+                    # "No data to report" (rc=1 when no source lines executed) is valid.
                     if "no data to report" not in cj_res.combined_output.lower():
                         return _fail_closed(
                             "coverage_error",

@@ -224,7 +224,6 @@ def build_pytest_target_plan(
     all_files = sorted(set(whole_files) | set(subfile_parents))
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Case 1: 100% whole-file collapsed and fits safely on argv -> no nodeid filter file needed.
     if not subfile_nodeids and len(all_files) <= max_argv_targets:
         return PytestTargetPlan(
             argv_targets=all_files,
@@ -233,15 +232,11 @@ def build_pytest_target_plan(
             subfile_nodeids=[],
         )
 
-    # Case 2: strict sub-file subset OR > max_argv_targets files -> write INVARIS_NODEIDS_FILE.
-    # Whole files are written as bare POSIX paths so the plugin selects every test in those files;
-    # sub-file selections are written as exact nodeids (or bare function/class prefixes).
     lines = [*whole_files, *subfile_nodeids]
     safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in tag)
     nodeids_path = tmp_dir / f"invaris_nodeids_{safe_tag}.txt"
     nodeids_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Pass unique parent files on argv when <= max_argv_targets so pytest skips untouched files.
     argv_targets = all_files if len(all_files) <= max_argv_targets else []
     return PytestTargetPlan(
         argv_targets=argv_targets,
@@ -253,7 +248,6 @@ def build_pytest_target_plan(
 
 def extract_pytest_positional_targets(cmd: Sequence[str]) -> list[str]:
     """Extract positional target arguments passed to pytest in `cmd`."""
-    # Find where pytest arguments start (after `pytest` or `-m pytest`).
     start_idx = 0
     for idx, tok in enumerate(cmd):
         if Path(tok).name.startswith("pytest"):

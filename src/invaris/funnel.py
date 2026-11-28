@@ -24,7 +24,7 @@ from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
-from invaris.evidence_db import EvidenceDB
+from invaris.evidence_db import EvidenceDB, EvidenceDBError
 from invaris.head_baseline import _HeadWorktree, run_head_static_baseline
 from invaris.import_graph import bfs, build_import_graph
 from invaris.integrity import (
@@ -290,16 +290,19 @@ def verify_patch(
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
         invaris_exists = (root / ".invaris").is_dir()
         if invaris_exists:
-            with EvidenceDB(root) as db:
-                return _error_verdict(
-                    run_id=run_id,
-                    base_sha="",
-                    candidate_hash="",
-                    rule="contract_error",
-                    summary=str(exc),
-                    elapsed_ms=elapsed_ms,
-                    db=db,
-                )
+            try:
+                with EvidenceDB(root) as db:
+                    return _error_verdict(
+                        run_id=run_id,
+                        base_sha="",
+                        candidate_hash="",
+                        rule="contract_error",
+                        summary=str(exc),
+                        elapsed_ms=elapsed_ms,
+                        db=db,
+                    )
+            except EvidenceDBError:
+                pass
         return _error_verdict(
             run_id=run_id,
             base_sha="",
@@ -313,7 +316,18 @@ def verify_patch(
         snapshot = capture_snapshot(root, base_ref=base_ref)
     except SnapshotError as exc:
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
-        with EvidenceDB(root) as db:
+        try:
+            with EvidenceDB(root) as db:
+                return _error_verdict(
+                    run_id=run_id,
+                    base_sha="",
+                    candidate_hash="",
+                    rule="snapshot_error",
+                    summary=str(exc),
+                    elapsed_ms=elapsed_ms,
+                    db=db,
+                )
+        except EvidenceDBError:
             return _error_verdict(
                 run_id=run_id,
                 base_sha="",
@@ -321,20 +335,29 @@ def verify_patch(
                 rule="snapshot_error",
                 summary=str(exc),
                 elapsed_ms=elapsed_ms,
-                db=db,
             )
 
     outcomes: list[CheckOutcome] = []
     gaps: list[str] = []
-    # Count ONLY raw stdout/stderr from verification tools that an agent would otherwise read
-    # in a raw verification loop (never pad with internal JSON artifacts or git diff).
     raw_bytes_suppressed = 0
     raw_tokens_suppressed = 0
     t_gate0 = time.monotonic()
     gate0_deadline = t_gate0 + contract.budgets.gate0_timeout_s
 
-    with EvidenceDB(root) as db:
-        # --- Gate 0a: AST test-integrity & protected-path anti-tamper check ---
+    try:
+        db = EvidenceDB(root)
+    except EvidenceDBError as exc:
+        elapsed_ms = int((time.monotonic() - t_start) * 1000)
+        return _error_verdict(
+            run_id=run_id,
+            base_sha=snapshot.base_sha,
+            candidate_hash=snapshot.candidate_hash,
+            rule="evidence_db_error",
+            summary=str(exc),
+            elapsed_ms=elapsed_ms,
+        )
+
+    with db:
         contract_newly_added = is_contract_newly_added(snapshot)
         integ_hash = _integrity_closure_hash(
             snapshot,
@@ -374,10 +397,8 @@ def verify_patch(
             )
         outcomes.append(integ_outcome)
 
-        # Fail fast on integrity tampering unless --all-gates is explicitly requested.
         halt_gate0 = integ_outcome.status == CHECK_FAIL and not all_gates
 
-        # --- Gate 0b: Static adapters (format, lint, typecheck, architecture) ---
         static_specs: list[
             tuple[
                 str,
@@ -424,7 +445,6 @@ def verify_patch(
         shared_repo_files: list[str] | None = None
         shared_import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
         if not halt_gate0:
-            # Precompute repo file hashes and import graph ONCE for all Gate 0/1/2 checks.
             all_cfg = {name for _, _, _, cnames in static_specs for name in cnames}
             shared_repo_files = list_repo_files(root)
             file_hashes: dict[str, str] = {}
@@ -550,9 +570,6 @@ def verify_patch(
                                 art_rel,
                             )
 
-                    # Brownfield safety: when tool configs were not edited, file-scoped static
-                    # findings in untouched files (including on a clean working tree) are
-                    # pre-existing, never patch-introduced.
                     onboarding_cfgs = (
                         {CONTRACT_REL_PATH.as_posix(), "tach.toml"}
                         if contract_newly_added
@@ -591,10 +608,6 @@ def verify_patch(
                                         f"in untouched files)"
                                     )
 
-                    # Lazy HEAD static baseline attribution: when a non-empty patch without config
-                    # edits still has patch_introduced lint/typecheck findings, subtract the cached
-                    # untouched-HEAD error multiset so pre-existing errors inside edited files or
-                    # their reverse-import closure do not falsely block the patch.
                     if (
                         changed_set
                         and snapshot.base_sha
@@ -678,7 +691,6 @@ def verify_patch(
         pre_existing_objs: list[Finding] = []
         g1_result: Gate1Result | None = None
 
-        # --- Gate 1: Impact-selected pytest, diff branch coverage, dedup, HEAD attribution ---
         g1_verdict = PASS
         should_run_gate1 = max_gate >= 1 and (gate0_verdict == PASS or all_gates)
         if should_run_gate1:
@@ -716,7 +728,6 @@ def verify_patch(
             raw_bytes_suppressed += g1_result.raw_bytes_suppressed
             raw_tokens_suppressed += g1_result.raw_tokens_est
 
-        # --- Gate 2: Diff-scoped AST mutation on eligible high/medium changed hunks ---
         g2_result: Gate2Result | None = None
         should_run_gate2 = max_gate >= 2 and (
             (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
@@ -754,7 +765,6 @@ def verify_patch(
 
         verdict, _reason = aggregate_verdict(all_outcomes)
 
-        # Assign sequential finding IDs and reproducer commands; persist all to SQLite.
         all_findings: list[tuple[Finding, str]] = []
         idx = 1
         for o in all_outcomes:

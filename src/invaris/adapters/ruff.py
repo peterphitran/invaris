@@ -165,7 +165,6 @@ def run_ruff_format(
             res.stdout, repo_root, kind="format", default_rule="unformatted"
         )
         if findings is None:
-            # Fallback for plain text output (e.g. wrapper script without JSON support)
             findings = []
             seen: set[tuple[str, int | None]] = set()
             for m in _FMT_ARROW_RE.finditer(res.combined_output):

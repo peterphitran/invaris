@@ -18,10 +18,12 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
-# Top-level verdicts
 PASS = "PASS"
 FAIL = "FAIL"
 INCONCLUSIVE = "INCONCLUSIVE"
+
+Attribution = Literal["patch_introduced", "pre_existing", "unknown", "environment"]
+CheckStatus = Literal["pass", "fail", "inconclusive", "na"]
 
 FindingKind = Literal[
     "tamper",
@@ -40,11 +42,10 @@ FindingKind = Literal[
 KIND_TAUTOLOGICAL_NEW_TESTS: Literal["tautological_new_tests"] = "tautological_new_tests"
 MAX_PROBE_SAMPLE_NODEIDS = 10
 
-# Per-check statuses
-CHECK_PASS = "pass"
-CHECK_FAIL = "fail"
-CHECK_INCONCLUSIVE = "inconclusive"
-CHECK_NA = "na"
+CHECK_PASS: CheckStatus = "pass"
+CHECK_FAIL: CheckStatus = "fail"
+CHECK_INCONCLUSIVE: CheckStatus = "inconclusive"
+CHECK_NA: CheckStatus = "na"
 
 VALID_CHECK_STATUSES = frozenset({CHECK_PASS, CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_NA})
 
@@ -68,8 +69,8 @@ def make_root_cause_hash(*parts: str) -> str:
 class Finding:
     gate: int
     kind: FindingKind
-    attribution: str  # patch_introduced | pre_existing | unknown | environment
-    location: str  # "path/to/file.py:42" or "path/to/file.py" or ""
+    attribution: Attribution
+    location: str
     rule: str
     summary: str
     id: str = ""
@@ -131,7 +132,7 @@ class Finding:
 class CheckOutcome:
     check_id: str
     gate: int
-    status: str  # CHECK_PASS | CHECK_FAIL | CHECK_INCONCLUSIVE | CHECK_NA
+    status: CheckStatus
     decisive: bool = True
     cached: bool = False
     elapsed_ms: int = 0

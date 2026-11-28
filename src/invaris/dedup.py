@@ -7,35 +7,64 @@ import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from invaris.contract import matches_any_glob
-from invaris.verdict import Finding, FindingKind, make_root_cause_hash
+from invaris.verdict import Attribution, Finding, FindingKind, make_root_cause_hash
+
+FailurePhase = Literal["collect", "setup", "call", "teardown"]
+_VALID_PHASES: frozenset[str] = frozenset({"collect", "setup", "call", "teardown"})
+_VALID_ATTRIBUTIONS: frozenset[str] = frozenset(
+    {"patch_introduced", "pre_existing", "unknown", "environment"}
+)
 
 _ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _NON_PROJECT_MARKERS = ("site-packages/", "dist-packages/", "/_pytest/", "/pluggy/", "<frozen ")
 
 
+def _coerce_phase(raw: object) -> FailurePhase:
+    val = str(raw or "call")
+    if val == "collect":
+        return "collect"
+    if val == "setup":
+        return "setup"
+    if val == "teardown":
+        return "teardown"
+    return "call"
+
+
+def _coerce_attribution(raw: object) -> Attribution:
+    val = str(raw or "patch_introduced")
+    if val == "pre_existing":
+        return "pre_existing"
+    if val == "unknown":
+        return "unknown"
+    if val == "environment":
+        return "environment"
+    return "patch_introduced"
+
+
 @dataclass
 class TestFailure:
     nodeid: str
-    phase: str  # collect | setup | call | teardown
+    phase: FailurePhase
     exc_type: str
     exc_message: str
     frames: list[dict] = field(default_factory=list)
     longrepr: str = ""
-    attribution: str = "patch_introduced"  # patch_introduced | pre_existing | unknown
+    attribution: Attribution = "patch_introduced"
     cached_base_sha: str = ""
 
     @classmethod
     def from_plugin_dict(cls, raw: dict) -> TestFailure:
         return cls(
             nodeid=str(raw.get("nodeid", "")),
-            phase=str(raw.get("phase", "call")),
+            phase=_coerce_phase(raw.get("phase", "call")),
             exc_type=str(raw.get("exc_type", "Error")),
             exc_message=str(raw.get("exc_message", "")),
             frames=list(raw.get("frames") or []),
             longrepr=str(raw.get("longrepr", "")),
-            attribution=str(raw.get("attribution", "patch_introduced")),
+            attribution=_coerce_attribution(raw.get("attribution", "patch_introduced")),
             cached_base_sha=str(raw.get("base_sha", "")),
         )
 
@@ -43,13 +72,13 @@ class TestFailure:
 @dataclass
 class FailureGroup:
     root_cause_hash: str
-    phase: str
+    phase: FailurePhase
     exc_type: str
     exc_message: str
     file_path: str
     line_no: int | None
     func_name: str
-    attribution: str
+    attribution: Attribution
     nodeids: list[str]
     longrepr_sample: str = ""
 
@@ -135,11 +164,8 @@ def _primary_frame(
         return node_file, None, ""
 
     if failure.phase in ("setup", "collect"):
-        # Innermost project frame pinpoints the broken fixture or failing import.
         chosen = pool[-1]
     else:
-        # For call/teardown failures: prefer innermost non-test project frame (e.g. src/ error),
-        # falling back to innermost project frame (e.g. direct AssertionError inside a test).
         non_test = [
             f
             for f in project_frames
