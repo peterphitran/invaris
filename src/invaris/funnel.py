@@ -228,6 +228,7 @@ def _error_verdict(
         "token_compression_ratio": 0.0,
         "cache_hits": 0,
         "tests_skipped_by_impact_or_cache": 0,
+        "mutants_cached": 0,
         "elapsed_ms": elapsed_ms,
         "tool_elapsed_ms": 0,
         "invaris_overhead_ms": elapsed_ms,
@@ -798,6 +799,7 @@ def verify_patch(
             + (g2_result.cache_hits if g2_result is not None else 0)
         )
         tests_skipped = g1_result.tests_skipped_by_impact_or_cache if g1_result is not None else 0
+        mutants_cached = g2_result.mutants_cached if g2_result is not None else 0
         elapsed_ms = int((time.monotonic() - t_start) * 1000)
         tool_elapsed_ms = min(
             elapsed_ms,
@@ -814,6 +816,7 @@ def verify_patch(
             "token_compression_ratio": 0.0,
             "cache_hits": cache_hits,
             "tests_skipped_by_impact_or_cache": tests_skipped,
+            "mutants_cached": mutants_cached,
             "elapsed_ms": elapsed_ms,
             "tool_elapsed_ms": tool_elapsed_ms,
             "invaris_overhead_ms": invaris_overhead_ms,

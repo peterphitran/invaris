@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from invaris.snapshot import FileChange
 
@@ -298,3 +300,194 @@ def find_modified_test_nodeids(
         if fpath in whole_file_paths or _matches_nodeid_prefix(nid, modified_prefixes):
             selected.append(nid)
     return sorted(set(selected))
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 Tier-2 fail-closed AST fingerprinting for killing test files/nodes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TestFileAstFingerprint:
+    """Fail-closed AST hashes for a test module's shared preamble and individual test nodes."""
+
+    module_preamble_hash: str
+    node_ast_hashes: dict[str, str]
+
+
+def _sha256_parts(parts: Sequence[str]) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(part.encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _is_plain_test_func(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if not stmt.name.startswith("test_"):
+        return False
+    is_fx, _is_auto, _alias = _fixture_info(stmt)
+    return not is_fx
+
+
+def _is_pure_test_class(node: ast.ClassDef) -> bool:
+    """True when `node` is a `Test*` class with no bases/keywords/decorators/non-test body."""
+    if not node.name.startswith("Test"):
+        return False
+    if node.bases or node.keywords or node.decorator_list:
+        return False
+    for stmt in node.body:
+        if _is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
+            continue
+        if _is_plain_test_func(stmt):
+            continue
+        if isinstance(stmt, ast.ClassDef) and _is_pure_test_class(stmt):
+            continue
+        return False
+    return True
+
+
+def _class_non_test_parts(node: ast.ClassDef, qname: str) -> list[str]:
+    """Return exact AST dumps of a `Test*` class's header and non-test statements."""
+    parts: list[str] = [
+        f"class:{qname}",
+        *(ast.dump(b, include_attributes=False) for b in node.bases),
+        *(ast.dump(kw, include_attributes=False) for kw in node.keywords),
+        *(ast.dump(d, include_attributes=False) for d in node.decorator_list),
+    ]
+    for stmt in node.body:
+        if _is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
+            continue
+        if _is_plain_test_func(stmt):
+            continue
+        if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            if not _is_pure_test_class(stmt):
+                parts.extend(_class_non_test_parts(stmt, f"{qname}::{stmt.name}"))
+            continue
+        parts.append(ast.dump(stmt, include_attributes=False))
+    return parts
+
+
+def compute_test_file_ast_fingerprint(
+    source: str,
+    rel_path: str,
+) -> TestFileAstFingerprint | None:
+    """Compute fail-closed preamble and per-node AST hashes for Gate 2 Tier-2 caching.
+
+    Uses exact `ast.dump(..., include_attributes=False)` without stripping assertions,
+    annotations, or bodies so whitespace/formatting/line-number shifts match while any
+    semantic change to preamble, fixtures, helpers, decorators, or test body invalidates.
+    """
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        return None
+
+    preamble_parts: list[str] = ["v1:preamble"]
+    top_test_funcs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    top_test_classes: dict[str, list[ast.ClassDef]] = {}
+
+    for stmt in tree.body:
+        if _is_plain_test_func(stmt):
+            assert isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            top_test_funcs.setdefault(stmt.name, []).append(stmt)
+            continue
+        if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            top_test_classes.setdefault(stmt.name, []).append(stmt)
+            if not _is_pure_test_class(stmt):
+                preamble_parts.extend(_class_non_test_parts(stmt, stmt.name))
+            continue
+        preamble_parts.append(ast.dump(stmt, include_attributes=False))
+
+    module_preamble_hash = _sha256_parts(preamble_parts)
+
+    # Collect all callable test/method definitions with enclosing class headers.
+    # Duplicate qualified names (e.g., shadowing `def test_x` later in scope) fail closed.
+    entries: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, list[str], set[str]]] = []
+    qname_counts: dict[str, int] = {}
+
+    def _walk_scope(
+        body: Sequence[ast.stmt],
+        prefix: str,
+        enclosing_parts: list[str],
+        enclosing_classes: set[str],
+    ) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                cls_q = f"{prefix}{stmt.name}"
+                cls_parts = [*enclosing_parts, *_class_non_test_parts(stmt, cls_q)]
+                _walk_scope(
+                    stmt.body,
+                    f"{cls_q}::",
+                    cls_parts,
+                    enclosing_classes | {stmt.name},
+                )
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qname = f"{prefix}{stmt.name}"
+                qname_counts[qname] = qname_counts.get(qname, 0) + 1
+                entries.append((qname, stmt, enclosing_parts, enclosing_classes))
+
+    _walk_scope(tree.body, "", [], set())
+
+    node_ast_hashes: dict[str, str] = {}
+    for qname, fn_node, enclosing_parts, enclosing_classes in entries:
+        if qname_counts.get(qname, 0) != 1:
+            # Shadowed duplicate definition -> fail closed (omit from Tier-2 map).
+            continue
+        refs = _node_referenced_names(fn_node)
+        cross_parts: list[str] = []
+        # If this test references another top-level test_* function or Test* class,
+        # bind that target's full AST so editing it also invalidates this node.
+        for ref_name in sorted(refs):
+            if ref_name in top_test_funcs and (qname != ref_name):
+                for target_fn in top_test_funcs[ref_name]:
+                    cross_parts.append(
+                        f"ref_fn:{ref_name}:{ast.dump(target_fn, include_attributes=False)}"
+                    )
+            if ref_name in top_test_classes and ref_name not in enclosing_classes:
+                for target_cls in top_test_classes[ref_name]:
+                    cross_parts.append(
+                        f"ref_cls:{ref_name}:{ast.dump(target_cls, include_attributes=False)}"
+                    )
+        node_parts = [
+            "v1:node",
+            qname,
+            *enclosing_parts,
+            ast.dump(fn_node, include_attributes=False),
+            *cross_parts,
+        ]
+        node_ast_hashes[qname] = _sha256_parts(node_parts)
+
+    return TestFileAstFingerprint(
+        module_preamble_hash=module_preamble_hash,
+        node_ast_hashes=node_ast_hashes,
+    )
+
+
+def extract_nodeid_ast_hash(
+    fingerprint: TestFileAstFingerprint | None,
+    killing_test_file: str,
+    killing_nodeid: str | None,
+) -> str | None:
+    """Resolve `killing_nodeid` inside `killing_test_file` to its AST hash, or None."""
+    if fingerprint is None or not killing_nodeid:
+        return None
+    norm_nid = _norm_posix(killing_nodeid)
+    norm_file = _norm_posix(killing_test_file)
+    fpath, sep, rest = norm_nid.partition("::")
+    if not sep or fpath != norm_file or not rest:
+        return None
+    base_qname = rest.split("[", 1)[0]
+    if not base_qname:
+        return None
+    return fingerprint.node_ast_hashes.get(base_qname)

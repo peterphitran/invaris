@@ -113,6 +113,28 @@ CREATE TABLE IF NOT EXISTS head_static_cache (
     created_at TEXT NOT NULL,
     PRIMARY KEY (base_sha, check_name, tool_version, cmd_hash)
 );
+
+CREATE TABLE IF NOT EXISTS mutant_cache (
+    prod_rel_path TEXT NOT NULL,
+    prod_file_hash TEXT NOT NULL,
+    mutant_fingerprint TEXT NOT NULL,
+    mutator_version TEXT NOT NULL,
+    pytest_flags_hash TEXT NOT NULL,
+    killing_test_file TEXT NOT NULL,
+    killing_nodeid TEXT,
+    killing_file_closure_hash TEXT NOT NULL,
+    non_test_deps_hash TEXT NOT NULL,
+    module_preamble_hash TEXT,
+    killing_nodeid_ast_hash TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (
+        prod_rel_path,
+        prod_file_hash,
+        mutant_fingerprint,
+        mutator_version,
+        pytest_flags_hash
+    )
+);
 """
 
 
@@ -384,6 +406,109 @@ class EvidenceDB:
         )
         self._conn.commit()
 
+    def lookup_mutant_cache(
+        self,
+        *,
+        prod_rel_path: str,
+        prod_file_hash: str,
+        mutant_fingerprint: str,
+        mutator_version: str,
+        pytest_flags_hash: str,
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT killing_test_file, killing_nodeid, killing_file_closure_hash,
+                   non_test_deps_hash, module_preamble_hash, killing_nodeid_ast_hash, created_at
+            FROM mutant_cache
+            WHERE prod_rel_path = ?
+              AND prod_file_hash = ?
+              AND mutant_fingerprint = ?
+              AND mutator_version = ?
+              AND pytest_flags_hash = ?
+            """,
+            (
+                prod_rel_path,
+                prod_file_hash,
+                mutant_fingerprint,
+                mutator_version,
+                pytest_flags_hash,
+            ),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "killing_test_file": str(row["killing_test_file"]),
+            "killing_nodeid": (
+                str(row["killing_nodeid"]) if row["killing_nodeid"] is not None else None
+            ),
+            "killing_file_closure_hash": str(row["killing_file_closure_hash"]),
+            "non_test_deps_hash": str(row["non_test_deps_hash"]),
+            "module_preamble_hash": (
+                str(row["module_preamble_hash"])
+                if row["module_preamble_hash"] is not None
+                else None
+            ),
+            "killing_nodeid_ast_hash": (
+                str(row["killing_nodeid_ast_hash"])
+                if row["killing_nodeid_ast_hash"] is not None
+                else None
+            ),
+            "created_at": str(row["created_at"]),
+        }
+
+    def store_mutant_cache(
+        self,
+        *,
+        prod_rel_path: str,
+        prod_file_hash: str,
+        mutant_fingerprint: str,
+        mutator_version: str,
+        pytest_flags_hash: str,
+        killing_test_file: str,
+        killing_nodeid: str | None,
+        killing_file_closure_hash: str,
+        non_test_deps_hash: str,
+        module_preamble_hash: str | None,
+        killing_nodeid_ast_hash: str | None,
+    ) -> None:
+        """Store a deterministic `killed` mutant entry (never `survived`/`timeout`/`error`)."""
+        if not (
+            prod_rel_path
+            and prod_file_hash
+            and mutant_fingerprint
+            and mutator_version
+            and pytest_flags_hash
+            and killing_test_file
+            and killing_file_closure_hash
+            and non_test_deps_hash
+        ):
+            return
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO mutant_cache
+                (prod_rel_path, prod_file_hash, mutant_fingerprint, mutator_version,
+                 pytest_flags_hash, killing_test_file, killing_nodeid,
+                 killing_file_closure_hash, non_test_deps_hash, module_preamble_hash,
+                 killing_nodeid_ast_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                prod_rel_path,
+                prod_file_hash,
+                mutant_fingerprint,
+                mutator_version,
+                pytest_flags_hash,
+                killing_test_file,
+                killing_nodeid,
+                killing_file_closure_hash,
+                non_test_deps_hash,
+                module_preamble_hash,
+                killing_nodeid_ast_hash,
+                _utc_now(),
+            ),
+        )
+        self._conn.commit()
+
     def record_run(
         self,
         *,
@@ -613,6 +738,7 @@ class EvidenceDB:
         cache_entries = (
             self._conn.execute("SELECT COUNT(*) AS cnt FROM check_cache").fetchone()["cnt"]
             + self._conn.execute("SELECT COUNT(*) AS cnt FROM base_probe_cache").fetchone()["cnt"]
+            + self._conn.execute("SELECT COUNT(*) AS cnt FROM mutant_cache").fetchone()["cnt"]
         )
         recent = [
             dict(r)

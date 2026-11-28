@@ -70,6 +70,7 @@ TOOLS: list[dict[str, Any]] = [
                         "token_compression_ratio": {"type": "number"},
                         "cache_hits": {"type": "integer"},
                         "tests_skipped_by_impact_or_cache": {"type": "integer"},
+                        "mutants_cached": {"type": "integer"},
                         "elapsed_ms": {"type": "integer"},
                         "tool_elapsed_ms": {"type": "integer"},
                         "invaris_overhead_ms": {"type": "integer"},
