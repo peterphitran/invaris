@@ -356,16 +356,51 @@ def attribute_failures(
                 )
 
             head_collected = set(col.report_data.get("collected") or [])
-            head_collect_fail_files = {
-                str(f.get("nodeid", "")).split("::", 1)[0]
-                for f in col.report_data.get("failures", [])
-            }
+            head_collect_fail_sigs: dict[str, set[tuple[str, str]]] = {}
+            head_collect_fail_excs: dict[str, set[str]] = {}
+            for hf_rec in col.report_data.get("failures", []):
+                hf_file = str(hf_rec.get("nodeid", "")).split("::", 1)[0]
+                hf_phase = str(hf_rec.get("phase", "") or "collect").strip().lower()
+                hf_exc = str(hf_rec.get("exc_type", "") or "").strip()
+                head_collect_fail_sigs.setdefault(hf_file, set()).add((hf_phase, hf_exc))
+                if hf_exc:
+                    head_collect_fail_excs.setdefault(hf_file, set()).add(hf_exc)
 
+            work_fail_sigs: dict[str, set[tuple[str, str]]] = {}
+            for wf in failures:
+                work_fail_sigs.setdefault(wf.nodeid, set()).add(
+                    (wf.phase.strip().lower(), wf.exc_type.strip())
+                )
+
+            collect_errors: list[str] = []
             to_run_on_head: list[str] = []
             for nid in present_nodes:
                 fpath = nid.split("::", 1)[0]
-                if fpath in head_collect_fail_files:
-                    attributions[nid] = "pre_existing"
+                if fpath in head_collect_fail_sigs:
+                    wf_collect_sigs = {
+                        (p, e) for p, e in work_fail_sigs.get(nid, set()) if p == "collect" and e
+                    }
+                    if wf_collect_sigs and (wf_collect_sigs & head_collect_fail_sigs[fpath]):
+                        attributions[nid] = "pre_existing"
+                    else:
+                        attributions[nid] = "unknown"
+                        excs = (
+                            ", ".join(sorted(head_collect_fail_excs.get(fpath, set()))) or "Error"
+                        )
+                        collect_errors.append(f"HEAD collection failed for {fpath} ({excs})")
+                elif (
+                    col_res.returncode == PytestExitCode.INTERRUPTED
+                    and head_collect_fail_sigs
+                    and not any(h == fpath or h.startswith(f"{fpath}::") for h in head_collected)
+                ):
+                    attributions[nid] = "unknown"
+                    all_excs = (
+                        ", ".join(
+                            sorted({e for ex in head_collect_fail_excs.values() for e in ex if e})
+                        )
+                        or "Error"
+                    )
+                    collect_errors.append(f"HEAD collection failed for {fpath} ({all_excs})")
                 elif "::" in nid and nid not in head_collected:
                     attributions[nid] = "patch_introduced"
                 elif "::" not in nid:
@@ -373,11 +408,13 @@ def attribute_failures(
                 else:
                     to_run_on_head.append(nid)
 
+            collect_err_msg = "; ".join(sorted(set(collect_errors)))
             if not to_run_on_head:
                 return BaselineAttributionResult(
                     attributions=attributions,
                     elapsed_ms=int((time.monotonic() - t0) * 1000),
                     tool_elapsed_ms=tool_ms,
+                    worktree_error=collect_err_msg,
                     raw_output="\n".join(raw_logs),
                 )
 
@@ -412,6 +449,8 @@ def attribute_failures(
                     run_res.error
                     or f"HEAD baseline pytest failed unexpectedly (rc={run_res.returncode})"
                 )
+                if collect_err_msg:
+                    err = f"{collect_err_msg}; {err}"
                 for nid in to_run_on_head:
                     attributions[nid] = "unknown"
                 return BaselineAttributionResult(
@@ -426,11 +465,11 @@ def attribute_failures(
             for hf_rec in run.report_data.get("failures", []):
                 nid = str(hf_rec.get("nodeid", ""))
                 head_fail_sigs.setdefault(nid, set()).add(
-                    (str(hf_rec.get("phase", "")), str(hf_rec.get("exc_type", "")))
+                    (
+                        str(hf_rec.get("phase", "")).strip().lower(),
+                        str(hf_rec.get("exc_type", "")).strip(),
+                    )
                 )
-            work_fail_sigs: dict[str, set[tuple[str, str]]] = {}
-            for wf in failures:
-                work_fail_sigs.setdefault(wf.nodeid, set()).add((wf.phase, wf.exc_type))
             head_passed = set(run.report_data.get("passed") or [])
             for nid in to_run_on_head:
                 if nid in head_fail_sigs:
@@ -447,6 +486,7 @@ def attribute_failures(
                 attributions=attributions,
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
                 tool_elapsed_ms=tool_ms,
+                worktree_error=collect_err_msg,
                 raw_output="\n".join(raw_logs),
             )
     except Exception as exc:

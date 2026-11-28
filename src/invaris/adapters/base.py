@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -51,6 +52,21 @@ def resolve_command(
     return argv
 
 
+def _terminate_process_group(proc: subprocess.Popen[str], *, use_pg: bool) -> None:
+    if use_pg and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def run_command(
     cmd: Sequence[str],
     cwd: Path,
@@ -61,23 +77,17 @@ def run_command(
     """Execute one verification tool safely, distinguishing exit code, timeout, and missing bin."""
     resolved = resolve_command(cmd, env=env, repo_root=cwd)
     t0 = time.monotonic()
+    use_pg = os.name == "posix"
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             resolved,
             cwd=cwd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
-            check=False,
             stdin=subprocess.DEVNULL,
             env=dict(env) if env is not None else None,
-        )
-        return CommandResult(
-            command=resolved,
-            returncode=proc.returncode,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            start_new_session=use_pg,
         )
     except FileNotFoundError:
         return CommandResult(
@@ -89,26 +99,6 @@ def run_command(
             missing_binary=True,
             error=f"binary not found: {cmd[0]}",
         )
-    except subprocess.TimeoutExpired as exc:
-        out = (
-            exc.stdout.decode("utf-8", "replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        err = (
-            exc.stderr.decode("utf-8", "replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return CommandResult(
-            command=resolved,
-            returncode=None,
-            stdout=out,
-            stderr=err,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
-            timed_out=True,
-            error=f"command timed out after {timeout_s}s",
-        )
     except OSError as exc:
         return CommandResult(
             command=resolved,
@@ -118,6 +108,49 @@ def run_command(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             error=f"os error: {exc}",
         )
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return CommandResult(
+            command=resolved,
+            returncode=proc.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc, use_pg=use_pg)
+        try:
+            stdout, stderr = proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc, use_pg=use_pg)
+            stdout, stderr = "", ""
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return CommandResult(
+            command=resolved,
+            returncode=None,
+            stdout=stdout or "",
+            stderr=stderr or "",
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            timed_out=True,
+            error=f"command timed out after {timeout_s}s",
+        )
+    except BaseException:
+        _terminate_process_group(proc, use_pg=use_pg)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
 
 
 def get_tool_version(

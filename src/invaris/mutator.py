@@ -29,7 +29,7 @@ from pathlib import Path
 
 from invaris.adapters.base import run_command
 from invaris.ast_mutator import MutantSpec, generate_mutants
-from invaris.contract import Contract, matches_any_glob, resolve_repo_python
+from invaris.contract import Contract, matches_any_glob, resolve_repo_python, strip_dot_slash
 from invaris.evidence_db import EvidenceDB
 from invaris.import_graph import PYTEST_CONFIG_FILES, bfs, build_import_graph, conftest_chain
 from invaris.pytest_targets import (
@@ -104,6 +104,7 @@ class Gate2Result:
     killed: int = 0
     survived: int = 0
     timeouts: int = 0
+    unevaluated: int = 0
     errors: int = 0
     cached_files: int = 0
     mutants_cached: int = 0
@@ -124,6 +125,8 @@ class Gate2Result:
             f"survived: {self.survived}",
             f"timeout: {self.timeouts}",
         ]
+        if self.unevaluated:
+            parts.append(f"unevaluated: {self.unevaluated}")
         if self.mutants_cached:
             parts.append(f"mutants_cached: {self.mutants_cached}")
         if self.cached_files:
@@ -174,11 +177,40 @@ def _copy_repo_to_mirror(
     *,
     repo_files: Sequence[str] | None = None,
 ) -> int:
-    """Copy repo files to an isolated mirror, respecting `.gitignore` via `git ls-files`."""
+    """Copy repo files to an isolated mirror without recreating symlinks or escaping `root`."""
+    root_res = root.resolve()
     files = list(repo_files) if repo_files is not None else list_repo_files(root)
     if not files:
-        shutil.copytree(root, mirror_root, ignore=_mirror_ignore)
-        return sum(1 for p in mirror_root.rglob("*") if p.is_file())
+        mirror_root.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
+            ignored = _mirror_ignore(dirpath, [*dirnames, *filenames])
+            dirnames[:] = [
+                d for d in dirnames if d not in ignored and not (Path(dirpath) / d).is_symlink()
+            ]
+            rel_dir = Path(dirpath).relative_to(root_res)
+            for fname in filenames:
+                if fname in ignored:
+                    continue
+                src_p = Path(dirpath) / fname
+                dst_p = mirror_root / rel_dir / fname
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if src_p.is_symlink():
+                    try:
+                        resolved_target = src_p.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if (
+                        not resolved_target.is_relative_to(root_res)
+                        or not resolved_target.is_file()
+                    ):
+                        continue
+                    shutil.copy2(resolved_target, dst_p)
+                    copied += 1
+                elif src_p.is_file():
+                    shutil.copy2(src_p, dst_p)
+                    copied += 1
+        return copied
 
     mirror_root.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -197,7 +229,13 @@ def _copy_repo_to_mirror(
             parent.mkdir(parents=True, exist_ok=True)
             created_dirs.add(parent)
         if src_p.is_symlink():
-            os.symlink(os.readlink(src_p), dst_p)
+            try:
+                resolved_target = src_p.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved_target.is_relative_to(root_res) or not resolved_target.is_file():
+                continue
+            shutil.copy2(resolved_target, dst_p)
             copied += 1
         elif src_p.is_file():
             shutil.copy2(src_p, dst_p)
@@ -384,9 +422,9 @@ def _load_uncovered_by_file(db: EvidenceDB, run_id: str) -> dict[str, set[int]]:
 def _matches_target_paths(rel_path: str, target_paths: Sequence[str] | None) -> bool:
     if not target_paths:
         return True
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = strip_dot_slash(rel_path)
     for tp in target_paths:
-        t = tp.replace("\\", "/").lstrip("./").rstrip("/")
+        t = strip_dot_slash(tp).rstrip("/")
         if norm == t or norm.startswith(f"{t}/"):
             return True
     return False
@@ -605,7 +643,8 @@ def _execute_mutant_pool(
         if worker_idx == 0:
             w_mirror = mirror_0
         else:
-            if deadline - time.monotonic() <= 0.2:
+            rem_init = deadline - time.monotonic()
+            if rem_init < per_mutant_timeout or rem_init <= 0.2:
                 return
             w_mirror = tmp_parent / f"worker_{worker_idx}" / "repo"
             _copy_repo_to_mirror(root, w_mirror, repo_files=repo_file_list)
@@ -614,7 +653,7 @@ def _execute_mutant_pool(
         while True:
             with state_lock:
                 rem = deadline - time.monotonic()
-                if next_idx >= len(work_items) or rem <= 0.2:
+                if next_idx >= len(work_items) or rem < per_mutant_timeout or rem <= 0.2:
                     break
                 work = work_items[next_idx]
                 next_idx += 1
@@ -631,19 +670,24 @@ def _execute_mutant_pool(
 
             target_file = w_mirror / work.file_path
             step_timeout = min(per_mutant_timeout, max(0.2, rem))
+            budget_truncated = step_timeout < per_mutant_timeout
             sub_t0 = sub_t1 = 0.0
             try:
+                if target_file.is_symlink():
+                    target_file.unlink()
                 target_file.write_text(work.mutant.mutated_source, encoding="utf-8")
                 sub_t0 = time.monotonic()
                 m_res = run_command(work.cmd, cwd=w_mirror, timeout_s=step_timeout, env=w_env)
                 sub_t1 = time.monotonic()
             finally:
+                if target_file.is_symlink():
+                    target_file.unlink()
                 target_file.write_bytes(orig_bytes_by_path[work.file_path])
 
             killer_file: str | None = None
             killer_nodeid: str | None = None
             if m_res.timed_out:
-                m_status = "timeout"
+                m_status = "unevaluated" if budget_truncated else "timeout"
             elif m_res.returncode == 1:
                 m_status = "killed"
                 killer_file, killer_nodeid = _parse_killing_test_from_output(
@@ -730,6 +774,71 @@ def run_gate2(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
         )
 
+    root_res = root.resolve()
+    safe_eligible: list[tuple[FileChange, str, bool]] = []
+    unsafe_symlink_gaps: list[str] = []
+    for ch, tier, blocking in eligible:
+        src_p = root / ch.path
+        if src_p.is_symlink():
+            try:
+                resolved_p = src_p.resolve(strict=True)
+                inside = resolved_p.is_relative_to(root_res)
+            except OSError:
+                inside = False
+            if not inside:
+                err_msg = f"Gate 2 refuses symlinked eligible file escaping repo root: `{ch.path}`."
+                if blocking:
+                    art_rel, art_bytes = db.write_artifact(
+                        run_id, "gate2.error.log", err_msg + "\n"
+                    )
+                    art_toks = estimate_tokens(err_msg + "\n")
+                    el_ms = int((time.monotonic() - t0) * 1000)
+                    return Gate2Result(
+                        outcomes=[
+                            CheckOutcome(
+                                check_id="gate2.mutation",
+                                gate=2,
+                                status=CHECK_INCONCLUSIVE,
+                                decisive=True,
+                                elapsed_ms=el_ms,
+                                tool_elapsed_ms=0,
+                                tool_version=MUTATOR_VERSION,
+                                reason=err_msg[:160],
+                                findings=[
+                                    Finding(
+                                        gate=2,
+                                        kind="tool_error",
+                                        attribution="environment",
+                                        location=f"{ch.path}:1",
+                                        rule="unsafe_symlink",
+                                        summary=err_msg[:240],
+                                    )
+                                ],
+                                raw_bytes=art_bytes,
+                                raw_tokens_est=art_toks,
+                                artifact_path=art_rel,
+                            )
+                        ],
+                        raw_bytes_suppressed=art_bytes,
+                        raw_tokens_est=art_toks,
+                        elapsed_ms=el_ms,
+                        tool_elapsed_ms=0,
+                    )
+                unsafe_symlink_gaps.append(f"advisory_unsafe_symlink: {ch.path}")
+                continue
+        safe_eligible.append((ch, tier, blocking))
+
+    eligible = safe_eligible
+    if not eligible:
+        return Gate2Result(
+            outcomes=[],
+            skipped=True,
+            skip_reason="no safe eligible changed hunks",
+            gaps=unsafe_symlink_gaps,
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    has_blocking_eligible = any(blocking for _ch, _tier, blocking in eligible)
     repo_file_list = list(repo_files) if repo_files is not None else list_repo_files(root)
     repo_file_set = set(repo_file_list)
     imports_of, importers_of = (
@@ -748,32 +857,39 @@ def run_gate2(
         art_toks = estimate_tokens(probe_err + "\n")
         el_ms = int((time.monotonic() - t0) * 1000)
         tool_ms = min(el_ms, _merged_wall_ms(tool_intervals))
+        probe_gaps = list(unsafe_symlink_gaps)
+        probe_findings: list[Finding] = []
+        if has_blocking_eligible:
+            probe_findings.append(
+                Finding(
+                    gate=2,
+                    kind="tool_error",
+                    attribution="environment",
+                    location="",
+                    rule=probe_rule,
+                    summary=probe_err[:240],
+                )
+            )
+        else:
+            probe_gaps.append(f"advisory_mutation_error: {probe_err[:200]}")
         return Gate2Result(
             outcomes=[
                 CheckOutcome(
                     check_id="gate2.mutation",
                     gate=2,
                     status=CHECK_INCONCLUSIVE,
-                    decisive=True,
+                    decisive=has_blocking_eligible,
                     elapsed_ms=el_ms,
                     tool_elapsed_ms=tool_ms,
                     tool_version=MUTATOR_VERSION,
                     reason=probe_err[:160],
-                    findings=[
-                        Finding(
-                            gate=2,
-                            kind="tool_error",
-                            attribution="environment",
-                            location="",
-                            rule=probe_rule,
-                            summary=probe_err[:240],
-                        )
-                    ],
+                    findings=probe_findings,
                     raw_bytes=art_bytes,
                     raw_tokens_est=art_toks,
                     artifact_path=art_rel,
                 )
             ],
+            gaps=probe_gaps,
             raw_bytes_suppressed=art_bytes,
             raw_tokens_est=art_toks,
             elapsed_ms=el_ms,
@@ -880,14 +996,17 @@ def run_gate2(
                     return ("tier2", killer_file, killer_nodeid)
         return None
 
-    killed = survived = timeouts = errors = 0
+    killed = survived = timeouts = unevaluated = errors = 0
+    blocking_errors = advisory_errors = 0
+    blocking_unevaluated = advisory_unevaluated = 0
     mutants_cached = cache_hits = 0
     untested_survived = 0
     raw_bytes_total = raw_tokens_total = 0
-    gaps: list[str] = []
+    gaps: list[str] = list(unsafe_symlink_gaps)
     all_records_with_blocking: list[tuple[dict[str, object], bool]] = []
     raw_log_lines: list[str] = []
 
+    has_blocking_plan = any(item.blocking for item in plan)
     budget_reached = False
     baseline_inconclusive: CheckOutcome | None = None
     max_muts = contract.budgets.max_mutants_per_run
@@ -997,15 +1116,9 @@ def run_gate2(
                         b_res.error
                         or f"isolated mutation baseline check failed (rc={b_res.returncode})"
                     )
-                    baseline_inconclusive = CheckOutcome(
-                        check_id="gate2.mutation",
-                        gate=2,
-                        status=CHECK_INCONCLUSIVE,
-                        decisive=True,
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
-                        tool_version=tool_ver,
-                        reason=err[:160],
-                        findings=[
+                    has_blocking_active = any(item.blocking for item in active_plans)
+                    if has_blocking_active:
+                        b_findings = [
                             Finding(
                                 gate=2,
                                 kind="tool_error",
@@ -1014,7 +1127,19 @@ def run_gate2(
                                 rule="timeout" if b_res.timed_out else "mutation_baseline_error",
                                 summary=err[:240],
                             )
-                        ],
+                        ]
+                    else:
+                        b_findings = []
+                        gaps.append(f"advisory_mutation_baseline_error: {err[:200]}")
+                    baseline_inconclusive = CheckOutcome(
+                        check_id="gate2.mutation",
+                        gate=2,
+                        status=CHECK_INCONCLUSIVE,
+                        decisive=has_blocking_active,
+                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        tool_version=tool_ver,
+                        reason=err[:160],
+                        findings=b_findings,
                     )
 
             if baseline_inconclusive is None:
@@ -1075,7 +1200,6 @@ def run_gate2(
                 if next_idx < len(work_items):
                     budget_reached = True
 
-                evaluated_so_far += len(executed_results)
                 for (
                     work,
                     m_status,
@@ -1087,12 +1211,27 @@ def run_gate2(
                 ) in executed_results:
                     if m_status == "timeout":
                         timeouts += 1
+                        evaluated_so_far += 1
                     elif m_status == "killed":
                         killed += 1
+                        evaluated_so_far += 1
                     elif m_status == "survived":
                         survived += 1
+                        evaluated_so_far += 1
+                    elif m_status == "unevaluated":
+                        unevaluated += 1
+                        budget_reached = True
+                        if work.blocking:
+                            blocking_unevaluated += 1
+                        else:
+                            advisory_unevaluated += 1
                     else:
                         errors += 1
+                        evaluated_so_far += 1
+                        if work.blocking:
+                            blocking_errors += 1
+                        else:
+                            advisory_errors += 1
                     raw_log_lines.append(log_line)
                     rec = _mutant_record(
                         work.mutant,
@@ -1131,6 +1270,20 @@ def run_gate2(
                             module_preamble_hash=preamble_h,
                             killing_nodeid_ast_hash=node_ast_h,
                         )
+
+                for work in work_items[next_idx:]:
+                    unevaluated += 1
+                    if work.blocking:
+                        blocking_unevaluated += 1
+                    else:
+                        advisory_unevaluated += 1
+                    m = work.mutant
+                    raw_log_lines.append(
+                        f"[{m.mutant_id}] {m.file_path}:{m.line_no} {m.operator} -> "
+                        "unevaluated (budget_exhausted)"
+                    )
+                    rec = _mutant_record(m, "unevaluated", work.impacted_nodes)
+                    all_records_with_blocking.append((rec, work.blocking))
         finally:
             shutil.rmtree(tmp_parent, ignore_errors=True)
 
@@ -1154,6 +1307,10 @@ def run_gate2(
             f"mutation_budget_reached: evaluated {evaluated_so_far}/{total_candidates} "
             f"mutants (max_mutants_per_run={max_muts}, timeout={t_cap}s)."
         )
+    if advisory_errors > 0:
+        gaps.append(
+            f"advisory_mutation_runner_error: {advisory_errors} advisory mutant(s) errored."
+        )
 
     log_text = "\n".join(raw_log_lines) + "\n"
     log_art, log_bytes = db.write_artifact(run_id, "gate2.mutation.log", log_text)
@@ -1174,12 +1331,15 @@ def run_gate2(
         baseline_inconclusive.tool_elapsed_ms = tool_ms_total
         final_outcome = baseline_inconclusive
     else:
+        outcome_decisive = has_blocking_plan
         if blocking_findings:
             status = CHECK_FAIL
+            outcome_decisive = True
             reason = f"{len(blocking_findings)} surviving mutant(s) on high-risk hunks"
-        elif errors > 0:
+        elif blocking_errors > 0:
             status = CHECK_INCONCLUSIVE
-            reason = f"{errors} mutant execution error(s)"
+            outcome_decisive = True
+            reason = f"{blocking_errors} mutant execution error(s)"
             blocking_findings = [
                 Finding(
                     gate=2,
@@ -1190,6 +1350,36 @@ def run_gate2(
                     summary=reason,
                 )
             ]
+        elif blocking_unevaluated > 0 or (
+            has_blocking_plan and evaluated_so_far == 0 and total_candidates > 0
+        ):
+            status = CHECK_INCONCLUSIVE
+            outcome_decisive = True
+            reason = (
+                f"Gate 2 budget exhausted: {blocking_unevaluated} blocking mutant(s) unevaluated "
+                f"({evaluated_so_far}/{selected_total} evaluated)"
+            )
+            blocking_findings = [
+                Finding(
+                    gate=2,
+                    kind="tool_error",
+                    attribution="environment",
+                    location="",
+                    rule="mutation_budget_exhausted",
+                    summary=reason[:240],
+                )
+            ]
+        elif not has_blocking_plan and (
+            advisory_errors > 0
+            or advisory_unevaluated > 0
+            or (evaluated_so_far == 0 and total_candidates > 0)
+        ):
+            status = CHECK_INCONCLUSIVE
+            outcome_decisive = False
+            reason = (
+                f"advisory mutation incomplete (evaluated={evaluated_so_far}, "
+                f"unevaluated={advisory_unevaluated}, errors={advisory_errors})"
+            )
         else:
             status = CHECK_PASS
             reason = f"killed={killed}, survived={survived}, timeout={timeouts}"
@@ -1197,8 +1387,13 @@ def run_gate2(
             check_id="gate2.mutation",
             gate=2,
             status=status,
-            decisive=True,
-            cached=bool(mutants_cached > 0 and not scheduled_raw and untested_survived == 0),
+            decisive=outcome_decisive,
+            cached=bool(
+                mutants_cached > 0
+                and not scheduled_raw
+                and untested_survived == 0
+                and unevaluated == 0
+            ),
             elapsed_ms=elapsed_ms,
             tool_elapsed_ms=tool_ms_total,
             tool_version=tool_ver,
@@ -1214,6 +1409,7 @@ def run_gate2(
         killed=killed,
         survived=survived,
         timeouts=timeouts,
+        unevaluated=unevaluated,
         errors=errors,
         cached_files=cached_files,
         mutants_cached=mutants_cached,

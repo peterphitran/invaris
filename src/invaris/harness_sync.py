@@ -17,7 +17,13 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from invaris.contract import Contract, ContractError, load_contract, matches_any_glob
+from invaris.contract import (
+    Contract,
+    ContractError,
+    load_contract,
+    matches_any_glob,
+    strip_dot_slash,
+)
 
 MANAGED_MARKER = "# managed-by: invaris"
 AGENTS_START = "<!-- invaris:start -->"
@@ -320,14 +326,14 @@ def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
         resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
         return resolved.relative_to(root).as_posix()
     except ValueError:
-        return raw_path.replace("\\", "/").lstrip("./")
+        return strip_dot_slash(raw_path)
 
 
 def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
     if not _MUTATING_BASH_RE.search(command):
         return None
     for tok in re.findall(r"""[^\s'"`;&|><()]+""", command):
-        cleaned = tok.lstrip("./")
+        cleaned = strip_dot_slash(tok)
         if matches_any_glob(cleaned, protected_globs):
             return cleaned
         if ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs):

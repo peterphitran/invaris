@@ -158,19 +158,21 @@ def _extract_from_longrepr(longrepr: Any) -> dict[str, Any]:
             )
         if tb_frames:
             frames = tb_frames
-    if not exc_msg and isinstance(longrepr, str):
-        lines = [ln.strip() for ln in longrepr.splitlines() if ln.strip()]
-        if lines:
-            last = lines[-1]
-            if ":" in last:
-                head, _, tail = last.partition(":")
+    if not exc_msg:
+        text = longrepr if isinstance(longrepr, str) else str(longrepr or "")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for raw_ln in reversed(lines):
+            cand = raw_ln[1:].strip() if raw_ln.startswith("E ") else raw_ln
+            if ":" in cand:
+                head, _, tail = cand.partition(":")
                 if head.strip().isidentifier():
                     exc_type = head.strip()
                     exc_msg = tail.strip()[:240]
-                else:
-                    exc_msg = last[:240]
-            else:
-                exc_msg = last[:240]
+                    break
+        if not exc_msg and lines:
+            last = lines[-1]
+            cand = last[1:].strip() if last.startswith("E ") else last
+            exc_msg = cand[:240]
     return {"exc_type": exc_type, "exc_message": exc_msg, "frames": frames}
 
 

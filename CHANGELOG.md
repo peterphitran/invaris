@@ -5,6 +5,30 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-11-28
+
+### Fixed
+
+- **Gate 1 `HEAD` collection-error attribution and base-probe fail-closed guards.**
+  - `src/invaris/head_baseline.py` no longer demotes candidate `call`/`setup`/`teardown` test failures to `pre_existing` when `HEAD` fails during `collect` (for example, when gitignored generated files or unbuilt extensions are absent from the detached worktree). Collection-phase demotion now requires a matching `(phase="collect", exc_type)` signature; mismatches remain blocking (`unknown`, uncached) and surface a `head_baseline_error` gap.
+  - `src/invaris/_plugins/invaris_gate1_plugin.py` parses exception types and messages from pytest `CollectErrorRepr` text rather than falling back to generic `Error`.
+  - `src/invaris/base_probe.py` rejects `HEAD` collection failures (`rc=2`) in `_resolve_head_nodeids` and classifies `HEAD` collection/import errors for modules that are neither changed nor overlaid as uncached `inconclusive` rather than falsely claiming `discriminating` `PASS`.
+- **Non-Python-only patch detection and cache invalidation in Gate 1.**
+  - `src/invaris/adapters/pytest_cov.py` tracks changed non-Python runtime/data/config files (exempting pure documentation/metadata files such as `*.md`, `*.rst`, `LICENSE`, and `.invaris/**`), bypasses the empty-`.py` selection shortcut when they change, and folds a repo-wide non-Python runtime digest into Gate 1 per-test-file closure hashes so data/config edits invalidate cached `PASS` entries and run the test suite.
+- **Gate 0 `forbid_new_skips` AST hardening (`invaris-integrity/4`).**
+  - `src/invaris/integrity.py` detects module-level `pytest.skip(...)`, `pytest.importorskip(...)` (module and function scope), annotated and augmented `pytestmark` assignments (`AnnAssign`/`AugAssign`), aliased imports and local rebinds (`import pytest as pt`, `from pytest import mark as m`, `from pytest import skip as s`), `add_marker(...)` skip/xfail calls in tests and `conftest.py` (including root `conftest.py`), and `collect_ignore` / `collect_ignore_glob` tampering in `conftest.py`.
+- **Gate 0 import-graph attribution for deleted modules, `.pyi` stubs, and non-`src/` layouts.**
+  - `src/invaris/import_graph.py` and `src/invaris/funnel.py` include deleted `HEAD` `.py`/`.pyi` modules when computing reverse importers, map `.pyi` stubs alongside `.py` modules without clobbering, infer package roots for `lib/`, `python/`, `packages/*/`, and `pyproject.toml`-configured paths, and fall back to the `HEAD` static baseline when a changed module resides in an unrecognized non-package subdirectory.
+- **Gate 2 budget exhaustion and advisory medium-tier error isolation.**
+  - `src/invaris/mutator.py` separates budget-truncated/unscheduled mutants (`unevaluated`) from genuine per-mutant `timeout` results, refuses to dispatch mutants when remaining time is below `per_mutant_timeout`, and fails closed (`INCONCLUSIVE` with `mutation_budget_exhausted`) when blocking mutants remain unevaluated or 0 mutants are evaluated.
+  - Advisory medium-tier mutation errors (`mutate_medium = true`, `strict_medium_mutation = false`, no blocking high-risk files) record explicit `gaps[]` entries with `decisive=False` instead of turning the overall verdict `INCONCLUSIVE`.
+- **Gate 1 `-x` / `--maxfail` partial-run cache protection.**
+  - `src/invaris/pytest_targets.py` strips early-exit flags (`-x`, `--exitfirst`, `--maxfail`, `--sw`, `--stepwise`) from Gate 1 extra pytest args, and `src/invaris/adapters/pytest_cov.py` only writes `PASS` cache entries for test files whose requested nodeids all reported completion with at least one passed test.
+- **Path normalization, mirror symlink containment, and subprocess process-group cleanup.**
+  - Replaced character-set `.lstrip("./")` with literal `strip_dot_slash` across `contract.py`, `mutator.py`, and `harness_sync.py` so root files like `coverage.py`, `mypy_cache/x.py`, and `invaris/contract.toml` are not misclassified as dot-prefixed artifacts or protected paths.
+  - Hardened `src/invaris/mutator.py` mirror creation to never recreate symlinks or follow symlinks escaping the repo root, failing closed with `unsafe_symlink` on external symlinked blocking targets.
+  - Updated `src/invaris/adapters/base.py` to launch POSIX subprocesses in their own session (`start_new_session=True`) and `SIGKILL` the full process group on timeout so grandchild workers cannot linger.
+
 ## [1.1.0] - 2026-11-27
 
 ### Added

@@ -965,6 +965,15 @@ def test_unverified_rc2_and_all_skipped_rc0_are_uncached_inconclusive(
 
 def test_importorskip_on_head_returns_inconclusive_not_tautological(tmp_path: Path) -> None:
     repo = _make_probe_repo(tmp_path, "importorskip_repo", probe_mode="strict")
+    cpath = repo / ".invaris" / "contract.toml"
+    cpath.write_text(
+        cpath.read_text(encoding="utf-8").replace(
+            "forbid_new_skips = true", "forbid_new_skips = false"
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".invaris/contract.toml")
+    _git(repo, "commit", "-m", "allow importorskip for base probe test")
     assert verify_patch(repo, max_gate=1)["verdict"] == PASS
 
     (repo / "src" / "calc" / "optmod.py").write_text(

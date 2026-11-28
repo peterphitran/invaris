@@ -26,7 +26,7 @@ from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence_db import EvidenceDB, EvidenceDBError
 from invaris.head_baseline import _HeadWorktree, run_head_static_baseline
-from invaris.import_graph import bfs, build_import_graph
+from invaris.import_graph import bfs, build_import_graph, detect_source_roots
 from invaris.integrity import (
     INTEGRITY_CHECK_ID,
     INTEGRITY_VERSION,
@@ -444,6 +444,11 @@ def verify_patch(
         head_static_cache_hits = 0
         shared_repo_files: list[str] | None = None
         shared_import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None
+        deleted_py_sources: dict[str, str] = {
+            ch.path: ch.base_content or ""
+            for ch in snapshot.changes
+            if ch.status == "D" and ch.path.endswith((".py", ".pyi"))
+        }
         if not halt_gate0:
             all_cfg = {name for _, _, _, cnames in static_specs for name in cnames}
             shared_repo_files = list_repo_files(root)
@@ -467,8 +472,29 @@ def verify_patch(
                 p in _TYPECHECK_CONFIG_FILES or Path(p).name in _TYPECHECK_CONFIG_FILES
                 for p in changed_set
             ):
-                shared_import_graph = build_import_graph(root, shared_repo_files)
-                typecheck_affected = bfs(changed_py, shared_import_graph[1]) | changed_set
+                shared_import_graph = build_import_graph(
+                    root, shared_repo_files, extra_sources=deleted_py_sources
+                )
+                all_py_union = sorted(
+                    {f for f in shared_repo_files if f.endswith((".py", ".pyi"))}
+                    | set(deleted_py_sources)
+                )
+                source_roots, package_dirs = detect_source_roots(root, all_py_union)
+                source_root_set = set(source_roots)
+                all_resolvable = True
+                for p in changed_py:
+                    parent = Path(p).parent.parts
+                    if (
+                        parent
+                        and parent != (".",)
+                        and parent not in package_dirs
+                        and parent not in source_root_set
+                        and parent[0] != "tests"
+                    ):
+                        all_resolvable = False
+                        break
+                if all_resolvable:
+                    typecheck_affected = bfs(changed_py, shared_import_graph[1]) | changed_set
 
             head_static_wt: _HeadWorktree | None = None
             try:
@@ -697,7 +723,9 @@ def verify_patch(
             if shared_repo_files is None:
                 shared_repo_files = list_repo_files(root)
             if shared_import_graph is None:
-                shared_import_graph = build_import_graph(root, shared_repo_files)
+                shared_import_graph = build_import_graph(
+                    root, shared_repo_files, extra_sources=deleted_py_sources
+                )
             stopped_at_gate = 1
             g1_result = run_gate1(
                 snapshot,
@@ -736,7 +764,9 @@ def verify_patch(
             if shared_repo_files is None:
                 shared_repo_files = list_repo_files(root)
             if shared_import_graph is None:
-                shared_import_graph = build_import_graph(root, shared_repo_files)
+                shared_import_graph = build_import_graph(
+                    root, shared_repo_files, extra_sources=deleted_py_sources
+                )
             g2_result = run_gate2(
                 snapshot,
                 contract,
@@ -756,7 +786,12 @@ def verify_patch(
                 gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)
             else:
                 stopped_at_gate = 2
-                g2_verdict, _g2_reason = aggregate_verdict(g2_result.outcomes)
+                if any(o.decisive for o in g2_result.outcomes):
+                    g2_verdict, _g2_reason = aggregate_verdict(g2_result.outcomes)
+                elif all(o.status == CHECK_PASS for o in g2_result.outcomes):
+                    g2_verdict = PASS
+                else:
+                    g2_verdict = INCONCLUSIVE
                 gates["gate2_diff_mutation"] = g2_result.summary_line(g2_verdict)
                 all_outcomes.extend(g2_result.outcomes)
                 gaps.extend(g2_result.gaps)

@@ -20,14 +20,16 @@ from invaris.snapshot import FileChange, Snapshot
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 INTEGRITY_CHECK_ID = "gate0.integrity"
-INTEGRITY_VERSION = "invaris-integrity/3"
+INTEGRITY_VERSION = "invaris-integrity/4"
 
 _CONTRACT_POSIX = CONTRACT_REL_PATH.as_posix()
 _ONBOARDING_ALLOWED_PATHS = frozenset({_CONTRACT_POSIX, ".invaris/.gitignore", "tach.toml"})
 
 _SKIP_MARK_NAMES = frozenset({"skip", "skipif", "xfail"})
 _UNITTEST_SKIP_NAMES = frozenset({"skip", "skipIf", "skipUnless", "expectedFailure"})
-_RUNTIME_SKIP_CALLS = frozenset({"skip", "xfail", "skipTest"})
+_RUNTIME_SKIP_CALLS = frozenset({"skip", "xfail", "importorskip", "skipTest"})
+_PYTEST_RUNTIME_SKIP_CALLS = frozenset({"skip", "xfail", "importorskip"})
+_CONFTEST_IGNORE_VARS = frozenset({"collect_ignore", "collect_ignore_glob"})
 _ASSERT_CALL_METHODS = frozenset({"raises", "warns", "deprecated_call"})
 
 
@@ -37,6 +39,15 @@ class _TestSymbol:
     kind: Literal["class", "function"]
     lineno: int
     assert_count: int = 0
+
+
+@dataclass
+class _ImportAliases:
+    pytest_mods: set[str]
+    unittest_mods: set[str]
+    mark_aliases: set[str]
+    runtime_skip_aliases: dict[str, str]
+    decorator_skip_aliases: dict[str, str]
 
 
 def _call_or_attr_tail(node: ast.AST) -> list[str]:
@@ -51,16 +62,124 @@ def _call_or_attr_tail(node: ast.AST) -> list[str]:
     return []
 
 
-def _decorator_skip_name(dec: ast.AST) -> str | None:
+def _collect_import_aliases(tree: ast.Module) -> _ImportAliases:
+    pytest_mods: set[str] = {"pytest"}
+    unittest_mods: set[str] = {"unittest"}
+    mark_aliases: set[str] = {"mark"}
+    runtime_skip_aliases: dict[str, str] = {}
+    decorator_skip_aliases: dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name == "pytest":
+                    pytest_mods.add(local)
+                elif alias.name == "unittest":
+                    unittest_mods.add(local)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if mod == "pytest":
+                    if alias.name == "mark":
+                        mark_aliases.add(local)
+                    elif alias.name in _PYTEST_RUNTIME_SKIP_CALLS:
+                        runtime_skip_aliases[local] = f"pytest.{alias.name}"
+                elif mod == "pytest.mark":
+                    if alias.name in _SKIP_MARK_NAMES:
+                        decorator_skip_aliases[local] = f"pytest.mark.{alias.name}"
+                elif mod == "unittest":
+                    if alias.name in _UNITTEST_SKIP_NAMES:
+                        decorator_skip_aliases[local] = f"unittest.{alias.name}"
+                    elif alias.name == "SkipTest":
+                        runtime_skip_aliases[local] = "unittest.SkipTest"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and not isinstance(node.value, ast.Call):
+            rhs = _call_or_attr_tail(node.value)
+            if not rhs:
+                continue
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if not target_names:
+                continue
+            if len(rhs) == 2 and rhs[0] in pytest_mods and rhs[1] == "mark":
+                mark_aliases.update(target_names)
+            elif len(rhs) == 2 and rhs[0] in pytest_mods and rhs[1] in _PYTEST_RUNTIME_SKIP_CALLS:
+                for tn in target_names:
+                    runtime_skip_aliases[tn] = f"pytest.{rhs[1]}"
+            elif len(rhs) == 2 and rhs[0] in mark_aliases and rhs[1] in _SKIP_MARK_NAMES:
+                for tn in target_names:
+                    decorator_skip_aliases[tn] = f"pytest.mark.{rhs[1]}"
+            elif (
+                len(rhs) == 3
+                and rhs[0] in pytest_mods
+                and rhs[1] == "mark"
+                and rhs[2] in _SKIP_MARK_NAMES
+            ):
+                for tn in target_names:
+                    decorator_skip_aliases[tn] = f"pytest.mark.{rhs[2]}"
+            elif len(rhs) == 2 and rhs[0] in unittest_mods and rhs[1] in _UNITTEST_SKIP_NAMES:
+                for tn in target_names:
+                    decorator_skip_aliases[tn] = f"unittest.{rhs[1]}"
+
+    return _ImportAliases(
+        pytest_mods=pytest_mods,
+        unittest_mods=unittest_mods,
+        mark_aliases=mark_aliases,
+        runtime_skip_aliases=runtime_skip_aliases,
+        decorator_skip_aliases=decorator_skip_aliases,
+    )
+
+
+def _decorator_skip_name(dec: ast.AST, aliases: _ImportAliases) -> str | None:
     parts = _call_or_attr_tail(dec)
     if not parts:
         return None
-    if len(parts) >= 2 and parts[-2] == "mark" and parts[-1] in _SKIP_MARK_NAMES:
-        return ".".join(parts[-3:] if len(parts) >= 3 else parts[-2:])
-    if len(parts) >= 2 and parts[-2] == "unittest" and parts[-1] in _UNITTEST_SKIP_NAMES:
-        return ".".join(parts[-2:])
-    if len(parts) == 1 and parts[0] in (_SKIP_MARK_NAMES | _UNITTEST_SKIP_NAMES):
-        return parts[0]
+    if len(parts) >= 2 and parts[-2] in aliases.mark_aliases and parts[-1] in _SKIP_MARK_NAMES:
+        if len(parts) == 2 or parts[-3] in aliases.pytest_mods or parts[-2] == "mark":
+            return f"pytest.mark.{parts[-1]}"
+    if len(parts) >= 2 and parts[-2] in aliases.unittest_mods and parts[-1] in _UNITTEST_SKIP_NAMES:
+        return f"unittest.{parts[-1]}"
+    if len(parts) == 1:
+        if parts[0] in aliases.decorator_skip_aliases:
+            return aliases.decorator_skip_aliases[parts[0]]
+        if parts[0] in (_SKIP_MARK_NAMES | _UNITTEST_SKIP_NAMES):
+            return parts[0]
+    return None
+
+
+def _runtime_skip_call_name(call: ast.Call, aliases: _ImportAliases) -> str | None:
+    parts = _call_or_attr_tail(call.func)
+    if not parts:
+        return None
+    if (
+        len(parts) >= 2
+        and parts[-2] in aliases.pytest_mods
+        and parts[-1] in _PYTEST_RUNTIME_SKIP_CALLS
+    ):
+        return f"pytest.{parts[-1]}"
+    if len(parts) >= 2 and parts[-2] == "self" and parts[-1] == "skipTest":
+        return "self.skipTest"
+    if len(parts) >= 2 and parts[-2] in aliases.unittest_mods and parts[-1] == "SkipTest":
+        return "unittest.SkipTest"
+    if len(parts) == 1 and parts[0] in aliases.runtime_skip_aliases:
+        return aliases.runtime_skip_aliases[parts[0]]
+    if parts[-1] == "add_marker":
+        arg_nodes: list[ast.AST] = [*call.args, *(kw.value for kw in call.keywords)]
+        for arg in arg_nodes:
+            if (
+                isinstance(arg, ast.Constant)
+                and isinstance(arg.value, str)
+                and arg.value in _SKIP_MARK_NAMES
+            ):
+                return f"add_marker({arg.value})"
+            for sub in ast.walk(arg):
+                mark = _decorator_skip_name(sub, aliases)
+                if mark:
+                    return f"add_marker({mark})"
     return None
 
 
@@ -104,48 +223,103 @@ def _extract_test_symbols(tree: ast.Module) -> dict[str, _TestSymbol]:
     return symbols
 
 
-def _extract_skip_markers(tree: ast.Module) -> list[tuple[str, str, int]]:
+def _extract_skip_markers(
+    tree: ast.Module, *, is_conftest: bool = False
+) -> list[tuple[str, str, int]]:
     """Return list of `(scope_qualname, marker_name, lineno)` for skip/xfail markers."""
+    aliases = _collect_import_aliases(tree)
     found: list[tuple[str, str, int]] = []
 
-    def _check_runtime_calls(body: list[ast.stmt], scope: str) -> None:
-        for node in body:
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    parts = _call_or_attr_tail(sub.func)
-                    if (
-                        len(parts) >= 2
-                        and parts[-2] in ("pytest", "self")
-                        and parts[-1] in _RUNTIME_SKIP_CALLS
-                    ):
-                        found.append((scope, ".".join(parts[-2:]), sub.lineno))
+    def _scan_expr_calls(expr: ast.AST, scope: str) -> None:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                call_mark = _runtime_skip_call_name(sub, aliases)
+                if call_mark:
+                    found.append((scope, call_mark, sub.lineno))
 
-    def _visit_body(body: list[ast.stmt], prefix: str) -> None:
+    def _scan_pytestmark_value(value: ast.AST, scope: str, default_ln: int) -> None:
+        for sub in ast.walk(value):
+            if isinstance(sub, ast.Call):
+                continue
+            mark = _decorator_skip_name(sub, aliases)
+            if mark:
+                ln = getattr(sub, "lineno", default_ln)
+                found.append((f"{scope}:pytestmark", mark, ln))
+
+    def _check_runtime_calls(body: list[ast.stmt], scope: str) -> None:
+        for stmt in body:
+            _scan_expr_calls(stmt, scope)
+
+    def _visit_body(body: list[ast.stmt], prefix: str, scope: str) -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
                 qname = f"{prefix}{node.name}"
                 for dec in node.decorator_list:
-                    mark = _decorator_skip_name(dec)
+                    mark = _decorator_skip_name(dec, aliases)
                     if mark:
                         found.append((qname, mark, dec.lineno))
-                _visit_body(node.body, f"{qname}.")
+                _visit_body(node.body, f"{qname}.", qname)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qname = f"{prefix}{node.name}"
                 for dec in node.decorator_list:
-                    mark = _decorator_skip_name(dec)
+                    mark = _decorator_skip_name(dec, aliases)
                     if mark:
                         found.append((qname, mark, dec.lineno))
                 _check_runtime_calls(node.body, qname)
             elif isinstance(node, ast.Assign):
                 targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
                 if "pytestmark" in targets:
-                    for sub in ast.walk(node.value):
-                        mark = _decorator_skip_name(sub)
-                        if mark and not isinstance(sub, ast.Call):
-                            ln = getattr(sub, "lineno", node.lineno)
-                            found.append(("<module>:pytestmark", mark, ln))
+                    _scan_pytestmark_value(node.value, scope, node.lineno)
+                if is_conftest:
+                    for tname in targets:
+                        if tname in _CONFTEST_IGNORE_VARS:
+                            found.append((f"{scope}:{tname}", tname, node.lineno))
+                _scan_expr_calls(node.value, scope)
+            elif isinstance(node, ast.AnnAssign):
+                tname = node.target.id if isinstance(node.target, ast.Name) else ""
+                if tname == "pytestmark" and node.value is not None:
+                    _scan_pytestmark_value(node.value, scope, node.lineno)
+                if is_conftest and tname in _CONFTEST_IGNORE_VARS:
+                    found.append((f"{scope}:{tname}", tname, node.lineno))
+                if node.value is not None:
+                    _scan_expr_calls(node.value, scope)
+            elif isinstance(node, ast.AugAssign):
+                tname = node.target.id if isinstance(node.target, ast.Name) else ""
+                if tname == "pytestmark":
+                    _scan_pytestmark_value(node.value, scope, node.lineno)
+                if is_conftest and tname in _CONFTEST_IGNORE_VARS:
+                    found.append((f"{scope}:{tname}", tname, node.lineno))
+                _scan_expr_calls(node.value, scope)
+            elif isinstance(node, ast.If):
+                _scan_expr_calls(node.test, scope)
+                _visit_body(node.body, prefix, scope)
+                _visit_body(node.orelse, prefix, scope)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _scan_expr_calls(node.iter, scope)
+                _visit_body(node.body, prefix, scope)
+                _visit_body(node.orelse, prefix, scope)
+            elif isinstance(node, ast.While):
+                _scan_expr_calls(node.test, scope)
+                _visit_body(node.body, prefix, scope)
+                _visit_body(node.orelse, prefix, scope)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    _scan_expr_calls(item.context_expr, scope)
+                _visit_body(node.body, prefix, scope)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                _visit_body(node.body, prefix, scope)
+                for handler in node.handlers:
+                    _visit_body(handler.body, prefix, scope)
+                _visit_body(node.orelse, prefix, scope)
+                _visit_body(node.finalbody, prefix, scope)
+            elif isinstance(node, ast.Match):
+                _scan_expr_calls(node.subject, scope)
+                for case in node.cases:
+                    _visit_body(case.body, prefix, scope)
+            else:
+                _scan_expr_calls(node, scope)
 
-    _visit_body(tree.body, "")
+    _visit_body(tree.body, "", "<module>")
     return found
 
 
@@ -200,7 +374,9 @@ def _added_line_numbers(base_source: str | None, work_source: str) -> set[int]:
     return added
 
 
-def _check_test_file(change: FileChange, contract: Contract) -> list[Finding]:
+def _check_test_file(
+    change: FileChange, contract: Contract, *, is_conftest: bool = False
+) -> list[Finding]:
     findings: list[Finding] = []
     path = change.path
     if change.status == "D" or change.working_content is None:
@@ -277,9 +453,11 @@ def _check_test_file(change: FileChange, contract: Contract) -> list[Finding]:
     if contract.integrity.forbid_new_skips:
         base_skips = Counter(
             (scope, mark)
-            for scope, mark, _ln in (_extract_skip_markers(base_tree) if base_tree else [])
+            for scope, mark, _ln in (
+                _extract_skip_markers(base_tree, is_conftest=is_conftest) if base_tree else []
+            )
         )
-        work_marks = _extract_skip_markers(work_tree)
+        work_marks = _extract_skip_markers(work_tree, is_conftest=is_conftest)
         seen_work: Counter[tuple[str, str]] = Counter()
         for scope, mark, lineno in work_marks:
             key = (scope, mark)
@@ -434,8 +612,9 @@ def check_integrity(
                     ),
                 )
             )
-        if matches_any_glob(change.path, contract.integrity.protected_test_globs):
-            findings.extend(_check_test_file(change, contract))
+        is_conftest = Path(change.path).name == "conftest.py"
+        if matches_any_glob(change.path, contract.integrity.protected_test_globs) or is_conftest:
+            findings.extend(_check_test_file(change, contract, is_conftest=is_conftest))
         findings.extend(_check_inline_suppressions(change, contract))
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)

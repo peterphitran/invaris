@@ -22,9 +22,17 @@ class ContractError(ValueError):
     """Raised when `.invaris/contract.toml` is missing, malformed, or violates schema rules."""
 
 
+def strip_dot_slash(path: str) -> str:
+    """Normalize separators and strip only literal leading `./` or `/` prefixes."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./") or norm.startswith("/"):
+        norm = norm[2:] if norm.startswith("./") else norm[1:]
+    return norm
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """Translate a POSIX glob (supporting `**`, `*`, `?`) to an anchored regex."""
-    pat = pattern.replace("\\", "/").lstrip("./")
+    pat = strip_dot_slash(pattern)
     parts: list[str] = ["^"]
     i, n = 0, len(pat)
     while i < n:
@@ -51,7 +59,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 
 def matches_glob(rel_path: str, pattern: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = strip_dot_slash(rel_path)
     return _glob_to_regex(pattern).match(norm) is not None
 
 

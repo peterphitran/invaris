@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import time
 import traceback
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
 from invaris.head_baseline import HeadPytestResult, PytestExitCode, _HeadWorktree, run_head_pytest
+from invaris.import_graph import _module_names_for_file, detect_source_roots
 from invaris.pytest_targets import extract_probe_pytest_flags
 from invaris.snapshot import FileChange, Snapshot, sha256_file
 from invaris.test_ast_diff import find_modified_test_nodeids
@@ -296,6 +298,70 @@ def _has_attributable_failure(
     return None
 
 
+_NO_MODULE_RE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
+_CANNOT_IMPORT_RE = re.compile(r"cannot import name ['\"]([^'\"]+)['\"] from ['\"]([^'\"]+)['\"]")
+
+
+def _unrelated_head_import_error(
+    failure_rec: Mapping[str, object],
+    changed_prod_paths: Sequence[str],
+    overlay_paths: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+) -> str:
+    """Return a reason string if a HEAD collect/import failure is for an unrelated module."""
+    exc_type = str(failure_rec.get("exc_type") or "").strip()
+    exc_msg = str(failure_rec.get("exc_message") or "")
+    longrepr = str(failure_rec.get("longrepr") or "")
+    text = f"{exc_msg}\n{longrepr}"
+    is_import_err = exc_type in ("ModuleNotFoundError", "ImportError") or (
+        "ModuleNotFoundError" in text or "ImportError" in text
+    )
+    if not is_import_err:
+        return ""
+
+    all_changed = [_norm_posix(p) for p in (*changed_prod_paths, *overlay_paths) if p]
+    if repo_root is not None:
+        source_roots, _ = detect_source_roots(repo_root, all_changed)
+    else:
+        source_roots = [(), ("src",), ("lib",), ("python",)]
+    allowed_mods: set[str] = set()
+    for p in all_changed:
+        allowed_mods.update(_module_names_for_file(p, source_roots))
+
+    def _mod_matches(mod: str) -> bool:
+        return any(a == mod or a.startswith(f"{mod}.") for a in allowed_mods)
+
+    m_missing = _NO_MODULE_RE.search(text)
+    if m_missing:
+        missing_mod = m_missing.group(1)
+        if not _mod_matches(missing_mod):
+            return (
+                f"HEAD collection/import failed for unrelated module `{missing_mod}` ({exc_type})"
+            )
+        return ""
+
+    m_from = _CANNOT_IMPORT_RE.search(text)
+    if m_from:
+        sym_name, from_mod = m_from.group(1), m_from.group(2)
+        if from_mod not in allowed_mods and not _mod_matches(f"{from_mod}.{sym_name}"):
+            return (
+                f"HEAD collection/import failed importing `{sym_name}` from unrelated module "
+                f"`{from_mod}` ({exc_type})"
+            )
+        return ""
+
+    allowed_files = set(all_changed)
+    frames = failure_rec.get("frames")
+    if isinstance(frames, list) and frames:
+        last_frame = frames[-1]
+        if isinstance(last_frame, Mapping):
+            fr_file = _norm_posix(str(last_frame.get("file") or ""))
+            if fr_file and fr_file not in allowed_files:
+                return f"HEAD collection/import failed in untouched file `{fr_file}` ({exc_type})"
+    return ""
+
+
 def _resolve_head_nodeids(
     wt: _HeadWorktree,
     base_sha: str,
@@ -362,7 +428,6 @@ def _resolve_head_nodeids(
         or col_res.returncode
         not in (
             PytestExitCode.OK,
-            PytestExitCode.INTERRUPTED,
             PytestExitCode.NO_TESTS_COLLECTED,
         )
     ):
@@ -400,6 +465,8 @@ def _classify_probe_run(
     norm_overlay: list[str],
     norm_deleted: list[str],
     norm_test_paths: list[str],
+    changed_prod_paths: Sequence[str],
+    repo_root: Path,
     remaining: float,
     raw_out: str,
     elapsed_ms: int,
@@ -461,6 +528,15 @@ def _classify_probe_run(
                 f"base probe exited {run_res.returncode} with no failure attributable "
                 "to target or overlay test files",
             )
+        if (
+            run_res.returncode == PytestExitCode.INTERRUPTED
+            or str(matched.get("phase") or "") == "collect"
+        ):
+            unrelated_err = _unrelated_head_import_error(
+                matched, changed_prod_paths, norm_overlay, repo_root=repo_root
+            )
+            if unrelated_err:
+                return _inc("base_probe_head_import_error", unrelated_err)
         exc_t = str(matched.get("exc_type") or "Error")
         if run_res.returncode == PytestExitCode.INTERRUPTED:
             reason = f"collection/import failure on HEAD ({exc_t}, rc=2)"
@@ -563,6 +639,7 @@ def probe_new_tests_on_base(
     python_exe: str,
     timeout_s: float,
     *,
+    changed_prod_paths: Sequence[str] | None = None,
     deleted_overlay_paths: Sequence[str] = (),
     extra_flags: Sequence[str] = (),
     db: EvidenceDB | None = None,
@@ -576,6 +653,13 @@ def probe_new_tests_on_base(
     norm_test_paths = sorted({_norm_posix(p) for p in changed_test_paths})
     norm_overlay = sorted({_norm_posix(p) for p in overlay_paths})
     norm_deleted = sorted({_norm_posix(p) for p in deleted_overlay_paths})
+    if changed_prod_paths is not None:
+        norm_changed_prod = sorted({_norm_posix(p) for p in changed_prod_paths if p})
+    else:
+        overlay_set = set(norm_overlay) | set(norm_deleted)
+        norm_changed_prod = sorted(
+            _norm_posix(p) for p in changes_by_path if _norm_posix(p) not in overlay_set
+        )
     norm_extra_flags = list(extra_flags)
     cand_set = {
         _norm_posix(n)
@@ -743,6 +827,8 @@ def probe_new_tests_on_base(
                 norm_overlay=norm_overlay,
                 norm_deleted=norm_deleted,
                 norm_test_paths=norm_test_paths,
+                changed_prod_paths=norm_changed_prod,
+                repo_root=repo_root,
                 remaining=remaining,
                 raw_out="\n".join(raw_logs),
                 elapsed_ms=int((time.monotonic() - t0) * 1000),
@@ -845,6 +931,7 @@ def run_gate1_base_probe(
         candidate_nodeids,
         g1_result.python_exe or resolve_repo_python(snapshot.repo_root, contract),
         probe_timeout,
+        changed_prod_paths=plan.changed_prod,
         deleted_overlay_paths=plan.overlay_delete,
         extra_flags=extra_flags,
         db=db,

@@ -106,6 +106,55 @@ _FLAGS_WITH_VALUE = frozenset(
 )
 
 
+_EARLY_EXIT_FLAGS = frozenset(
+    {"-x", "--exitfirst", "--sw", "--stepwise", "--stepwise-skip", "--sw-skip"}
+)
+
+
+def strip_early_exit_pytest_args(args: Sequence[str], *, fallback_quiet: bool = True) -> list[str]:
+    """Remove early-exit pytest flags (`-x`, `--maxfail`, `--sw`) so Gate 1 runs completely."""
+    cleaned: list[str] = []
+    i = 0
+    after_double_dash = False
+    while i < len(args):
+        tok = args[i]
+        if after_double_dash:
+            cleaned.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            cleaned.append(tok)
+            i += 1
+            continue
+        if tok in _EARLY_EXIT_FLAGS:
+            i += 1
+            continue
+        if tok == "--maxfail":
+            i += 2
+            continue
+        if tok.startswith("--maxfail="):
+            i += 1
+            continue
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and "x" in tok[1:]
+            and all(ch in "qvxs" for ch in tok[1:])
+        ):
+            rem = tok[1:].replace("x", "")
+            if rem:
+                cleaned.append(f"-{rem}")
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    if not cleaned and fallback_quiet:
+        return ["-q"]
+    return cleaned
+
+
 def extract_extra_pytest_args(test_cmd: Sequence[str] | None) -> list[str]:
     """Return user-configured pytest arguments stripped of the leading `pytest` executable."""
     if not test_cmd:
@@ -120,20 +169,14 @@ def extract_extra_pytest_args(test_cmd: Sequence[str] | None) -> list[str]:
 
 def extract_probe_pytest_flags(test_cmd: Sequence[str] | None) -> list[str]:
     """Extract flag-only pytest args from `[tools].test` for isolated HEAD probe runs."""
-    raw = extract_extra_pytest_args(test_cmd)
+    raw = strip_early_exit_pytest_args(extract_extra_pytest_args(test_cmd), fallback_quiet=False)
     flags: list[str] = []
     i = 0
     while i < len(raw):
         tok = raw[i]
         if tok == "--":
             break
-        if tok in ("-q", "--quiet", "-x", "--exitfirst", "--no-header"):
-            i += 1
-            continue
-        if tok == "--maxfail":
-            i += 2
-            continue
-        if tok.startswith("--maxfail="):
+        if tok in ("-q", "--quiet", "--no-header"):
             i += 1
             continue
         if tok in _FLAGS_WITH_VALUE:

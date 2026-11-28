@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from invaris.adapters.base import run_command, to_rel_path
-from invaris.contract import Contract, matches_any_glob, resolve_repo_python
+from invaris.contract import Contract, matches_any_glob, resolve_repo_python, strip_dot_slash
 from invaris.coverage_sqlite import (
     extract_coverage_from_sqlite as _extract_coverage_from_sqlite,
 )
@@ -34,6 +34,7 @@ from invaris.pytest_targets import (
     build_pytest_env,
     build_pytest_target_plan,
     extract_extra_pytest_args,
+    strip_early_exit_pytest_args,
 )
 from invaris.snapshot import (
     FileChange,
@@ -277,6 +278,41 @@ def _inconclusive_gate1(
     )
 
 
+_PURE_DOC_SUFFIXES = frozenset({".md", ".rst", ".adoc"})
+_PURE_DOC_NAMES = frozenset(
+    {
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "COPYING",
+        "NOTICE",
+        "CHANGELOG",
+        "CHANGELOG.md",
+        "README",
+        "README.md",
+        "README.rst",
+        "README.txt",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+        "AGENTS.md",
+        "CLAUDE.md",
+    }
+)
+
+
+def _is_pure_doc_or_meta_file(rel_path: str) -> bool:
+    norm = strip_dot_slash(rel_path)
+    if norm.startswith((".invaris/", ".claude/", ".cursor/")):
+        return True
+    p = Path(norm)
+    if p.suffix.lower() in _PURE_DOC_SUFFIXES:
+        return True
+    if p.name in _PURE_DOC_NAMES:
+        return True
+    return norm.startswith("docs/") and p.suffix.lower() == ".txt"
+
+
 def _select_impacted_tests(
     snapshot: Snapshot,
     contract: Contract,
@@ -287,6 +323,11 @@ def _select_impacted_tests(
 ) -> tuple[list[str], bool, bool, bool]:
     """Return `(selected_nodes, warm, seeding_run, from_file_level_ast)`."""
     changed_py = [c.path for c in snapshot.changes if c.path.endswith((".py", ".pyi"))]
+    changed_non_py = [
+        c.path
+        for c in snapshot.changes
+        if not c.path.endswith((".py", ".pyi")) and not _is_pure_doc_or_meta_file(c.path)
+    ]
     changed_conftest_dirs = [
         "" if str(Path(c.path).parent) in ("", ".") else Path(c.path).parent.as_posix()
         for c in snapshot.changes
@@ -311,12 +352,12 @@ def _select_impacted_tests(
             if nid.split("::", 1)[0] in affected
             or under_any_dir(nid.split("::", 1)[0], changed_conftest_dirs)
         }
-        if pytest_cfg_changed or (not selected_set and not changed_py):
+        if pytest_cfg_changed or changed_non_py or (not selected_set and not changed_py):
             return collected_nodeids[: contract.budgets.cold_start_max_tests], False, True, False
         return sorted(selected_set), False, True, True
 
     db.prune_impact_map(collected_set)
-    if pytest_cfg_changed:
+    if pytest_cfg_changed or changed_non_py:
         return list(collected_nodeids), True, False, False
     affected = bfs(changed_py, importers_of)
     from_map = db.tests_impacted_by_files(sorted(affected))
@@ -754,7 +795,29 @@ def run_gate1(
         import_graph if import_graph is not None else build_import_graph(root, repo_file_list)
     )
     pytest_cfg_present = [f for f in PYTEST_CONFIG_FILES if f in repo_file_set]
-    extra_args = extract_extra_pytest_args(contract.tools.test)
+    extra_args = strip_early_exit_pytest_args(extract_extra_pytest_args(contract.tools.test))
+    changed_non_py = [
+        c.path
+        for c in snapshot.changes
+        if not c.path.endswith((".py", ".pyi")) and not _is_pure_doc_or_meta_file(c.path)
+    ]
+    non_py_runtime_files = sorted(
+        f
+        for f in repo_file_set
+        if not f.endswith((".py", ".pyi")) and not _is_pure_doc_or_meta_file(f)
+    )
+    deleted_non_py = sorted(
+        c.path
+        for c in snapshot.changes
+        if c.status == "D"
+        and not c.path.endswith((".py", ".pyi"))
+        and not _is_pure_doc_or_meta_file(c.path)
+    )
+    non_py_digest = compute_closure_hash(
+        root,
+        non_py_runtime_files,
+        extra_tokens=[f"del:{p}" for p in deleted_non_py],
+    )
 
     with tempfile.TemporaryDirectory(prefix="inv24-g1-") as tmp_str:
         tmp_dir = Path(tmp_str)
@@ -849,7 +912,13 @@ def run_gate1(
             return compute_closure_hash(
                 root,
                 closure_paths,
-                extra_tokens=[f"gate1.pytest:{tfile}", tool_ver, *extra_args, *sorted(nodes)],
+                extra_tokens=[
+                    f"gate1.pytest:{tfile}",
+                    tool_ver,
+                    f"nonpy:{non_py_digest}",
+                    *extra_args,
+                    *sorted(nodes),
+                ],
             )
 
         def _test_file_maps_to_changed(tfile: str) -> bool:
@@ -1008,10 +1077,14 @@ def run_gate1(
             run_failures = [
                 TestFailure.from_plugin_dict(f) for f in (run_data.get("failures") or [])
             ]
-            passed_nodes = list(run_data.get("passed") or [])
-            skipped_nodes = list(run_data.get("skipped") or [])
-            failed_node_set = {f.nodeid for f in run_failures if f.nodeid}
-            ran_tests = len(set(passed_nodes) | set(skipped_nodes) | failed_node_set)
+            passed_nodes = [strip_dot_slash(str(n)) for n in (run_data.get("passed") or []) if n]
+            skipped_nodes = [strip_dot_slash(str(n)) for n in (run_data.get("skipped") or []) if n]
+            failed_node_set = {strip_dot_slash(f.nodeid) for f in run_failures if f.nodeid}
+            reported_nodes = set(passed_nodes) | set(skipped_nodes) | failed_node_set
+            ran_tests = len(reported_nodes)
+            passed_by_file: dict[str, set[str]] = {}
+            for nid in passed_nodes:
+                passed_by_file.setdefault(nid.split("::", 1)[0], set()).add(nid)
 
             if run_res.returncode not in (0, 1, 5) and not run_failures:
                 return _fail_closed(
@@ -1021,12 +1094,17 @@ def run_gate1(
                 )
 
             if run_res.returncode in (0, 1):
+                requested_by_file: dict[str, list[str]] = {}
                 for nid in nodes_to_run:
-                    ran_by_file.setdefault(nid.split("::", 1)[0], []).append(nid)
+                    norm_nid = strip_dot_slash(nid)
+                    requested_by_file.setdefault(norm_nid.split("::", 1)[0], []).append(norm_nid)
                 for raw_f in run_data.get("failures") or []:
                     fail_by_file.setdefault(
-                        str(raw_f.get("nodeid", "")).split("::", 1)[0], []
+                        strip_dot_slash(str(raw_f.get("nodeid", ""))).split("::", 1)[0], []
                     ).append(raw_f)
+                for tfile, fnodes in requested_by_file.items():
+                    if fnodes and all(nid in reported_nodes for nid in fnodes):
+                        ran_by_file[tfile] = fnodes
 
             if cov_data_file.is_file():
                 impact_map, fresh_raw_tf_cov, fresh_import_cov, sqlite_ok = (
@@ -1088,11 +1166,11 @@ def run_gate1(
                         )
 
             if run_res.returncode in (0, 1):
-                n_ran_total = max(1, len(nodes_to_run))
+                n_ran_total = max(1, ran_tests)
                 for tfile, fnodes in ran_by_file.items():
                     updated_hash = _test_file_closure_hash(tfile, fnodes)
                     tf_closure_hashes[tfile] = updated_hash
-                    if not fail_by_file.get(tfile):
+                    if not fail_by_file.get(tfile) and passed_by_file.get(tfile):
                         _store_test_file_cache(
                             db,
                             tfile,
@@ -1107,6 +1185,13 @@ def run_gate1(
                             pytest_art_rel,
                             coverage_payload=fresh_cov_payload_by_file.get(tfile),
                         )
+
+        if changed_non_py and ran_tests == 0 and cached_tests == 0 and not collect_failures:
+            return _fail_closed(
+                "no_tests_executed",
+                f"Non-Python patch ({', '.join(changed_non_py[:3])}) executed 0 tests.",
+                col_res.combined_output,
+            )
 
         all_failures = collect_failures + cached_failures + run_failures
         need_attr = [
