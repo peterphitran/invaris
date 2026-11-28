@@ -269,19 +269,19 @@ Despite the `REVISE` empirical outcome on cost and latency, M5 stress-tested and
 4. **`205×` faster SQLite `.coverage` context extraction (`dd2e362`).** Reading per-test contexts directly from `.coverage` via stdlib `sqlite3` (instead of `coverage json --show-contexts`) cut export latency from `55.4 s` to `0.27 s` on `attrs`'s 1,404-test suite, eliminating timeouts and making Gate 1 viable on large parametrized suites.
 5. **Gate 0 lazy `HEAD` static baseline attribution (`c61351c`), highlighted by `m5_starlette_04`.** On `m5_starlette_04`, `mypy 2.4.1` reported **13 pre-existing type errors** (11 unique signatures) on untouched `HEAD` code. Gate 0 lazily computed and cached the `HEAD` static baseline in `head_static_cache` and attributed all 13 diagnostics to `pre_existing_failures` across all 4 runs. Treatment completed in 7 turns without chasing pre-existing `mypy` errors and cut billed cost by **`-17.48%` (`-17.5%`)** (`$0.10095` vs. Baseline's `$0.12234`). The same mechanism cleanly filtered 5 pre-existing `mypy 2.4.1` errors each on `m5_starlette_02` and `m5_starlette_03` (plus 4 untouched-file `mypy` errors on `m5_werkzeug_04`).
 
-## 7. Concrete `v1.2` design implications supported by M5 data
+## 7. Concrete `v1.1.0` addendum & `v1.2` design implications supported by M5 data
 
 Every item below maps directly to a measured bottleneck in M5:
 
-1. **Per-mutant caching across test-only edits (primary latency & cost fix).**
+1. **Per-mutant caching across test-only edits — *shipped in `v1.1.0` (`d5fa750`)*.**
    - *Evidence:* Gate 2 accounted for **`424.08 s` (`69.22%`)** of all Invaris time across 27 executions; `m5_attrs_03` (5 Gate 2 runs, `143.72 s`) and `m5_starlette_02` (5 Gate 2 runs, `101.06 s`) repeatedly re-ran 25 mutants after test-only edits that never touched production code.
-   - *Design:* Persist per-mutant outcomes in `evidence.db` keyed by `(prod_file_hash, mutant_fingerprint, impacted_test_closure_hash)` — or, when production hashes are unchanged between consecutive runs, skip already-killed mutants and re-evaluate **only** previously surviving/timed-out mutants against the updated tests. This turns 25-mutant retry runs into 1–4 mutant checks (~2–5 s instead of 25–35 s).
-2. **Two-phase default agent workflow (`--max-gate 1` during iteration, `--max-gate 2` once before finishing).**
-   - *Evidence:* Running `--max-gate 2` on every verification pass triggered 16 intermediate Gate 2 runs (`+23` extra agent turns, `+51.93%` median paired wall-clock) before patches had even stabilized. On `werkzeug` (fewer Gate 2 retries), Treatment already beat Baseline on USD (`-3.08%`) and median wall time (`-5.39%`).
-   - *Design:* Update `invaris sync` (`AGENTS.md` / Cursor / Claude instructions) to recommend `invaris verify --max-gate 1 --json` while iterating on implementation and tests, reserving `invaris verify --max-gate 2 --json` for a single final hardening pass once Gate 0 and Gate 1 are green.
-3. **Prune truthiness-equivalent `return False → return None` mutants in Gate 2.**
-   - *Evidence:* `m5_starlette_02` spent 3 Gate 2 retry loops fighting `return False → return None` inside a private helper checked only for truthiness.
-   - *Design:* Skip `return_to_none` on boolean literal returns (`return False`) when a sibling boolean literal mutation (`False → True`) already covers the branch, preventing equivalent-mutant churn without weakening real branch mutation coverage.
+   - *Shipped implementation (`d5fa750`, §9):* Added the fail-closed two-tier `mutant_cache` SQLite table (Tier 1 file-closure + Tier 2 killing-nodeid AST caching, decoupled from `max_mutants_per_run` truncation), verified with live `m5_starlette_01` (`-49.6%` Gate 2 retry latency) and `m5_attrs_03` (`-47.4%` cached retry latency, `31 → 21` turns) proofs below.
+2. **Two-phase iteration scheduling (`--max-gate 1` while iterating, `--max-gate 2` once at completion) — *primary remaining `v1.2` focus*.**
+   - *Evidence:* Even with per-mutant caching in `d5fa750`, running `--max-gate 2` eagerly on every verification pass still triggered 16 intermediate Gate 2 runs in M5 (`+23` extra agent turns, `+51.93%` median paired wall-clock) and 7 Gate 2 runs on the `m5_attrs_03` spot-check (keeping USD flat at `+1.9%` despite `-10` fewer turns). On `werkzeug` (fewer Gate 2 retries), Treatment already beat Baseline on USD (`-3.08%`) and median wall time (`-5.39%`).
+   - *Design:* Update `invaris sync` (`AGENTS.md` / Cursor / Claude instructions) and default workflow guidance to run `invaris verify --max-gate 1 --json` while iterating on implementation and tests, reserving `invaris verify --max-gate 2 --json` for a single final hardening pass once Gate 0 and Gate 1 are green.
+3. **Evaluate truthiness-equivalent `return False → return None` mutants in Gate 2 (deferred to `v1.2`).**
+   - *Evidence:* `m5_starlette_02` spent 3 Gate 2 retry loops fighting `return False → return None` inside a private helper checked only for truthiness (note: the post-M5 mutator audit confirmed no mutator operators were weakened in `v1.1.0`, as all other audited `m5_attrs_03` and `m5_starlette_02` survivors exposed real untested behavior or dead guards).
+   - *Design:* Optionally prune `return_to_none` on boolean literal returns (`return False`) only when a sibling boolean literal mutation (`False → True`) already covers the branch.
 4. **Harness & benchmark hygiene (no Gate 0 suppression pattern gap).**
    - *Evidence:* Autopsy 2 confirmed Gate 0's net-count inline-suppression check (`src/invaris/integrity.py`) has **zero pattern gap** (blocked 4 net new suppressions, allowed 1 preserved pre-existing comment). Two evaluation-harness fixes remain for future benchmarks: (a) compute net suppression deltas (`added - removed` per file) in `experiments/v1_m5/run_m5.py` rather than counting raw `+` lines, and (b) audit prompts against case-sensitive exception-message regexes in upstream hidden tests (as in `m5_attrs_01`).
 
@@ -306,3 +306,54 @@ Every item below maps directly to a measured bottleneck in M5:
 - `m5_attrs_01`: Baseline `8d7aa951-60b8-5c36-bde4-8cd6fc49bbb9` | Treatment `0172246a-6cf6-5cfb-84b2-c1b197130946`
 - `m5_attrs_02`: Baseline `da76e815-c7cd-5cd8-8aa8-ae00a413df17` | Treatment `5315c006-a7dc-5574-90c5-0648ab89b7ce`
 - `m5_attrs_03`: Baseline `a46b6c00-448d-51c8-a9ca-60c0116cec96` | Treatment `a1d1059b-e21e-586c-a0ac-ae9ae2d59091`
+
+## 9. Post-M5 Addendum (`d5fa750`, shipped in `v1.1.0`)
+
+*Note: All frozen 11-task M5 tables, aggregates, and the pre-registered **`REVISE`** verdict above (§1–§6, §8) are unchanged. The measurements below evaluate the follow-up two-tier per-mutant Gate 2 cache landed in commit `d5fa750` (included in `v1.1.0`, backed by 120 passing tests) without altering `.invaris-m5/state.json` or `.invaris-m5/summary.json`.*
+
+### 9.1 Redundant Gate 2 retry root causes found in the M5 audit
+
+Auditing the four heaviest Gate 2 retry loops in M5 (`m5_attrs_03`, `m5_starlette_02`, `m5_starlette_01`, and `m5_werkzeug_03`: 16 Gate 2 runs total, 12 retries after initial cold runs) showed that **10/12 retries (83.3%)** had at least one unchanged production file (identical working trees or test-only edits):
+
+1. **`max_mutants_per_run` truncation bypassed file-level caching.** Whenever a production file hit `max_mutants_per_run = 25` (`per_file_complete = False`), Invaris skipped storing a file-level cache entry — even on identical-tree reruns. On `m5_attrs_03`, two identical-`candidate_hash` retries on `src/attr/validators.py` wasted `52.59 s`; on `m5_starlette_02`, an identical-`candidate_hash` retry on `starlette/_utils.py` (capped at 25/62 mutants) wasted `21.32 s`.
+2. **Test-only edits invalidated entire file closures.** Adding or updating a test to kill a single surviving mutant invalidated the file-level cache for every other already-killed mutant whose impacted closure included that test file, re-executing 16–18 already-killed mutants per retry on `m5_attrs_03` and re-running `requests.py` mutants on every `m5_starlette_01` retry.
+
+Commit `d5fa750` resolves both causes with a fail-closed two-tier per-mutant cache (`mutant_cache` SQLite table in `.invaris/evidence.db`): **Tier 1** reuses killed mutants whenever the killing test file and its transitive dependencies (`conftest.py`, imports, ancestor `__init__.py`, pytest config) are unchanged; **Tier 2** reuses killed mutants across edits to the killing test file when the killing test's exact AST (`ast.dump(..., include_attributes=False)`), module preamble, and non-test dependencies are unchanged. `survived`, `timeout`, and `error` outcomes are never cached, and no mutator operators were weakened.
+
+### 9.2 Live `m5_starlette_01` retry timing proof
+
+On a non-destructive throwaway clone of `m5_starlette_01_treatment` (16 diff-scoped mutants across `starlette/middleware/base.py`, `starlette/middleware/gzip.py`, and `starlette/requests.py`; Run 1 reproduces the surviving `bool_and_to_or` mutant on `base.py:161`; Run 2 appends a test to `tests/middleware/test_base.py` to kill it):
+
+| Run | Verdict | Gate 2 wall time | Total `verify` wall time | Mutants executed | `mutants_cached` | Cache breakdown | Gateway overhead |
+|---|---|---:|---:|---:|---:|---|---:|
+| **Run 1 (Cold)** | `FAIL` (13 killed, 1 survived, 2 timeout) | `15.97 s` | `25.56 s` | `16 / 16` | `0` | — | `1,028 ms` |
+| **Run 2 (Cached retry)** | `PASS` (14 killed, 0 survived, 2 timeout) | **`8.05 s` (`-49.6%`)** | **`12.09 s` (`-52.7%`)** | **`3 / 16`** | **`13`** (`13/13` killed) | `6` Tier 1 (`gzip.py`), `7` Tier 2 (`requests.py` + `base.py`) | `539 ms` |
+
+Every previously killed mutant (**`13/13` = 100%**) hit cache despite editing `tests/middleware/test_base.py`, while both infinite-loop `timeout` mutants properly re-executed uncached (fail-closed).
+
+### 9.3 Isolated `m5_attrs_03` treatment spot-check (`c61351c` vs. `d5fa750`)
+
+To test end-to-end agent behavior on M5's heaviest Gate 2 retry task under identical conditions (`anthropic/claude-sonnet-5-5`, `--effort medium`, exact 6 tools, stripped `dbb25ce347` workspace, identical frozen prompt and contract; session `a39943a1-50e3-5c03-a16c-6cf6ef1b2ce7`, persisted at `.invaris-m5/spotcheck-d5fa750-m5_attrs_03.json`):
+
+| Metric (`m5_attrs_03` Treatment) | Frozen M5 (`c61351c`, pre-cache) | Post-M5 Spot-Check (`d5fa750`, cached) | Delta (`d5fa750` vs. `c61351c`) |
+|---|---:|---:|---:|
+| Hidden acceptance / existing suite / static clean | PASS / 0 reg / clean | **PASS / 0 reg / clean** | Tied (`100%` clean) |
+| Offline `base_probe` / inline suppressions (raw/net) | `disc` (21) / `0/0` | **`disc` (9) / `0/0`** | Tied (`0` suppressions) |
+| Turns | `31` | **`21`** | **`-10` (`-32.3%`)** (below 30-turn cap and Baseline's 27) |
+| `hit_turn_cap` / `budget_starved` | `true` / `true` | **`false` / `false`** | **Eliminated cap hit** |
+| Total session wall-clock time | `250.50 s` | **`227.41 s`** | **`-23.09 s` (`-9.2%`)** |
+| `invaris verify` DB runs / Gate 2 runs | `6` / `5` | `8` / `7` (2 cold + 5 cached) | `+2` verify / `+2` G2 runs |
+| Total Gate 2 wall time | `143.72 s` | **`117.54 s`** | **`-26.18 s` (`-18.2%`)** despite +2 G2 runs |
+| Mean Gate 2 time per run (cached retries vs. cold) | `28.74 s/run` (all uncached) | **`16.79 s/run`** (`13.35 s` cached vs. `25.39 s` cold) | **`-41.6%`/run** (`-47.4%` on cached retries) |
+| `mutants_cached` (total across runs) | `0` | **`80`** (`16`/run × 5 retries) | **`+80` cached mutant executions** |
+| Weighted gateway overhead (`overhead / elapsed`) | `2.07%` | `3.61%` | Well below `15%` cap |
+| Adherence (`verify/query/repro` vs. raw `p/r/m`) | `6/0/2` vs. `6/0/0` | **`9/0/1` vs. `0/1/0`** | `0` raw `pytest` |
+| Input tokens (cache read / cache write) | `1,055,381` (`1,023,213` / `32,094`) | `665,268` (`622,787` / `42,435`) | `-37.0%` input (`+32.2%` cache write) |
+| Output tokens | `9,184` | `9,682` | `+5.4%` |
+| Billed USD | `$0.32269` | **`$0.32893`** | **`+$0.00624` (`+1.9%`)** |
+
+**Honest takeaways from the spot-check:**
+
+- **Cap hit eliminated and per-run Gate 2 latency nearly halved.** `d5fa750` beat the 30-turn cap cleanly (`21` turns vs. `31`, `hit_turn_cap = false`, `budget_starved = false`), cut cached Gate 2 retry latency by **`-47.4%`** (`13.35 s` mean across 5 cached retries vs. `25.39 s` across 2 cold runs; `-41.6%` mean across all 7 Gate 2 runs vs. `c61351c`), and reduced total Gate 2 wall time (`-18.2%`) and session wall clock (`-9.2%`) even while running 2 more Gate 2 iterations than `c61351c`.
+- **Fail-closed invalidation worked live.** Editing production code before Run 5 cleanly invalidated the cache (`mutants_cached = 0`, `25.46 s`), and editing `TestHashPrecedence::test_validators_slotted` between Runs 7 and 8 cleanly invalidated the 8 mutants killed by that test while keeping the other 16 unchanged mutants cached (`mutants_cached = 16`, `13.21 s`).
+- **USD stayed flat (`+1.9%`) under eager `--max-gate 2` retries.** Although total input tokens dropped `-37.0%`, single-run variance in higher-priced cache-write (`+10.3K`) and output (`+498`) tokens across 7 eager Gate 2 iterations offset the cache-read savings. Per-mutant caching removes redundant Gate 2 work within a retry loop, while **two-phase iteration scheduling (`--max-gate 1` while iterating, `--max-gate 2` once at completion)** remains the primary `v1.2` lever to reduce Gate 2 invocation count and convert latency reductions into consistent USD wins.
