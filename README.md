@@ -164,11 +164,16 @@ Caveats and v1.0 fixes:
 - **v1.0 fixes for M4.1 friction.** M4.1 ran with sequential Gate 2 (`max_workers = 1` equivalent) and repo-wide `ruff format` hints (`m4_click_01` reformatted 12 unrelated files). Invaris v1.0 adds parallel Gate 2 execution (`gate2.max_workers = 4` by default) and changed-file-scoped `ruff format` checks with scoped reproducers.
 - **Evaluation driver provenance.** [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py) is the script that executed M4 and M4.1. Anyone can inspect the 9 task commits, verbatim prompts, and hidden-test isolation logic, or run `prepare` and `evaluate` locally with Git, `uv`, and `pytest`. The `launch` and `run-batch` subcommands call the `lor` CLI (`lor session start`, `watch`, `inspect`, `list`) to spawn and meter subagents, so re-running live agent sessions outside Lor requires swapping those calls for your own runner.
 
+### Milestone 5 (multi-file OSS follow-up — `REVISE`)
+
+On a harder 11-task multi-file corpus (`werkzeug`, `starlette`, `attrs`; 22 paired `anthropic/claude-sonnet-5-5` runs), Invaris v1.1.0 landed at a pre-registered `REVISE` verdict: it validated reliably (`0/47` `INCONCLUSIVE`, `3.98%` weighted overhead, `0` vs. `4` net new inline suppressions, and `-17.5%` USD on brownfield `m5_starlette_04` via lazy `HEAD` static attribution), while Baseline hit an `11/11` hidden-pass and `0.0%` tautological ceiling and Treatment missed `1` task (`10/11`, a single-character exception-message case mismatch on `m5_attrs_01`). Eager uncached Gate 2 mutation testing across 16 multi-file retries (`69.2%` of all verification time) raised billed USD by `+9.40%` and median paired wall-clock time by `+51.9%`, directly motivating per-mutant caching and two-phase (`--max-gate 1` iterate / `--max-gate 2` finish) defaults for v1.2 — see [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and [`docs/v1/m5-results.md`](docs/v1/m5-results.md).
+
 ## Documentation
 
 - Architecture and schema specification: [`docs/v1/SPEC.md`](docs/v1/SPEC.md)
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md)
 - Milestone 4 protocol, results, and driver: [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md), [`docs/v1/m4-results.md`](docs/v1/m4-results.md), [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md), [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py)
+- Milestone 5 protocol, results, and driver: [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md), [`docs/v1/m5-results.md`](docs/v1/m5-results.md), [`experiments/v1_m5/run_m5.py`](experiments/v1_m5/run_m5.py)
 
 ## License
 

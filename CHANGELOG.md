@@ -5,7 +5,7 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - 2026-11-26
+## [1.1.0] - 2026-11-27
 
 ### Added
 
@@ -16,9 +16,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Checks out `HEAD` in an isolated temporary worktree (guarded cleanup in `finally` with startup-level `sitecustomize.py` isolation against editable `.pth` and PEP 660 `sys.meta_path` installs). Overlays only changed/added/deleted test files, `conftest.py`, and dedicated test-directory helpers while keeping production code at `HEAD`, and runs fail-fast `pytest -x` with forwarded `[tools].test` flags via `INVARIS_NODEIDS_FILE`.
   - Classifies verified target/overlay failures on exit codes `1` and `2` (including `ImportError` for new production symbols) as discriminating `PASS`. Exit code `0` with at least one passed test is classified as `tautological_new_tests` (an advisory `gaps[]` entry capped at 10 sample nodeids, or a blocking Gate 1 `FAIL` with isolated `HEAD` `invaris repro --exec` support in `strict` mode). Exit codes `3`/`4`/`5`, unattributed failures, all-skipped runs, isolation breaches, or timeouts are never cached: `strict` mode returns fail-closed `INCONCLUSIVE`, and `advisory` mode records a `gaps[]` entry.
   - Caches deterministic verdicts in SQLite (`base_probe_cache` keyed by `(base_sha, changed_test_files_hash, target_nodeids_hash)`) so subsequent production-only edits reuse cached results without re-running `HEAD`, and attributes probe subprocess time to `tool_elapsed_ms`.
+- **Gate 0 lazy `HEAD` static baseline attribution (`head_static_cache`).**
+  - When `ruff check` or `mypy` reports diagnostics on changed files in brownfield repositories, Gate 0 lazily evaluates the same tool on an isolated `HEAD` worktree, caches per-file signature counts in SQLite (`head_static_cache` keyed by `(base_sha, check_name, tool_version, cmd_hash)`), and attributes matching pre-existing diagnostics to `pre_existing_failures` instead of blocking the patch.
+- **Milestone 5 evaluation.**
+  - Curated 11 multi-file OSS tasks across `werkzeug`, `starlette`, and `attrs`, pre-registered protocol (`docs/v1/m5-protocol.md`), batch evaluation driver (`experiments/v1_m5/run_m5.py`), and transparent `REVISE` results report (`docs/v1/m5-results.md`).
+
+### Changed
+
+- **Direct SQLite `.coverage` context extraction (`205×` faster on large suites).** `src/invaris/adapters/pytest_cov.py` runs `coverage json` without `--show-contexts`, reads per-test contexts directly from `.coverage` via stdlib `sqlite3` (cutting export time from 55.4 s to 0.27 s on `attrs`'s 1,404-test suite), and fails closed as `INCONCLUSIVE` on export errors or timeouts.
+- **Reduced Gate 0 per-run overhead.** Gate 0 adapters reuse the cached `tool_version` from `funnel.py`, and `is_contract_newly_added()` runs once per verification instead of repeating across checks.
 
 ### Fixed
 
+- **Gate 1 cached-test coverage merging.** Persisted per-test coverage payloads in `check_cache` (`coverage_json`) and merged cached test coverage with freshly executed tests so multi-file edit loops preserve accurate diff branch coverage across cache hits.
+- **Clean-tree brownfield attribution.** Fixed `funnel.py` static attribution when verifying clean trees or untouched files with pre-existing linter/typechecker diagnostics.
+- **String `testpaths` support in `pyproject.toml`.** `_detect_test_globs()` in `src/invaris/contract.py` now handles string `testpaths = "tests"` in addition to list form.
 - **First-commit contract onboarding.** Gate 0 integrity checks actual `HEAD` (`git cat-file -e HEAD:.invaris/contract.toml`) rather than `base_ref`. When `.invaris/contract.toml` does not yet exist in `HEAD`, newly added `.invaris/contract.toml`, `.invaris/.gitignore`, and `tach.toml` pass Gate 0 without `--no-verify`. Edits or deletions of already-committed contracts remain blocked, even under older `--base-ref` values.
 - **Adapter package import order.** Made `invaris.adapters` re-export `Gate1Result` and `run_gate1` lazily so importing `invaris.head_baseline` standalone never triggers a circular import.
 
