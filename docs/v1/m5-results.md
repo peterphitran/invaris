@@ -23,6 +23,15 @@ Key empirical findings (no post-hoc rule relaxation):
 
 ## 2. Full 11-task scorecard (22 paired runs)
 
+How to read the metrics in these tables:
+
+- **Hidden acceptance pass (`Hid`) and regressions (`Reg`).** Whether the final patch passed the upstream hidden acceptance tests and left all existing repository tests passing (`0` regressions).
+- **Base probe (`Probe`).** Result of running the patch's new or modified tests against untouched `HEAD`. `disc` (discriminating) means at least one new test failed on untouched `HEAD`, proving the tests actually check the new behavior instead of passing vacuously.
+- **Invaris overhead (`Ov %`).** The share of verification time spent inside Invaris itself (snapshots, AST checks, SQLite cache, verdict formatting) rather than inside `ruff`, `mypy`, `pytest`, and `coverage`. Weighted overhead sums `invaris_overhead_ms` across all 47 runs and divides by total `elapsed_ms` (`24,384 ms / 612,697 ms = 3.98%`).
+- **Tests skipped.** `pytest` test cases skipped by Gate 1 impact selection or cache reuse instead of running the full test suite.
+- **Suppressions (`Suppr r/n`).** Raw added inline suppression lines (`# noqa`, `# type: ignore`) versus net new suppressions after accounting for pre-existing suppressions preserved on moved lines.
+- **Pre-registered verdict (`GO`, `REVISE`, `STOP`).** Decision rule locked in `docs/v1/m5-protocol.md` before running the benchmark. `REVISE` means no safety stop triggered, but the study did not pass all efficiency and acceptance targets.
+
 Data source: `.invaris-m5/summary.json`, `.invaris-m5/state.json`, `.invaris-m5/evaluations/*.json`, and per-run `.invaris/runs/*/verdict.json`. Abbreviations: `Hid / Reg` = hidden acceptance pass / existing-suite regressions, `Probe` = offline `base_probe` (`disc` = discriminating), `T` = turns, `Input (CR / CW / Unc)` = total input tokens (cache read / cache write / uncached input), `Out` = output tokens, `Wall` = session wall-clock seconds, `Verif` = Baseline shell verification ms or Treatment Invaris `elapsed_ms` (`tool_ms + ov_ms`), `Suppr (r/n)` = suppressions raw `+`-line count / net new count.
 
 ### 2A. Quality, gate catches, turns, tokens, billed USD, and wall-clock time

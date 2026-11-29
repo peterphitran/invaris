@@ -23,6 +23,14 @@ Key results:
 
 ## 2. Per-task results (9 tasks, 18 paired runs)
 
+How to read the metrics in these tables:
+
+- **Hidden acceptance pass (`Hid`) and regressions (`Reg`).** Whether the final patch passed the upstream hidden acceptance tests and left all existing repository tests passing (`0` regressions).
+- **False rejections (`final` / `int.`).** How often Invaris returned a bogus `FAIL` verdict on a valid patch. `final` counts tasks blocked from finishing by a false `FAIL` (0 of 9); `int.` counts intermediate `FAIL` verdicts during iteration where inspection found no real bug or missing test (0 of 6 `FAIL`s).
+- **Invaris overhead (`Ov %`).** The share of verification time spent inside Invaris itself (git snapshots, AST checks, SQLite cache lookups, verdict formatting) rather than inside `ruff`, `mypy`, `pytest`, and `coverage`. Weighted overhead sums `invaris_overhead_ms` across all runs and divides by total `elapsed_ms` (`9,772 ms / 198,464 ms = 4.92%`).
+- **Tests skipped.** `pytest` test cases skipped by Gate 1 impact selection or cache reuse instead of running the full suite (largely parametrized test cases in `pypa/packaging`).
+- **Pre-registered verdict (`GO`, `REVISE`, `STOP`).** Decision rule locked in `docs/v1/m4-protocol.md` before running the benchmark. `GO` means all four quality, false-rejection, efficiency, and overhead targets passed.
+
 Data source: `.invaris-m4/m4_1/summary.json`. Abbreviations: Hid/Reg = hidden acceptance test / existing-suite regressions, T = turns, Input (CR / CW / Unc) = total input tokens (cache read / cache write / uncached input), Out = output tokens, Wall = session wall-clock seconds, Verif = Baseline shell verification ms or Treatment Invaris `elapsed_ms` (`tool_ms + ov_ms`), Churn = `src/` `+a/-d` | `tests/` `+a/-d` (plus other files when non-zero).
 
 ### 2A. Quality, gate catches, false rejections, turns, tokens, cost, and wall-clock time
