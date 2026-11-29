@@ -1,48 +1,101 @@
 # Invaris
 
-Invaris is a local verification gateway for Python coding agents. It replaces noisy `ruff`, `mypy`, and full-suite `pytest` loops with a fail-fast pipeline across three gates. Each run returns one compact JSON verdict (`PASS`, `FAIL`, or `INCONCLUSIVE`) and requires no third-party runtime dependencies.
+Invaris verifies Python patches locally for coding agents. It replaces repeated `ruff`, `mypy`, and full-suite `pytest` runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-## Quickstart
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies.
 
-Invaris requires Python 3.11+, Git, and your project's local verification tools (`ruff`, `pytest`, `coverage`, and either `pyright` or `mypy`, plus optional `tach`). Invaris checks your repository's `.venv/bin` and `venv/bin` directories for these binaries before falling back to `PATH`.
+## Quick start
+
+Before you run Invaris, install the verification tools your project uses (`ruff`, `pytest`, `coverage`, and either `pyright` or `mypy`, plus optional `tach`). Invaris checks `.venv/bin` and `venv/bin` inside your repository for those binaries before falling back to `PATH`.
+
+1. Install Invaris with `uv` or `pip`.
 
 ```bash
-# 1. Install Invaris (zero third-party runtime dependencies)
 uv tool install git+https://github.com/peterphitran/invaris.git
 # or with pip:
 pip install git+https://github.com/peterphitran/invaris.git
 # or from a local checkout:
 uv pip install .
+```
 
-# 2. Initialize `.invaris/contract.toml` in your Python and Git repo
+2. Create `.invaris/contract.toml` inside your Git repository.
+
+```bash
 invaris init
+```
 
-# 3. Sync the Git pre-commit hook and agent instructions (`AGENTS.md`, Claude, Cursor)
+3. Generate the Git pre-commit hook and agent instructions (`AGENTS.md`, Claude Code, and Cursor).
+
+```bash
 invaris sync
+```
 
-# 4. Run Gates 0, 1, and 2
+4. Verify your current working tree across all three gates.
+
+```bash
 invaris verify --max-gate 2 --json
 ```
 
-Inspect stored evidence on demand when a compact finding needs more detail, or view cumulative ROI telemetry:
+`invaris verify --json` returns a structured verdict like this example:
 
-```bash
-invaris repro <run_id> <finding_id>          # inspect or --exec minimal reproducer
-invaris query mutant_diff --run-id <run_id>  # bounded read-only evidence queries
-invaris stats                                # cumulative ROI and overhead telemetry
+```json
+{
+  "run_id": "run_20261128_180000_a1b2",
+  "verdict": "PASS",
+  "stopped_at_gate": 2,
+  "gates": {
+    "gate0_static_integrity": "PASS (cached: 2, ran: 2, 0.14s)",
+    "gate1_behavior_coverage": "PASS (ran: 4/42 tests, diff_branch_cov: 95%, 0.48s)",
+    "gate2_diff_mutation": "PASS (killed: 6, survived: 0, timeout: 0, 1.82s)"
+  },
+  "findings": [],
+  "gaps": [],
+  "pre_existing_failures": []
+}
 ```
+
+### Inspect findings and telemetry
+
+Use these follow-up commands when you need detail beyond the compact verdict:
+
+- To view a finding's minimal reproducer command, run `invaris repro <run_id> <finding_id>`. Add `--exec` to execute the reproducer.
+- To read stored evidence without opening raw logs, run `invaris query <query_type> --run-id <run_id>` with one of `list_runs`, `finding_detail`, `uncovered_lines`, `mutant_diff`, or `raw_log_slice`.
+- To view cumulative cache hits, skipped tests, and overhead, run `invaris stats`.
 
 ## How the three gates work
 
-Every `invaris verify` call snapshots the working tree against `base_ref`, which defaults to `HEAD`. Unchanged closures hit a content-hashed SQLite cache. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` and does not cache the result.
+Every `invaris verify` call diffs your working tree against `--base-ref`, which defaults to `HEAD`. Unchanged dependency closures reuse cached results from `.invaris/evidence.db`. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` and does not cache that outcome.
 
-| Gate | Checks | Purpose |
-|---|---|---|
-| Gate 0: static checks and anti-tamper | AST test-integrity check that forbids weakening assertions, new skips, inline suppressions, or edits to `protected_paths` (allowing initial `.invaris/contract.toml` creation before its first commit). Scoped `ruff format --check` on changed `.py` and `.pyi` files unless Ruff config changed. `ruff check`, `pyright` or `mypy`, and optional `tach check`. | Stops bad patches before running `pytest`. Filters pre-existing errors in untouched files by default. Scoped format reproducers keep unrelated files untouched. |
-| Gate 1: impact tests and diff coverage | Impact-selected `pytest` using the `.invaris/evidence.db` coverage map with an AST import-graph fallback and `INVARIS_NODEIDS_FILE` selection to avoid `ARG_MAX`. Diff branch coverage, root-cause failure deduplication, `HEAD` worktree attribution, and the new-test fail-on-base probe (`gate1.new_test_base_probe`: `"advisory"`, `"strict"`, or `"off"`). | Skips unrelated tests on large repos. Collapses duplicate failures into one root-cause finding. Separates `patch_introduced` failures from `pre_existing` ones and flags tautological new or modified tests that already pass on untouched `HEAD`. |
-| Gate 2: parallel diff-scoped mutation | AST mutations on boundary comparisons, boolean logic, arithmetic, and branch guards inside changed hunks on `high`-risk paths. Runs across isolated per-worker temporary mirrors (`gate2.max_workers`) with a fail-closed two-tier per-mutant cache (`mutant_cache`: Tier 1 file-closure + Tier 2 killing-nodeid AST caching). | Catches weak tests that satisfy coverage without asserting edge behavior, reuses killed mutants across test-only retries without weakening invalidation, leaves the working tree untouched, and sorts findings deterministically. |
+### Gate 0: static checks and anti-tamper
 
-### Example `.invaris/contract.toml`
+Gate 0 stops broken or tampered patches before `pytest` runs.
+
+- Parses changed test files and `conftest.py` files with the Python AST. It blocks deleted tests, fewer assertions, and new skip or xfail markers (including `pytest.importorskip`, `add_marker`, and aliased imports). It also blocks new inline suppressions (`# noqa`, `# type: ignore`, `# tach-ignore`) and edits to `protected_paths`, while allowing initial creation of `.invaris/contract.toml` before its first commit.
+- Runs `ruff format --check` only on changed `.py` and `.pyi` files unless Ruff configuration changed.
+- Runs `ruff check`, `pyright` or `mypy`, and optional `tach check`.
+- Separates pre-existing lint and type errors in untouched files by default. To attribute errors accurately, Gate 0 uses the repository import graph and a lazy `HEAD` baseline check.
+
+### Gate 1: impacted tests and diff coverage
+
+Gate 1 runs only the tests affected by your patch and checks branch coverage on changed lines.
+
+- Selects tests that cover or import your changed files. It reads the coverage map in `.invaris/evidence.db`, falls back to the AST import graph, and passes targets through `INVARIS_NODEIDS_FILE` to avoid OS `ARG_MAX` limits.
+- Runs the full test suite and invalidates cached passes when non-documentation runtime or data files (such as JSON, YAML, or SQL) change.
+- Enforces diff branch coverage by risk tier and groups duplicate failures by root cause. It separates `patch_introduced` failures from `pre_existing` failures in an isolated `HEAD` worktree.
+- Runs the new-test base probe (`gate1.new_test_base_probe`) to flag new or modified tests that already pass on untouched `HEAD`. Supported modes are `"advisory"`, `"strict"`, and `"off"`.
+
+### Gate 2: diff-scoped mutation testing
+
+Gate 2 checks whether your tests actually assert edge behavior on changed `high`-risk code.
+
+- Mutates boundary comparisons, boolean logic, arithmetic operators, and branch guards inside changed hunks on `high`-risk paths.
+- Runs mutants in parallel across isolated temporary copies of the repository (`gate2.max_workers`) so your working tree never changes.
+- Reuses cached killed mutants across test-only retries through `mutant_cache`, and invalidates entries whenever the mutated file, its dependencies, or the killing test changes.
+- Fails closed with `INCONCLUSIVE` if the Gate 2 time budget expires before blocking mutants finish.
+
+## Configure `.invaris/contract.toml`
+
+`invaris init` writes `.invaris/contract.toml` with defaults detected from your repository. Edit `[risk_tiers]` to mark paths that require Gate 2 mutation testing and stricter diff branch coverage.
 
 ```toml
 [project]
@@ -89,9 +142,9 @@ medium = ["src/**"]
 low = ["scripts/**", "docs/**"]
 ```
 
-## MCP configuration (`invaris mcp`)
+## Connect an agent over MCP
 
-`invaris mcp` runs a stdlib JSON-RPC 2.0 stdio MCP server with three tools: `verify_patch`, `query_evidence`, and `get_roi_stats`.
+`invaris mcp` runs a stdlib JSON-RPC 2.0 stdio MCP server with three tools: `verify_patch`, `query_evidence`, and `get_roi_stats`. Add the configuration block for your client below.
 
 ### Claude Code (`.mcp.json` or `~/.claude.json`)
 
@@ -141,39 +194,45 @@ args = ["mcp"]
 }
 ```
 
-## Evaluation results (Milestone 4.1)
+## Evaluation results
 
-We evaluated Invaris v1 in a pre-registered paired study comparing a standard-tools Baseline against Treatment (`invaris`). The study covered 9 recent Python bug-fix tasks across 18 fresh `anthropic/claude-sonnet-5-5` runs in `pytest-dev/pluggy`, `pypa/packaging`, and `pallets/click`, with identical tools and alternating arm order. All four pre-registered `GO` conditions passed. See [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md) for the protocol and [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md) for the full report.
+We evaluated Invaris in two pre-registered paired studies comparing a standard-tools baseline against Invaris on fresh `anthropic/claude-sonnet-5-5` runs with identical tools and alternating arm order.
 
-| Metric (9 tasks, 18 paired runs) | Baseline | Treatment (`invaris`) | Outcome |
+### Single-file bug fixes (Milestone 4.1)
+
+Across 9 bug-fix tasks (18 paired runs) in `pytest-dev/pluggy`, `pypa/packaging`, and `pallets/click`, all four pre-registered `GO` conditions passed.
+
+| Metric | Baseline | Invaris | Outcome |
 |---|---:|---:|---|
-| Hidden acceptance pass / escaped bugs | 9/9 (0 escaped) | 9/9 (0 escaped) | Tied, 0 regressions, 9/9 static clean |
-| Unrecoverable `INCONCLUSIVE` runner errors | 0/9 | 0/9 (0/15 runs) | Zero runner failures |
-| False rejections (final / intermediate `FAIL`s) | n/a | 0 / 0 of 6 (0.0%) | All 6 catches (2 G0, 2 G1, 2 G2) were genuine |
-| Total billed USD (subagents) | $0.7546 | $0.6215 | -17.64% (cache write -22.6%, output -14.6%) |
-| Total billed tokens (input + output) | 1,334,608 | 1,232,417 | -7.66% (median paired +3.09%) |
-| Median wall-clock time (arm median / paired delta) | 33.70 s | 24.99 s | -25.85% (median paired -6.02%) |
-| Total wall-clock time (sum across 9 tasks) | 307.38 s | 398.38 s | +29.60% (sequential Gate 2 on `click` before v1.0 parallel runner) |
-| Gateway overhead (`invaris_overhead_ms / elapsed_ms`) | n/a | 4.92% weighted | `pluggy` 12.74%, `packaging` 8.95%, `click` 3.60% (14.88% 15-run mean) |
-| Tool adherence / follow-up queries | 16/14/16 raw | 16 verify, 0 raw | 100% adherence, 0 follow-up calls, 313,638 tests skipped |
+| Hidden acceptance pass | 9 of 9 | 9 of 9 | Tied with 0 regressions |
+| Unrecoverable `INCONCLUSIVE` errors | 0 of 9 | 0 of 9 | Zero runner failures |
+| False rejections | Not applicable | 0 of 6 catches | All 6 catches were genuine |
+| Total billed USD | $0.7546 | $0.6215 | -17.64% (-8.79% excluding Task 1 cold cache write) |
+| Total billed tokens | 1,334,608 | 1,232,417 | -7.66% |
+| Median wall-clock time | 33.70 s | 24.99 s | -25.85% |
+| Gateway overhead | Not applicable | 4.92% weighted | 313,638 tests skipped across runs |
 
-Caveats and v1.0 fixes:
+Gate 2 caught surviving boundary mutants on two `click` tasks (`m4_click_01` and `m4_click_02`). Those catches led the agent to add boundary tests that the baseline omitted. Read the full protocol in [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md) and the full report, including caveats and driver provenance, in [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md).
 
-- **Task 1 cold cache-write sensitivity.** `m4_pluggy_01:baseline` was the first subagent launched and paid a 25.0K cold prompt-cache write ($0.1375 vs. $0.0586). Excluding Task 1, the 8-task billed USD delta is -8.79%. Treatment was cheaper on 5 of 8 tasks, and the median paired USD delta across all 9 tasks is -11.01%.
-- **Stronger tests on 2 tasks, tied hidden-test score.** Both arms passed 9/9 hidden acceptance tests. Gate 2 `surviving_mutant` catches on `m4_click_01` (mutating `if self.show_envvar:` to `if True:`) and `m4_click_02` (mutating `if not words:` to `if False:`) led Treatment to add boundary tests that Baseline omitted.
-- **v1.0 fixes for M4.1 friction.** M4.1 ran with sequential Gate 2 (`max_workers = 1` equivalent) and repo-wide `ruff format` hints (`m4_click_01` reformatted 12 unrelated files). Invaris v1.0 adds parallel Gate 2 execution (`gate2.max_workers = 4` by default) and changed-file-scoped `ruff format` checks with scoped reproducers.
-- **Evaluation driver provenance.** [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py) is the script that executed M4 and M4.1. Anyone can inspect the 9 task commits, verbatim prompts, and hidden-test isolation logic, or run `prepare` and `evaluate` locally with Git, `uv`, and `pytest`. The `launch` and `run-batch` subcommands call the `lor` CLI (`lor session start`, `watch`, `inspect`, `list`) to spawn and meter subagents, so re-running live agent sessions outside Lor requires swapping those calls for your own runner.
+### Multi-file changes (Milestone 5)
 
-### Milestone 5 (multi-file OSS follow-up, `REVISE`)
+On a harder 11-task multi-file corpus (22 paired runs) in `werkzeug`, `starlette`, and `attrs`, Milestone 5 landed at `REVISE`.
 
-On a harder 11-task multi-file corpus (`werkzeug`, `starlette`, `attrs`; 22 paired `anthropic/claude-sonnet-5-5` runs), Invaris v1.1.0 landed at a pre-registered `REVISE` verdict. It ran reliably (`0/47` `INCONCLUSIVE`, `3.98%` weighted overhead, `0` vs. `4` net new inline suppressions, and `-17.5%` USD on brownfield `m5_starlette_04` via lazy `HEAD` static attribution). Baseline hit an `11/11` hidden-pass and `0.0%` tautological ceiling, while Treatment missed `1` task (`10/11`, a single-character exception-message case mismatch on `m5_attrs_01`). Eager uncached Gate 2 mutation testing across 16 multi-file retries (`69.2%` of all verification time) raised billed USD by `+9.40%` and median paired wall-clock time by `+51.9%`. In response, `v1.1.0` ships the fail-closed two-tier per-mutant Gate 2 cache (`mutant_cache`), which cut cached Gate 2 retry latency by `-49.6%` on `m5_starlette_01` and eliminated the 31-turn cap hit (`31` down to `21` turns, `-47.4%` cached Gate 2 retry time) in an isolated `m5_attrs_03` spot-check. Two-phase iteration scheduling (`--max-gate 1` while iterating, `--max-gate 2` at completion) remains the main `v1.2` workflow focus. See [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and [`docs/v1/m5-results.md`](docs/v1/m5-results.md).
+- Invaris ran with 0 `INCONCLUSIVE` outcomes across 47 runs, 3.98% weighted overhead, and 0 net new inline suppressions compared to 4 in the baseline.
+- Baseline passed 11 of 11 hidden test suites, while Invaris passed 10 of 11 due to a single-character exception-message case mismatch on `m5_attrs_01`.
+- Uncached Gate 2 retries across multi-file edits accounted for 69.2% of verification time. Those retries increased billed USD by 9.40% and median paired wall-clock time by 51.9%.
+- The per-mutant cache (`mutant_cache`) cut cached Gate 2 retry time by 49.6% on `m5_starlette_01` and by 47.4% on `m5_attrs_03`. On `m5_attrs_03`, that cache reduced total turns from 31 to 21.
+
+Read the protocol in [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and the complete results in [`docs/v1/m5-results.md`](docs/v1/m5-results.md).
 
 ## Documentation
 
-- Architecture and schema specification: [`docs/v1/SPEC.md`](docs/v1/SPEC.md)
-- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
-- Milestone 4 protocol, results, and driver: [`docs/v1/m4-protocol.md`](docs/v1/m4-protocol.md), [`docs/v1/m4-results.md`](docs/v1/m4-results.md), [`docs/v1/m4-1-results.md`](docs/v1/m4-1-results.md), [`experiments/v1_m4/run_m4.py`](experiments/v1_m4/run_m4.py)
-- Milestone 5 protocol, results, and driver: [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md), [`docs/v1/m5-results.md`](docs/v1/m5-results.md), [`experiments/v1_m5/run_m5.py`](experiments/v1_m5/run_m5.py)
+Read these repository documents for architecture details, release history, and benchmark scripts:
+
+- [Architecture and schema specification (`docs/v1/SPEC.md`)](docs/v1/SPEC.md)
+- [Release changelog (`CHANGELOG.md`)](CHANGELOG.md)
+- [Milestone 4 protocol (`docs/v1/m4-protocol.md`)](docs/v1/m4-protocol.md), [initial results (`docs/v1/m4-results.md`)](docs/v1/m4-results.md), [M4.1 results (`docs/v1/m4-1-results.md`)](docs/v1/m4-1-results.md), and [driver (`experiments/v1_m4/run_m4.py`)](experiments/v1_m4/run_m4.py)
+- [Milestone 5 protocol (`docs/v1/m5-protocol.md`)](docs/v1/m5-protocol.md), [results (`docs/v1/m5-results.md`)](docs/v1/m5-results.md), and [driver (`experiments/v1_m5/run_m5.py`)](experiments/v1_m5/run_m5.py)
 
 ## License
 
