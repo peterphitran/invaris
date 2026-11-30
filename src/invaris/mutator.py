@@ -516,7 +516,7 @@ def _mutant_finding(rec: dict, test_cmd: Sequence[str] | None) -> Finding:
         line_no=int(rec["line_no"]),
         root_cause_hash=str(rec["root_cause_hash"]),
         affected_tests=len(tests),
-        sample_tests=tests[:3],
+        sample_tests=tests[:1],
         minimal_cmd=min_cmd,
     )
 

@@ -30,10 +30,14 @@ invaris init
 invaris sync
 ```
 
-4. Verify your current working tree across all three gates.
+4. Verify your working tree. During active edits, run the fast two-phase iterate loop (Gates 0 and 1), then run the final check across all three gates once code and tests are ready:
 
 ```bash
-invaris verify --max-gate 2 --json
+# Fast edit loop (Gate 0 + Gate 1, equivalent to --max-gate 1)
+invaris verify --phase iterate --json
+
+# Final check including Gate 2 mutation testing (equivalent to --max-gate 2, the default)
+invaris verify --phase final --json
 ```
 
 `invaris verify --json` returns a structured verdict like this example:

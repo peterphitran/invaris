@@ -21,6 +21,7 @@ from typing import Any, TextIO
 from invaris import __version__
 from invaris.evidence_db import VALID_QUERY_TYPES, EvidenceQueryError, load_repo_stats
 from invaris.evidence_db import query_evidence as run_query_evidence
+from invaris.funnel import resolve_max_gate
 from invaris.funnel import verify_patch as run_verify_patch
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
@@ -30,7 +31,11 @@ TOOLS: list[dict[str, Any]] = [
         "name": "verify_patch",
         "description": (
             "Run Invaris fail-fast verification (Gate 0 anti-tamper/static, Gate 1 impact tests "
-            "& diff coverage, Gate 2 diff-scoped mutation) and return a compact verdict."
+            "& diff coverage, Gate 2 diff-scoped mutation) and return a compact verdict. "
+            "Use phase='iterate' (max_gate=1) for fast Gate 0+1 edit loops while writing code "
+            "and tests, then phase='final' (max_gate=2) once ready to finish. If Gate 2 reports "
+            "surviving mutants, address all reported survivors in one batched test edit before "
+            "re-running phase='final'."
         ),
         "inputSchema": {
             "type": "object",
@@ -44,6 +49,14 @@ TOOLS: list[dict[str, Any]] = [
                     "default": [],
                 },
                 "intent": {"type": "string", "default": ""},
+                "phase": {
+                    "type": "string",
+                    "enum": ["iterate", "final"],
+                    "description": (
+                        "Two-phase shortcut: 'iterate' runs Gate 0+1 (max_gate=1) while editing; "
+                        "'final' runs Gate 0+1+2 (max_gate=2) once ready to finish."
+                    ),
+                },
                 "max_gate": {"type": "integer", "enum": [0, 1, 2], "default": 2},
             },
             "required": ["repo_root"],
@@ -61,6 +74,7 @@ TOOLS: list[dict[str, Any]] = [
                 "findings": {"type": "array", "items": {"type": "object"}},
                 "gaps": {"type": "array", "items": {"type": "string"}},
                 "pre_existing_failures": {"type": "array", "items": {"type": "object"}},
+                "next_step": {"type": "string"},
                 "telemetry": {
                     "type": "object",
                     "properties": {
@@ -212,16 +226,20 @@ def _call_verify_patch(args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(repo_root, str) or not repo_root.strip():
         return _tool_err("verify_patch requires non-empty string `repo_root`")
     base_ref = str(args.get("base_ref") or "HEAD")
-    max_gate = args.get("max_gate", 2)
-    if isinstance(max_gate, bool) or max_gate not in (0, 1, 2):
-        return _tool_err("`max_gate` must be 0, 1, or 2")
+    phase = args.get("phase")
+    raw_max_gate = args["max_gate"] if "max_gate" in args else None
+    try:
+        effective_max_gate = resolve_max_gate(max_gate=raw_max_gate, phase=phase)
+    except ValueError as exc:
+        return _tool_err(str(exc))
     target_paths = args.get("target_paths") or []
     if not isinstance(target_paths, list) or not all(isinstance(p, str) for p in target_paths):
         return _tool_err("`target_paths` must be a list of strings")
     result = run_verify_patch(
         Path(repo_root),
         base_ref=base_ref,
-        max_gate=int(max_gate),
+        max_gate=effective_max_gate,
+        phase=phase,
         target_paths=target_paths or None,
     )
     return _tool_ok(result)

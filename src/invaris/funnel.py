@@ -54,10 +54,78 @@ from invaris.verdict import (
 )
 
 MAX_INLINE_FINDINGS = 5
+MAX_INLINE_SURVIVING_MUTANTS = 25
+PHASE_TO_MAX_GATE: dict[str, int] = {
+    "iterate": 1,
+    "final": 2,
+}
+VALID_PHASES: tuple[str, ...] = tuple(PHASE_TO_MAX_GATE)
 _HEAD_STATIC_ATTRIBUTION_CHECKS = frozenset({"gate0.typecheck", "gate0.lint"})
 _TYPECHECK_CONFIG_FILES = frozenset(
     {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
 )
+
+
+def resolve_max_gate(max_gate: int | None = None, phase: str | None = None) -> int:
+    """Resolve effective `max_gate` from optional `max_gate` and two-phase `phase`."""
+    phase_gate: int | None = None
+    if phase is not None:
+        if not isinstance(phase, str) or phase not in PHASE_TO_MAX_GATE:
+            raise ValueError(f"`phase` must be one of {VALID_PHASES}")
+        phase_gate = PHASE_TO_MAX_GATE[phase]
+
+    if max_gate is not None:
+        if isinstance(max_gate, bool) or not isinstance(max_gate, int) or max_gate not in (0, 1, 2):
+            raise ValueError("`max_gate` must be 0, 1, or 2")
+        if phase_gate is not None and phase_gate != max_gate:
+            raise ValueError(
+                f"conflicting `phase={phase!r}` (max_gate={phase_gate}) and `max_gate={max_gate}`"
+            )
+        return max_gate
+
+    if phase_gate is not None:
+        return phase_gate
+    return 2
+
+
+def _select_inline_findings(
+    all_findings: Sequence[tuple[Finding, str]],
+) -> list[tuple[Finding, str]]:
+    """Select compact inline findings, keeping a higher cap for Gate 2 surviving mutants.
+
+    Prioritizes distinct `(file_path, line_no)` sites when surviving mutants exceed
+    `MAX_INLINE_SURVIVING_MUTANTS` so agents can batch test fixes across all uncovered sites.
+    """
+    non_mutants: list[tuple[int, tuple[Finding, str]]] = []
+    mutants: list[tuple[int, tuple[Finding, str]]] = []
+    for idx, pair in enumerate(all_findings):
+        if pair[0].kind == "surviving_mutant":
+            mutants.append((idx, pair))
+        else:
+            non_mutants.append((idx, pair))
+
+    chosen: list[tuple[int, tuple[Finding, str]]] = list(non_mutants[:MAX_INLINE_FINDINGS])
+    if len(mutants) <= MAX_INLINE_SURVIVING_MUTANTS:
+        chosen.extend(mutants)
+    else:
+        seen_sites: set[tuple[str, int | None]] = set()
+        first_pass: list[tuple[int, tuple[Finding, str]]] = []
+        overflow: list[tuple[int, tuple[Finding, str]]] = []
+        for item in mutants:
+            f = item[1][0]
+            site = (f.file_path, f.line_no)
+            if site not in seen_sites and len(first_pass) < MAX_INLINE_SURVIVING_MUTANTS:
+                seen_sites.add(site)
+                first_pass.append(item)
+            else:
+                overflow.append(item)
+        rem = MAX_INLINE_SURVIVING_MUTANTS - len(first_pass)
+        chosen.extend(first_pass)
+        if rem > 0:
+            chosen.extend(overflow[:rem])
+
+    chosen.sort(key=lambda item: item[0])
+    return [pair for _idx, pair in chosen]
 
 
 def _new_run_id() -> str:
@@ -272,7 +340,8 @@ def verify_patch(
     repo_root: Path,
     *,
     base_ref: str = "HEAD",
-    max_gate: int = 2,
+    max_gate: int | None = None,
+    phase: str | None = None,
     target_paths: Sequence[str] | None = None,
     allow_protected_edits: bool = False,
     all_gates: bool = False,
@@ -281,6 +350,7 @@ def verify_patch(
 ) -> dict:
     """Run the fail-fast verification funnel and return a compact structured verdict dict."""
     t_start = time.monotonic()
+    effective_max_gate = resolve_max_gate(max_gate=max_gate, phase=phase)
     root = repo_root.resolve()
     run_id = _new_run_id()
 
@@ -718,7 +788,7 @@ def verify_patch(
         g1_result: Gate1Result | None = None
 
         g1_verdict = PASS
-        should_run_gate1 = max_gate >= 1 and (gate0_verdict == PASS or all_gates)
+        should_run_gate1 = effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
         if should_run_gate1:
             if shared_repo_files is None:
                 shared_repo_files = list_repo_files(root)
@@ -757,7 +827,7 @@ def verify_patch(
             raw_tokens_suppressed += g1_result.raw_tokens_est
 
         g2_result: Gate2Result | None = None
-        should_run_gate2 = max_gate >= 2 and (
+        should_run_gate2 = effective_max_gate >= 2 and (
             (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
         )
         if should_run_gate2:
@@ -826,9 +896,10 @@ def verify_patch(
             pre_existing_records.append((pf, pe_art))
             pe_idx += 1
 
-        inline_findings = [f.to_compact_dict() for f, _ in all_findings[:MAX_INLINE_FINDINGS]]
-        if len(all_findings) > MAX_INLINE_FINDINGS:
-            omitted = len(all_findings) - MAX_INLINE_FINDINGS
+        selected_findings = _select_inline_findings(all_findings)
+        inline_findings = [f.to_compact_dict() for f, _ in selected_findings]
+        if len(all_findings) > len(selected_findings):
+            omitted = len(all_findings) - len(selected_findings)
             gaps.append(
                 f"{omitted} additional finding(s) persisted in .invaris/evidence.db "
                 f"(run_id={run_id})."
@@ -878,6 +949,17 @@ def verify_patch(
             "pre_existing_failures": inline_pre_existing,
             "telemetry": telemetry,
         }
+        if effective_max_gate == 1 and verdict == PASS:
+            payload["next_step"] = (
+                "Gate 2 final mutation verification has not run yet. "
+                "When code and tests are ready, run `invaris verify --phase final --json` "
+                "(or `--max-gate 2`)."
+            )
+        elif verdict != PASS and any(f.get("kind") == "surviving_mutant" for f in inline_findings):
+            payload["next_step"] = (
+                "Address all reported surviving mutants in one batched test edit, "
+                "then re-run `invaris verify --phase final --json` (or `--max-gate 2`)."
+            )
         toks = _estimate_tokens(payload)
         telemetry["returned_tokens_est"] = toks
         telemetry["token_compression_ratio"] = (

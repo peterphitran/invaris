@@ -3,6 +3,7 @@
 Compiles `.invaris/contract.toml` into:
   - `git`:       executable `.git/hooks/pre-commit` (`# managed-by: invaris`)
   - `agents-md`: idempotent <=8-line fenced block in `AGENTS.md`
+  - `claude-md`: idempotent <=8-line fenced block in `CLAUDE.md`
   - `claude`:    idempotent `PreToolUse` guard entry merged into `.claude/settings.json`
   - `cursor`:    `.cursor/rules/invaris.mdc` (`# managed-by: invaris`)
 """
@@ -29,7 +30,7 @@ MANAGED_MARKER = "# managed-by: invaris"
 AGENTS_START = "<!-- invaris:start -->"
 AGENTS_END = "<!-- invaris:end -->"
 CLAUDE_GUARD_CMD = "invaris guard --hook claude-pre-tool-use"
-ALL_TARGETS = ("git", "agents-md", "claude", "cursor")
+ALL_TARGETS = ("git", "agents-md", "claude-md", "claude", "cursor")
 
 _MUTATING_BASH_RE = re.compile(
     r"(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\btruncate\b|\btouch\b|"
@@ -59,6 +60,8 @@ def resolve_targets(repo_root: Path, requested: Sequence[str] | None = None) -> 
         return out
 
     targets = ["git", "agents-md"]
+    if (repo_root / "CLAUDE.md").is_file():
+        targets.append("claude-md")
     if (repo_root / ".claude").is_dir():
         targets.append("claude")
     if (repo_root / ".cursor").is_dir():
@@ -89,8 +92,13 @@ def render_agents_block(contract: Contract) -> str:
     return (
         f"{AGENTS_START}\n"
         "## Verification Gateway (Invaris)\n"
-        "Use `invaris verify --max-gate 2 --json` (or MCP `verify_patch`) "
-        "instead of raw pytest/ruff/mypy loops.\n"
+        "1. Iterate while editing with `invaris verify --phase iterate --json` "
+        '(`--max-gate 1`, or MCP `verify_patch` `phase="iterate"`) '
+        "instead of raw pytest/ruff/mypy.\n"
+        '2. Run `invaris verify --phase final --json` (`--max-gate 2`, or `phase="final"`) '
+        "once all code and tests are ready.\n"
+        "3. If Gate 2 reports surviving mutants, address ALL reported survivors in one batched "
+        "test edit before re-running `--phase final` (`--max-gate 2`).\n"
         "Call `invaris query` / `query_evidence` / `invaris repro` ONLY when "
         "a finding lacks detail needed to act, not reflexively on every failure.\n"
         f"Do not edit protected paths ({protected}) or weaken tests (Gate 0 tamper checks).\n"
@@ -182,8 +190,13 @@ def render_cursor_rule(contract: Contract) -> str:
         "alwaysApply: true\n"
         "---\n"
         f"{MANAGED_MARKER}\n"
-        "Use `invaris verify --max-gate 2 --json` (or MCP `verify_patch`) "
-        "before concluding any code edit.\n"
+        "1. Iterate while editing with `invaris verify --phase iterate --json` "
+        '(`--max-gate 1`, or MCP `verify_patch` `phase="iterate"`) '
+        "instead of raw pytest/ruff/mypy.\n"
+        '2. Run `invaris verify --phase final --json` (`--max-gate 2`, or `phase="final"`) '
+        "once all code and tests are ready.\n"
+        "3. If Gate 2 reports surviving mutants, address ALL reported survivors in one batched "
+        "test edit before re-running `--phase final` (`--max-gate 2`).\n"
         "Call `invaris query` / `query_evidence` / `invaris repro` ONLY when a finding "
         "lacks detail needed to act, not reflexively on every failure.\n"
         f"Never modify protected paths ({protected}) or weaken/skip tests.\n"
@@ -243,22 +256,23 @@ def sync_harnesses(
             path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             results[target] = {"path": ".git/hooks/pre-commit", "status": "written"}
 
-        elif target == "agents-md":
-            path = root / "AGENTS.md"
-            existing_agents = path.read_text(encoding="utf-8") if path.is_file() else None
-            expected = merge_agents_md(existing_agents, contract)
-            if existing_agents == expected:
-                results[target] = {"path": "AGENTS.md", "status": "ok"}
+        elif target in ("agents-md", "claude-md"):
+            fname = "AGENTS.md" if target == "agents-md" else "CLAUDE.md"
+            path = root / fname
+            existing_doc = path.read_text(encoding="utf-8") if path.is_file() else None
+            expected = merge_agents_md(existing_doc, contract)
+            if existing_doc == expected:
+                results[target] = {"path": fname, "status": "ok"}
                 continue
             in_sync = False
             if check:
                 results[target] = {
-                    "path": "AGENTS.md",
-                    "status": "missing" if existing_agents is None else "drifted",
+                    "path": fname,
+                    "status": "missing" if existing_doc is None else "drifted",
                 }
                 continue
             path.write_text(expected, encoding="utf-8")
-            results[target] = {"path": "AGENTS.md", "status": "written"}
+            results[target] = {"path": fname, "status": "written"}
 
         elif target == "claude":
             path = root / ".claude" / "settings.json"

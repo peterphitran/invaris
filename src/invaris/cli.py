@@ -65,13 +65,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    from invaris.funnel import verify_patch
+    from invaris.funnel import resolve_max_gate, verify_patch
     from invaris.verdict import FAIL, PASS
+
+    try:
+        effective_max_gate = resolve_max_gate(max_gate=args.max_gate, phase=args.phase)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     payload = verify_patch(
         Path(args.repo),
         base_ref=args.base_ref,
-        max_gate=args.max_gate,
+        max_gate=effective_max_gate,
+        phase=args.phase,
         allow_protected_edits=args.allow_protected_edits,
         all_gates=args.all_gates,
         no_cache=args.no_cache,
@@ -97,6 +104,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             print(f"  [pre-existing {pf['id']}]{loc}: {pf['summary']}")
         for g in payload["gaps"]:
             print(f"  gap: {g}")
+        if payload.get("next_step"):
+            print(f"  next_step: {payload['next_step']}")
     if payload["verdict"] == PASS:
         return 0
     if payload["verdict"] == FAIL:
@@ -415,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--targets",
         action="append",
-        help="comma-separated or repeated targets: git, agents-md, claude, cursor",
+        help="comma-separated or repeated targets: git, agents-md, claude-md, claude, cursor",
     )
     p.add_argument("--check", action="store_true", help="check for drift without writing files")
     p.add_argument("--force", action="store_true", help="overwrite unmanaged existing hooks")
@@ -426,11 +435,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--base-ref", default="HEAD", help="Git ref to diff against (default: HEAD)")
     p.add_argument(
+        "--phase",
+        choices=["iterate", "final"],
+        default=None,
+        help=(
+            "two-phase workflow shortcut: iterate runs Gate 0+1 (max_gate=1) for fast edit loops; "
+            "final runs Gate 0+1+2 (max_gate=2) before finishing"
+        ),
+    )
+    p.add_argument(
         "--max-gate",
         type=int,
         choices=[0, 1, 2],
-        default=2,
-        help="highest verification gate to run (default: 2)",
+        default=None,
+        help="highest verification gate to run (default: 2 unless --phase is set)",
     )
     p.add_argument("--json", action="store_true", help="emit compact structured JSON verdict")
     p.add_argument("--no-cache", action="store_true", help="bypass SQLite edit-loop cache")

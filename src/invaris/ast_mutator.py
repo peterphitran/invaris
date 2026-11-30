@@ -116,6 +116,38 @@ def _is_guard_if(node: ast.If) -> bool:
     )
 
 
+def _line_context_snippets(
+    raw: bytes,
+    start: int,
+    end: int,
+    replacement: bytes,
+    *,
+    max_len: int = 120,
+) -> tuple[str, str]:
+    """Return concise before/after line context around a byte span so literals are unambiguous."""
+    line_start = raw.rfind(b"\n", 0, start) + 1
+    line_end = raw.find(b"\n", end)
+    if line_end == -1:
+        line_end = len(raw)
+
+    orig_line = raw[line_start:line_end].decode("utf-8", "replace")
+    mut_line = (raw[line_start:start] + replacement + raw[end:line_end]).decode("utf-8", "replace")
+    orig_stripped = orig_line.strip()
+    mut_stripped = mut_line.strip()
+    if len(orig_stripped) <= max_len and len(mut_stripped) <= max_len:
+        return orig_stripped, mut_stripped
+
+    lead_ws = len(orig_line) - len(orig_line.lstrip())
+    rel_start = max(0, len(raw[line_start:start].decode("utf-8", "replace")) - lead_ws)
+    orig_tok_len = len(raw[start:end].decode("utf-8", "replace"))
+    mut_tok_len = len(replacement.decode("utf-8", "replace"))
+    half = max(16, (max_len - max(orig_tok_len, mut_tok_len)) // 2)
+    win_start = max(0, rel_start - half)
+    orig_slice = orig_stripped[win_start : win_start + max_len]
+    mut_slice = mut_stripped[win_start : win_start + max_len]
+    return orig_slice, mut_slice
+
+
 def _make_mutant(
     raw: bytes,
     source: str,
@@ -305,11 +337,13 @@ def generate_mutants(
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             n_span = _node_span(offsets, node)
             if n_span:
-                old_s, new_s, op_name = (
-                    ("True", "False", "bool_true_to_false")
+                new_s, op_name = (
+                    ("False", "bool_true_to_false")
                     if node.value
-                    else ("False", "True", "bool_false_to_true")
+                    else ("True", "bool_false_to_true")
                 )
+                rep_bytes = new_s.encode("utf-8")
+                orig_ctx, mut_ctx = _line_context_snippets(raw, n_span[0], n_span[1], rep_bytes)
                 _add(
                     _make_mutant(
                         raw,
@@ -320,9 +354,9 @@ def generate_mutants(
                         2,
                         n_span[0],
                         n_span[1],
-                        new_s.encode("utf-8"),
-                        old_s,
-                        new_s,
+                        rep_bytes,
+                        orig_ctx,
+                        mut_ctx,
                     )
                 )
 

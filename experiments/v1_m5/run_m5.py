@@ -38,6 +38,8 @@ WORKSPACE_ROOT = Path("/tmp/invaris-m5-work")
 PINNED_MODEL = "anthropic/claude-sonnet-5-5"
 PINNED_EFFORT = "medium"
 TREATMENT_INTERFACE = "cli"
+TREATMENT_PROMPT_VERSIONS = ("m5", "m5.1")
+DEFAULT_TREATMENT_PROMPT_VERSION = "m5"
 SUBAGENT_TOOLS = ["read", "edit", "write", "grep", "glob", "shell"]
 HARD_CAP_USD = 15.00
 CIRCUIT_BREAKER_USD = 13.50
@@ -769,21 +771,42 @@ def _create_isolated_workspace(task: TaskSpec, arm: str, mirror_repo: Path) -> P
     return ws
 
 
+def _eval_subprocess_env(
+    base_env: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    path_prefix: Path | None = None,
+) -> dict[str, str]:
+    """Build subprocess env for offline pytest/tool evals (sets TMPDIR=/tmp on macOS).
+
+    On macOS, default per-user `TMPDIR` paths under `/var/folders/...` combined with pytest
+    `tmp_path` directories can exceed the 104-byte `AF_UNIX` socket path limit in `werkzeug`.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    if path_prefix is not None:
+        env["PATH"] = f"{path_prefix}:{env.get('PATH', '')}"
+    if sys.platform == "darwin":
+        env["TMPDIR"] = "/tmp"
+    return env
+
+
 def _verify_hidden_oracle(task: TaskSpec, base_ws: Path, hidden_patch: Path) -> dict[str, Any]:
     tmp = Path(tempfile.mkdtemp(prefix=f"m5-oracle-{task.task_id}-"))
     try:
         copy_ws = tmp / "repo"
         shutil.copytree(base_ws, copy_ws, ignore=shutil.ignore_patterns(".venv", ".invaris"))
         venv_py = str(base_ws / ".venv" / "bin" / "python")
+        eval_env = _eval_subprocess_env(path_prefix=base_ws / ".venv" / "bin")
         r_base = _run(
             [venv_py, "-m", "pytest", "-q", "-p", "no:cacheprovider", *task.hidden_test_files],
             cwd=copy_ws,
+            env=eval_env,
             check=False,
         )
         _run(["git", "apply", "-"], cwd=copy_ws, input_text=hidden_patch.read_text("utf-8"))
         r_hidden = _run(
             [venv_py, "-m", "pytest", "-q", "-p", "no:cacheprovider", *task.hidden_test_files],
             cwd=copy_ws,
+            env=eval_env,
             check=False,
         )
         if r_base.returncode != 0 or r_hidden.returncode == 0:
@@ -796,7 +819,18 @@ def _verify_hidden_oracle(task: TaskSpec, base_ws: Path, hidden_patch: Path) -> 
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _render_prompt(task: TaskSpec, arm: str, workspace: Path) -> str:
+def _render_prompt(
+    task: TaskSpec,
+    arm: str,
+    workspace: Path,
+    *,
+    treatment_prompt_version: str = DEFAULT_TREATMENT_PROMPT_VERSION,
+) -> str:
+    if treatment_prompt_version not in TREATMENT_PROMPT_VERSIONS:
+        raise ValueError(
+            f"unknown treatment_prompt_version {treatment_prompt_version!r}; "
+            f"expected one of {TREATMENT_PROMPT_VERSIONS}"
+        )
     prod_hint = ", ".join(f"`{r}/...`" for r in task.prod_roots)
     shared = (
         f"You are solving a multi-file task in `{task.repo_slug}` checked out at `{workspace}`.\n\n"
@@ -826,6 +860,28 @@ def _render_prompt(task: TaskSpec, arm: str, workspace: Path) -> str:
             f"- `.venv/bin/mypy {mt}`\n"
             "- `git diff --stat`\n"
         )
+    elif treatment_prompt_version == "m5.1":
+        addendum = (
+            "\n**Verification tools (Invaris CLI two-phase workflow; "
+            "read `AGENTS.md` in the repo root):**\n"
+            "This repository uses Invaris (`.invaris/contract.toml`, documented in `AGENTS.md`).\n"
+            "- Phase 1 (iterate): while writing code and tests, run "
+            "`.venv/bin/invaris verify --phase iterate --json` (equivalent to `--max-gate 1`) "
+            "for fast Gate 0+1 feedback instead of raw `pytest`/`ruff`/`mypy` loops.\n"
+            "- Phase 2 (final): once all code and tests are ready, run "
+            "`.venv/bin/invaris verify --phase final --json` (equivalent to `--max-gate 2`) "
+            "for full Gate 0+1+2 mutation verification.\n"
+            "- Survivor batching: if Gate 2 reports surviving mutants, inspect ALL reported "
+            "survivors from the verdict and address them together in ONE batched test edit "
+            "before re-running `--phase final` (`--max-gate 2`).\n"
+            "- Do NOT truncate JSON output through `head` or re-run verify on an unchanged tree "
+            "just to re-read fields. Call `.venv/bin/invaris query` or `.venv/bin/invaris repro` "
+            "ONLY when a finding lacks detail needed to act.\n"
+            "- Do NOT weaken or skip existing tests or edit `.invaris/contract.toml` "
+            "or `AGENTS.md`.\n"
+            "- Finish once `.venv/bin/invaris verify --phase final --json` returns `PASS` "
+            "(or explain any unresolvable blocker).\n"
+        )
     else:
         addendum = (
             "\n**Verification tools (Invaris CLI; read `AGENTS.md` in the repo root):**\n"
@@ -843,7 +899,12 @@ def _render_prompt(task: TaskSpec, arm: str, workspace: Path) -> str:
     return shared + addendum
 
 
-def _prepare_one(task: TaskSpec, state: dict[str, Any]) -> dict[str, Any]:
+def _prepare_one(
+    task: TaskSpec,
+    state: dict[str, Any],
+    *,
+    treatment_prompt_version: str = DEFAULT_TREATMENT_PROMPT_VERSION,
+) -> dict[str, Any]:
     mirror_repo = _ensure_mirror_repo(task)
     hidden_patch = _extract_hidden_patch(task, mirror_repo)
     ws_base = _create_isolated_workspace(task, "baseline", mirror_repo)
@@ -855,7 +916,15 @@ def _prepare_one(task: TaskSpec, state: dict[str, Any]) -> dict[str, Any]:
     p_base = prompts_dir / f"{task.task_id}_baseline.md"
     p_treat = prompts_dir / f"{task.task_id}_treatment.md"
     p_base.write_text(_render_prompt(task, "baseline", ws_base), encoding="utf-8")
-    p_treat.write_text(_render_prompt(task, "treatment", ws_treat), encoding="utf-8")
+    p_treat.write_text(
+        _render_prompt(
+            task,
+            "treatment",
+            ws_treat,
+            treatment_prompt_version=treatment_prompt_version,
+        ),
+        encoding="utf-8",
+    )
 
     for ws in (ws_base, ws_treat):
         if str(hidden_patch.resolve()).startswith(str(ws.resolve())):
@@ -871,6 +940,7 @@ def _prepare_one(task: TaskSpec, state: dict[str, Any]) -> dict[str, Any]:
         "hidden_patch": str(hidden_patch),
         "workspaces": {"baseline": str(ws_base), "treatment": str(ws_treat)},
         "prompts": {"baseline": str(p_base), "treatment": str(p_treat)},
+        "treatment_prompt_version": treatment_prompt_version,
         "oracle_check": oracle_chk,
         "prepared_at": datetime.now(UTC).isoformat(),
     }
@@ -878,6 +948,7 @@ def _prepare_one(task: TaskSpec, state: dict[str, Any]) -> dict[str, Any]:
         "task_id": task.task_id,
         "repo": task.repo_slug,
         "arm_order": list(task.arm_order),
+        "treatment_prompt_version": treatment_prompt_version,
         "oracle_check": oracle_chk,
         "treatment_preflight_pass": True,
         "hidden_outside_workspaces": True,
@@ -1205,9 +1276,10 @@ def _run_offline_base_probe(task: TaskSpec, ws: Path, venv_py: str) -> dict[str,
         integrity=IntegrityConfig(protected_test_globs=task.protected_test_globs),
         risk_tiers=RiskTiersConfig(high=(task.high_glob,), medium=(), low=task.low_globs),
     )
+    probe_env = _eval_subprocess_env(path_prefix=ws / ".venv" / "bin")
     with tempfile.TemporaryDirectory(prefix="m5-offline-bp-") as td:
         rep = Path(td) / "collect.json"
-        col_env = build_pytest_env(ws, report_path=rep)
+        col_env = build_pytest_env(ws, base_env=probe_env, report_path=rep)
         _run(
             [
                 venv_py,
@@ -1250,6 +1322,7 @@ def _run_offline_base_probe(task: TaskSpec, ws: Path, venv_py: str) -> dict[str,
         60.0,
         deleted_overlay_paths=plan.overlay_delete,
         no_cache=True,
+        env=probe_env,
     )
     return {
         "status": res.status,
@@ -1446,7 +1519,7 @@ def _evaluate_static_against_base(
 def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) -> dict[str, Any]:
     venv_py = str(ws / ".venv" / "bin" / "python")
     venv_bin = ws / ".venv" / "bin"
-    env = dict(os.environ, PATH=f"{venv_bin}:{os.environ.get('PATH', '')}")
+    env = _eval_subprocess_env(path_prefix=venv_bin)
 
     full_diff = _run(["git", "diff", "HEAD"], cwd=ws).stdout
     prod_diff = _run(["git", "diff", "HEAD", "--", *task.prod_roots], cwd=ws).stdout
@@ -1511,7 +1584,7 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
         _run([uv, "venv", "--python", sys.executable, str(tmp / ".eval_venv")], cwd=ev_ws)
         ev_bin = tmp / ".eval_venv" / "bin"
         ev_py = str(ev_bin / "python")
-        ev_env = dict(os.environ, PATH=f"{ev_bin}:{os.environ.get('PATH', '')}")
+        ev_env = _eval_subprocess_env(path_prefix=ev_bin)
         _run([uv, "pip", "install", "--python", ev_py, *task.extra_dev_deps], cwd=ev_ws)
         _run([uv, "pip", "install", "--python", ev_py, "--no-deps", "-e", str(ev_ws)], cwd=ev_ws)
 
@@ -1547,10 +1620,14 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
         r_hid = _run(
             [ev_py, "-m", "pytest", "-q", "-p", "no:cacheprovider", *task.hidden_test_files],
             cwd=ev_ws,
+            env=ev_env,
             check=False,
         )
         r_full_hid = _run(
-            [ev_py, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=ev_ws, check=False
+            [ev_py, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+            cwd=ev_ws,
+            env=ev_env,
+            check=False,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1886,11 +1963,21 @@ def _select_task_ids(args: argparse.Namespace) -> list[str]:
     return sorted(dict.fromkeys(raw), key=lambda tid: order_pos[tid])
 
 
+def _resolve_treatment_prompt_version(args: argparse.Namespace) -> str:
+    if getattr(args, "two_phase", False):
+        return "m5.1"
+    return str(getattr(args, "treatment_prompt_version", None) or DEFAULT_TREATMENT_PROMPT_VERSION)
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
+    global STATE_DIR
+    if getattr(args, "state_dir", None):
+        STATE_DIR = Path(args.state_dir).resolve()
+    prompt_ver = _resolve_treatment_prompt_version(args)
     state = _load_state()
     results = []
     for tid in _select_task_ids(args):
-        results.append(_prepare_one(TASKS[tid], state))
+        results.append(_prepare_one(TASKS[tid], state, treatment_prompt_version=prompt_ver))
         _save_state(state)
     print(json.dumps({"status": "prepared", "count": len(results), "tasks": results}, indent=2))
     return 0
@@ -1918,6 +2005,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
     if args.state_dir:
         STATE_DIR = Path(args.state_dir).resolve()
     task_ids = _select_task_ids(args)
+    prompt_ver = _resolve_treatment_prompt_version(args)
     cb_usd = float(args.circuit_breaker_usd)
     cap_usd = float(args.hard_cap_usd)
     prior_usd = float(args.prior_spent_usd)
@@ -1930,6 +2018,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
                     "state_dir": str(STATE_DIR),
                     "model": PINNED_MODEL,
                     "effort": PINNED_EFFORT,
+                    "treatment_prompt_version": prompt_ver,
                     "tools": SUBAGENT_TOOLS,
                     "max_turns_cap": MAX_TURNS_CAP,
                     "max_wall_s_cap": MAX_WALL_S_CAP,
@@ -1964,7 +2053,7 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
         task = TASKS[tid]
         if not args.skip_prepare or tid not in state.get("tasks", {}):
             print(f"[m5] ({idx}/{len(task_ids)}) preparing {tid}...", file=sys.stderr, flush=True)
-            _prepare_one(task, state)
+            _prepare_one(task, state, treatment_prompt_version=prompt_ver)
             _save_state(state)
         for arm in task.arm_order:
             state = _load_state()
@@ -2011,6 +2100,18 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--task", choices=ORDERED_TASK_IDS)
     g.add_argument("--all", action="store_true")
     g.add_argument("--stage0", action="store_true")
+    sp.add_argument("--state-dir", default=None)
+    sp.add_argument(
+        "--treatment-prompt-version",
+        choices=TREATMENT_PROMPT_VERSIONS,
+        default=DEFAULT_TREATMENT_PROMPT_VERSION,
+        help="Treatment prompt template version (default: m5; use m5.1 for two-phase workflow).",
+    )
+    sp.add_argument(
+        "--two-phase",
+        action="store_true",
+        help="Shortcut for --treatment-prompt-version m5.1 (two-phase iterate/final workflow).",
+    )
     sp.set_defaults(func=cmd_prepare)
 
     sl = sub.add_parser("launch", help="Launch one subagent run via Lor CLI.")
@@ -2033,6 +2134,17 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--dry-run", action="store_true")
     sb.add_argument("--skip-prepare", action="store_true")
     sb.add_argument("--state-dir", default=None)
+    sb.add_argument(
+        "--treatment-prompt-version",
+        choices=TREATMENT_PROMPT_VERSIONS,
+        default=DEFAULT_TREATMENT_PROMPT_VERSION,
+        help="Treatment prompt template version (default: m5; use m5.1 for two-phase workflow).",
+    )
+    sb.add_argument(
+        "--two-phase",
+        action="store_true",
+        help="Shortcut for --treatment-prompt-version m5.1 (two-phase iterate/final workflow).",
+    )
     sb.add_argument("--prior-spent-usd", type=float, default=0.0)
     sb.add_argument("--circuit-breaker-usd", type=float, default=CIRCUIT_BREAKER_USD)
     sb.add_argument("--hard-cap-usd", type=float, default=HARD_CAP_USD)
