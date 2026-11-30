@@ -5,6 +5,29 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-11-30
+
+### Added
+
+- **Two-phase Gate 1/2 scheduling (`--phase iterate|final`) across CLI and MCP.**
+  - Added `--phase iterate` (runs Gates 0 and 1, equivalent to `--max-gate 1`) and `--phase final` (runs Gates 0, 1, and 2, equivalent to `--max-gate 2`) to `invaris verify` (`src/invaris/cli.py`) and MCP `verify_patch` (`src/invaris/mcp_server.py`), backed by `resolve_max_gate()` in `src/invaris/funnel.py`. Existing `--max-gate` usage and default `max_gate = 2` remain backward-compatible; conflicting `phase` and `max_gate` arguments return a clear error.
+  - Added a `next_step` guidance field to compact JSON verdicts, MCP `verify_patch` output schema, and CLI text output: passing `--phase iterate` (`max_gate=1`) runs direct the agent to run `--phase final` when code and tests are ready, and failing Gate 2 runs direct the agent to kill all reported surviving mutants in one batched test edit before re-running `--phase final`.
+- **`claude-md` (`CLAUDE.md`) sync target in `invaris sync`.**
+  - Added `claude-md` to `src/invaris/harness_sync.py` (`ALL_TARGETS`), auto-detected when `CLAUDE.md` exists in the repository root and selectable explicitly via `--targets claude-md`. Updated synced instructions in `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/invaris.mdc` to the 3-step two-phase workflow (`iterate`, `final`, and batched survivor fixing).
+- **Milestone 5.1 ablation and paired two-phase evaluation (`docs/v1/m5-results.md` §10).**
+  - Completed an 11-task `v1.1.1` Treatment-only ablation (`1ce9610`) and a full 11-task paired M5.1 retest (`83b278c`, 22 runs on `anthropic/claude-sonnet-5-5` across `werkzeug`, `starlette`, and `attrs`). Across the 3-point Treatment progression (`c61351c` to `1ce9610` to `83b278c`), Gate 2 runs dropped from 27 to 27 to 16 (`-40.7%`), Gate 2 wall time dropped from 424.1 s to 323.2 s to 177.2 s (`-58.2%`), total Invaris verification time dropped from 612.7 s to 493.3 s to 341.2 s (`-44.3%`), and total session wall time dropped from 1,165.2 s to 1,066.0 s to 896.8 s (`-23.0%`).
+  - In the paired M5.1 retest, Treatment matched Baseline at 11/11 hidden acceptance passes (0 regressions, 0/11 tautological suites, 0 cap hits, 0/40 `INCONCLUSIVE` runs, 0 follow-up calls, 7.08x output token compression), blocked 9 attempted `# type: ignore` insertions to ship 0 net-new inline suppressions (`-1` net overall vs. 21 net-new tracked / 23 raw in Baseline), and carried a `+$0.31` (`~$0.03` per task) and `+23.6 s` median wall-clock verification premium over Baseline.
+  - Expanded the automated test suite to 158 passing tests (including 23 new tests in `tests/test_v1_two_phase_survivors.py`).
+
+### Changed
+
+- **Batched Gate 2 surviving-mutant output (`MAX_INLINE_SURVIVING_MUTANTS = 25`).**
+  - Raised the inline Gate 2 surviving-mutant cap in `src/invaris/funnel.py` from 5 to 25 (matching the default `max_mutants_per_run = 25` budget) and trimmed `sample_tests` in `src/invaris/mutator.py` to 1 test per mutant so agents receive every surviving mutant in one verdict without overflow `invaris query` follow-ups.
+- **Line-context boolean mutation snippets and distinct same-line `mutant_id`s.**
+  - Added `_line_context_snippets()` in `src/invaris/ast_mutator.py` so boolean literal mutations (`bool_true_to_false`, `bool_false_to_true`) report up to 120 characters of surrounding before/after line context instead of bare `True`/`False`, and generate distinct `mutant_id` hashes when multiple identical boolean literals appear on the same line.
+- **GitHub Actions CI workflow updates.**
+  - Updated `.github/workflows/ci.yml` to `actions/checkout@v6` and `astral-sh/setup-uv@v7` with `cache-dependency-glob: "pyproject.toml"`.
+
 ## [1.1.1] - 2026-11-28
 
 ### Fixed
