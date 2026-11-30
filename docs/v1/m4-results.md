@@ -22,6 +22,15 @@ Splitting the 5 unaffected tasks from the 4 `ARG_MAX`-hit tasks isolates the eff
 
 ## 2. Per-task results (9 tasks, 18 paired runs)
 
+How to read the metrics in these tables:
+
+- **Hidden acceptance pass (`Hid`) and regressions (`Reg`).** Whether the final patch passed the upstream hidden acceptance tests and left all existing repository tests passing (`0` regressions).
+- **OS command-length limit (`ARG_MAX`).** The macOS subprocess argument-length ceiling that caused `[Errno 7] Argument list too long` (`INCONCLUSIVE`) when Gate 1 passed tens of thousands of parametrized test nodeids on the command line (fixed in M4.1).
+- **Invaris overhead (`Overhead %`).** The share of total verification time spent inside Invaris itself (git snapshots, AST checks, SQLite cache lookups, verdict formatting) rather than inside `ruff`, `mypy`, `pytest`, and `coverage`.
+- **Tool adherence (`inv` vs. raw `p/r/m`).** How many times the agent ran `invaris verify` versus calling raw `pytest`, `ruff`, or `mypy` directly.
+- **Extra lookup calls (`Follow-up`).** Follow-up `invaris query` or `invaris repro` calls needed when a compact verdict lacked detail.
+- **Pre-registered verdict (`GO`, `REVISE`, `STOP`).** Decision rule locked in `docs/v1/m4-protocol.md` before running the benchmark. `STOP` triggered here because 4 of 9 tasks hit the `ARG_MAX` runner failure.
+
 Arm order alternated per protocol: odd tasks (1, 3, 5, 7, 9) ran Baseline then Treatment, and even tasks (2, 4, 6, 8) ran Treatment then Baseline. Abbreviations: Hid = hidden acceptance test, Reg = existing-suite regressions, T = turns, CR = cache read, CW = cache write, Out = output tokens (uncached input was 12 to 32 tokens per run), Wall = session wall-clock seconds, Verif = shell verification ms (Baseline) or Invaris `elapsed_ms` (`tool_ms + ov_ms`) (Treatment), Churn = production `+a/-d` / test `+a/-d`.
 
 ### 2A. Quality, turns, tokens, cost, and wall-clock time

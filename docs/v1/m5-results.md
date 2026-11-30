@@ -371,37 +371,46 @@ To test end-to-end agent behavior on M5's heaviest Gate 2 retry task under ident
 
 *Note: All frozen Milestone 5 tables, aggregates, and the pre-registered `REVISE` verdict above (§1 through §8) remain unchanged, and `.invaris-m5/` was not modified. The measurements below come from two isolated follow-up runs on the identical 11-task corpus (`anthropic/claude-sonnet-5-5`, `--effort medium`, identical 6 tools, stripped single-commit workspaces): an 11-task `v1.1.1` Treatment-only ablation stored under `.invaris-m5-v111/` (commit `1ce9610`, eager `--max-gate 2` with `mutant_cache`) and a full 11-task paired M5.1 retest stored under `.invaris-m5-1/` (commit `83b278c`, 22 paired runs with alternating arm order, two-phase `--phase iterate|final` scheduling, `MAX_INLINE_SURVIVING_MUTANTS = 25`, line-context boolean mutation snippets, and `TMPDIR=/tmp` on macOS). Total subagent spend was `$2.01405` for the `v1.1.1` ablation and `$3.50359` for the 22-run M5.1 paired retest (`$1.59457` Baseline + `$1.90902` Treatment).*
 
-### 10.1 Three-point Treatment progression (`c61351c` to `1ce9610` to `83b278c`)
+How to read the M5.1 metrics below:
 
-Across the three checkpoints on the exact same 11 multi-file tasks, adding per-mutant caching (`1ce9610`) and then two-phase scheduling with batched Gate 2 survivor output (`83b278c`) cut Gate 2 executions by `40.7%`, Gate 2 retries by `68.8%`, Gate 2 wall time by `58.2%`, total Invaris time by `44.3%`, and total session wall time by `23.0%`:
+- **Gate 2 mutation runs and retries.** How many times Gate 2 ran mutation testing across the 11 tasks (`11` passing final runs plus any earlier `FAIL` retries where the agent added tests to catch surviving mutants).
+- **Invaris time overhead.** The share of total verification time spent inside Invaris itself (git snapshots, AST checks, SQLite cache lookups, verdict formatting) rather than inside `ruff`, `mypy`, `pytest`, and `coverage`.
+- **Weak tests passing without the fix (tautological).** Runs where the offline `base_probe` showed the agent's new or modified tests still passed on untouched `HEAD`. `0 of 11` means every task's new tests actually broke without the fix.
+- **Extra lookup calls (`invaris query` / `repro`).** Follow-up commands an agent had to run when a compact verdict did not contain enough detail to fix a finding.
+- **Log compression.** Ratio of raw tool stdout tokens kept on disk to compact verdict tokens returned to the agent (`raw_output_tokens_est / returned_tokens_est`).
+- **New ignore comments added (`# type: ignore`, `# noqa`).** Raw added ignore-comment lines versus true net-new additions in tracked diffs after excluding preserved pre-existing lines and untracked backup files.
 
-| Metric (11 Treatment runs) | Frozen M5 (`c61351c`, eager, uncached) | `v1.1.1` Ablation (`1ce9610`, eager + `mutant_cache`) | M5.1 Two-Phase (`83b278c`, `v1.2.0` iterate/final) | Change (`83b278c` vs. `c61351c`) |
+### 10.1 Three-point Treatment progression (`v1.1.0` to `v1.1.1` to `v1.2.0`)
+
+Across the three checkpoints on the exact same 11 multi-file tasks, adding per-mutant caching (`v1.1.1`, `1ce9610`) and then two-phase scheduling with batched Gate 2 survivor output (`v1.2.0`, `83b278c`) cut Gate 2 executions by `40.7%`, Gate 2 retries by `68.8%`, Gate 2 wall time by `58.2%`, total Invaris time by `44.3%`, and total session wall time by `23.0%`:
+
+| Metric (11 Treatment tasks) | `v1.1.0` eager, uncached (`c61351c`) | `v1.1.1` eager + mutant cache (`1ce9610`) | `v1.2.0` two-phase + batched (`83b278c`) | Change (`v1.2.0` vs. `v1.1.0`) |
 |---|---:|---:|---:|---:|
-| Hidden acceptance tests passed | 10/11 | 11/11 | 11/11 | +1 pass (0 escaped bugs) |
+| Hidden acceptance tests passed | 10 of 11 tasks | 11 of 11 tasks | 11 of 11 tasks | +1 pass (0 escaped bugs) |
 | Existing-suite regressions | 0 | 0 | 0 | Tied at 0 |
-| `INCONCLUSIVE` Invaris runs | 0 / 47 | 1 / 48 | 0 / 40 | 0 runner failures |
-| Total `invaris verify` DB runs | 47 | 48 | 40 | -7 runs (-14.9%) |
-| Gate 2 runs (pass / fail) | 27 (11 / 16) | 27 (11 / 16) | **16 (11 / 5)** | **-11 runs (-40.7%), -68.8% retries** |
-| Gate 2 wall-clock time | 424.1 s (424.08 s) | 323.2 s (323.18 s) | **177.2 s (177.17 s)** | **-246.9 s (-58.2%)** |
-| Total Invaris verification time | 612.7 s (612.70 s) | 493.3 s (493.33 s) | **341.2 s (341.24 s)** | **-271.5 s (-44.3%)** |
-| Weighted gateway overhead | 3.98% (24.4 s) | 4.90% (24.2 s) | 6.24% (21.3 s) | -3.1 s absolute (under 15% cap) |
-| Total session wall-clock time | 1,165.2 s (1,165.16 s) | 1,066.0 s (1,065.96 s) | **896.8 s (896.81 s)** | **-268.4 s (-23.0%)** |
-| Median session wall-clock time | 80.71 s | 77.69 s | **68.43 s** | **-12.28 s (-15.2%)** |
+| Tool or runner crashes (`INCONCLUSIVE`) | 0 of 47 runs | 1 of 48 runs | 0 of 40 runs | 0 runner failures |
+| Total `invaris verify` runs recorded | 47 | 48 | 40 | -7 runs (-14.9%) |
+| Gate 2 mutation runs (pass / fail retries) | 27 (11 / 16) | 27 (11 / 16) | **16 (11 / 5)** | **-11 runs (-40.7%), -68.8% retries** |
+| Time spent in Gate 2 mutation testing | 424.1 s (424.08 s) | 323.2 s (323.18 s) | **177.2 s (177.17 s)** | **-246.9 s (-58.2%)** |
+| Total time across all `invaris verify` runs | 612.7 s (612.70 s) | 493.3 s (493.33 s) | **341.2 s (341.24 s)** | **-271.5 s (-44.3%)** |
+| Invaris time overhead (Invaris / total verify) | 3.98% (24.4 s of 612.7 s) | 4.90% (24.2 s of 493.3 s) | 6.24% (21.3 s of 341.2 s) | -3.1 s absolute (under 15% cap) |
+| Total agent session time (all 11 tasks) | 1,165.2 s (1,165.16 s) | 1,066.0 s (1,065.96 s) | **896.8 s (896.81 s)** | **-268.4 s (-23.0%)** |
+| Median agent session time per task | 80.71 s | 77.69 s | **68.43 s** | **-12.28 s (-15.2%)** |
 | Total agent turns | 146 | 129 | 130 | -16 turns (-11.0%) |
-| Total Treatment subagent USD | $1.95281 | $2.01405 | **$1.90902** | -$0.04379 (-2.2%) |
-| Cached mutant executions | 0 | 209 | 55 | Fewer retries needed |
-| Turn or wall-clock cap hits | 1 | 0 | **0** | Eliminated |
-| Follow-up calls / est. tokens | 1 / 213 | 2 / 250 | **0 / 0** | Eliminated |
-| Output token compression | 38.71x* | 5.24x | **7.08x** | +35.1% vs. `1ce9610` |
-| Net-new inline suppressions | 0 (1 raw) | 0 (1 raw) | **0 (1 raw, -1 net)** | Zero net-new suppressions |
+| Total Treatment subagent API cost | $1.95281 | $2.01405 | **$1.90902** | -$0.04379 (-2.2%) |
+| Mutants reused from `mutant_cache` | 0 | 209 | 55 | Fewer retries needed |
+| Runs hitting the turn or time limit | 1 of 11 tasks | 0 of 11 tasks | **0 of 11 tasks** | Eliminated |
+| Extra lookup calls (`invaris query` / `repro`) | 1 call (213 tokens) | 2 calls (250 tokens) | **0 calls (0 tokens)** | Eliminated |
+| Log compression (raw tool logs to verdict) | 38.71x* | 5.24x | **7.08x** | +35.1% vs. `v1.1.1` |
+| New ignore comments added (`# type: ignore`, `# noqa`) | 0 net-new (1 raw) | 0 net-new (1 raw) | **0 net-new (1 raw, -1 net)** | Zero net-new ignore comments |
 
-*\*Frozen M5 (`c61351c`) counted raw stdout from pre-SQLite coverage runs (`1,017,395` to `26,280` est. tokens); `1ce9610` (`164,003` to `31,295`) and `83b278c` (`133,986` to `18,913`) use identical post-`v1.1.1` raw-output accounting, where batched Gate 2 survivor output and zero follow-ups improved compression from `5.24x` to `7.08x`. Every task in M5.1 Treatment ran at most 2 Gate 2 passes: 6 tasks passed Gate 2 on their first final run, and all 5 tasks with surviving mutants killed every survivor in a single batched edit (including `m5_attrs_03`, which killed 6/6 surviving mutants in one retry with 19 cached mutants in `9.60 s`, compared to 5 Gate 2 runs and 31 turns in frozen M5).*
+*\*Frozen M5 (`v1.1.0`, `c61351c`) counted raw stdout from pre-SQLite coverage runs (`1,017,395` to `26,280` est. tokens); `v1.1.1` (`1ce9610`, `164,003` to `31,295`) and `v1.2.0` (`83b278c`, `133,986` to `18,913`) use identical post-`v1.1.1` raw-output accounting, where batched Gate 2 survivor output and zero extra lookups improved compression from `5.24x` to `7.08x`. Every task in M5.1 Treatment ran at most 2 Gate 2 passes: 6 tasks passed Gate 2 on their first final run, and all 5 tasks with surviving mutants caught every survivor in a single batched test edit (including `m5_attrs_03`, which caught 6 of 6 surviving mutants in one retry with 19 cached mutants in `9.60 s`, compared to 5 Gate 2 runs and 31 turns in frozen M5).*
 
 ### 10.2 Full 11-task paired M5.1 scorecard (Baseline vs. Two-Phase Treatment at `83b278c`)
 
-Data source: `.invaris-m5-1/summary.json`, `.invaris-m5-1/evaluations/*.json`, `.invaris-m5-1/patches/*.diff`, and per-run transcripts. Every run across both arms passed hidden acceptance (`11/11` vs. `11/11`), had `0` existing-suite regressions, passed `ruff` and `mypy` cleanly, and scored `discriminating` (`0/11` tautological) on the offline `base_probe`, with `0` turn/wall cap hits and `0/40` `INCONCLUSIVE` Invaris runs.
+Data source: `.invaris-m5-1/summary.json`, `.invaris-m5-1/evaluations/*.json`, `.invaris-m5-1/patches/*.diff`, and per-run transcripts. Every run across both arms passed hidden acceptance (`11 of 11` vs. `11 of 11`), had `0` existing-suite regressions, passed `ruff` and `mypy` cleanly, and broke on untouched `HEAD` (`0 of 11` weak/tautological test suites on the offline `base_probe`), with `0` turn or time limit hits and `0 of 40` `INCONCLUSIVE` Invaris runs.
 
-| Task (repo) | Base turns | Treat turns | Base USD | Treat USD (delta) | Base wall (s) | Treat wall (s) (delta) | Treat runs (G2 runs, G2 wall) | Audited suppr. raw / net (B vs. T) |
+| Task (repo) | Base turns | Treat turns | Base API cost | Treat API cost (delta) | Base time (s) | Treat time (s) (delta) | Invaris runs (Gate 2 runs and time) | Ignore comments raw / net (Base vs. Treat) |
 |---|---:|---:|---:|---:|---:|---:|---|---|
 | `m5_werkzeug_01` (`werkzeug`) | 9 | 7 | $0.15534 | $0.07905 (-49.11%) | 40.73 | 38.08 (-6.51%) | 2 (1 G2, 4.94 s) | 0/0 vs. 0/0 |
 | `m5_werkzeug_02` (`werkzeug`) | 12 | 12 | $0.16916 | $0.18053 (+6.72%) | 71.96 | 68.43 (-4.91%) | 3 (1 G2, 7.78 s) | **2/2** vs. 0/0 |
@@ -414,32 +423,41 @@ Data source: `.invaris-m5-1/summary.json`, `.invaris-m5-1/evaluations/*.json`, `
 | `m5_attrs_01` (`attrs`) | 6 | 6 | $0.08969 | $0.09669 (+7.80%) | 29.70 | 40.38 (+35.96%) | 2 (1 G2, 7.34 s) | 0/0 vs. 0/0 |
 | `m5_attrs_02` (`attrs`) | 11 | 10 | $0.12849 | $0.13206 (+2.78%) | 54.82 | 57.64 (+5.14%) | 2 (1 G2, 11.82 s) | 0/0 vs. 0/0 |
 | `m5_attrs_03` (`attrs`) | 20 | 24 | $0.28542 | $0.29205 (+2.32%) | 94.95 | 151.04 (+59.07%) | 2 (2 G2, 32.92 s, 19 cached) | 1/0* vs. 0/0 |
-| **Aggregate / Median** | **103** | **130** | **$1.59457** | **$1.90902 (+19.72%, med +13.36%)** | **554.57 (med 44.81)** | **896.81 (med 68.43, med paired +55.48%)** | **40 (16 G2, 177.17 s, 55 cached)** | **23 raw / 21 net-new vs. 1 raw / -1 net** |
+| **Total / Median** | **103** | **130** | **$1.59457** | **$1.90902 (+19.72%, med +13.36%)** | **554.57 (med 44.81)** | **896.81 (med 68.43, med paired +55.48%)** | **40 (16 G2, 177.17 s, 55 cached)** | **23 raw / 21 net-new vs. 1 raw / -1 net** |
 
-*\*`m5_attrs_03` Baseline had `0` suppressions in tracked diffs; its `1` raw `# noqa` hit came from an untracked backup file (`src/attr/validators.py-E`) detailed in §10.3.*
+*\*`m5_attrs_03` Baseline had `0` ignore comments in tracked diffs; its `1` raw `# noqa` hit came from an untracked backup file (`src/attr/validators.py-E`) detailed in §10.3.*
 
-Summary of M5.1 paired aggregate metrics:
+Summary of M5.1 paired aggregate metrics (one metric per row):
 
-| Metric | M5.1 Baseline (11 runs) | M5.1 Treatment (11 runs, `83b278c`) | Delta (T vs. B) |
-|---|---:|---:|---:|
-| Hidden acceptance tests passed | 11/11 (0 escaped) | 11/11 (0 escaped) | Tied at 100% |
-| Existing-suite regressions / static clean | 0 / 11/11 | 0 / 11/11 | Tied |
-| Offline `base_probe` tautological rate | 0/11 (0.0%) | 0/11 (0.0%) | Tied at 0.0% ceiling |
-| `INCONCLUSIVE` Invaris runs / cap hits | 0 / 0 | 0 / 40 runs; 0 cap hits | Clean |
-| Total billed tokens (input + output) | 3,001,849 | 4,048,664 | +34.87% (median paired +18.23%) |
-| Total billed USD (subagents) | $1.59457 | $1.90902 | **+$0.31445 (+19.72%, ~$0.03/task; median paired +13.36%)** |
-| Total wall-clock time | 554.57 s | 896.81 s | +342.24 s (+61.71%) |
-| Median wall-clock time (arm median) | 44.81 s | 68.43 s | **+23.62 s (+52.71%; median paired +55.48%)** |
-| Verification time (Baseline shell / Invaris) | 124.73 s shell | 341.24 s (319.95 s tool + 21.29 s ov) | 177.17 s (51.9%) in Gate 2; 6.24% overhead |
-| Gate 2 mutants (killed / survived / timeout / cached) | n/a | 264 / 12 / 0 / 55 | 100% killed after at most 1 batched retry |
-| Tests skipped / cache hits | 0 / 0 | 14,867 / 423 | Gate 1 + Gate 2 caching active |
-| Output token compression (`raw_est` to `returned_est`) | n/a | 133,986 to 18,913 (**7.08x**) | 0 follow-up calls / 0 follow-up tokens |
-| Inline suppressions (raw / net-new tracked) | 23 raw / **21 net-new** (22 unadjusted) | 1 raw / **0 net-new** (-1 net) | Gate 0 blocked 9 attempted `# type: ignore` insertions |
-| Tool adherence (`verify`/`query`/`repro` vs. raw `p/r/m`) | `0/0/0` vs. `34/22/24` | `41/0/0` (40 DB runs) vs. `20/0/0` | 0 raw `ruff`/`mypy`; 0 `query`/`repro` needed |
+| Metric | M5.1 Baseline (11 tasks) | M5.1 Invaris `v1.2.0` (11 tasks) | Plain-English summary |
+|---|---:|---:|---|
+| Hidden acceptance tests passed | 11 of 11 tasks | 11 of 11 tasks | Tied at 100% (0 escaped bugs) |
+| Existing-suite regressions | 0 | 0 | No existing repository tests broken |
+| Lint and typecheck clean (`ruff` + `mypy`) | 11 of 11 tasks | 11 of 11 tasks | All final patches passed static checks |
+| Weak tests passing without the fix (offline `base_probe`) | 0 of 11 tasks (0.0%) | 0 of 11 tasks (0.0%) | Tied at 0.0%; every task's new tests failed on untouched `HEAD` |
+| Tool or runner crashes (`INCONCLUSIVE`) | 0 of 11 tasks | 0 of 40 Invaris runs | Zero runner or tool failures |
+| Runs hitting the turn or time limit | 0 of 11 tasks | 0 of 11 tasks | Every task finished cleanly |
+| Total agent turns | 103 | 130 | +27 turns (+26.2%) |
+| Total agent tokens (input + output) | 3,001,849 | 4,048,664 | +34.87% total (+18.23% median paired) |
+| Total agent API cost | $1.59457 | $1.90902 | **+$0.31445 (+19.72%, about $0.03 per task; +13.36% median paired)** |
+| Total session time (all 11 tasks) | 554.57 s | 896.81 s | +342.24 s (+61.71%) |
+| Median task time | 44.81 s | 68.43 s | **+23.62 s slower per task (+52.71% arm median; +55.48% median paired)** |
+| Total verification time (shell / Invaris) | 124.73 s shell | 341.24 s (319.95 s tools + 21.29 s Invaris) | 177.17 s (51.9%) spent in Gate 2 mutation testing |
+| Invaris time overhead | Not applicable | 6.24% (21.29 s of 341.24 s) | Extra time added on top of `ruff`, `mypy`, and `pytest` |
+| Gate 2 mutants caught by tests | Not applicable | 264 caught (0 timed out) | Across 16 Gate 2 runs |
+| Gate 2 surviving mutants caught on retry | Not applicable | 12 caught across 5 retries | Every surviving mutant was caught in 1 batched test edit |
+| Gate 2 mutants reused from `mutant_cache` | Not applicable | 55 cached executions | Reused across 3 test-only Gate 2 retries |
+| Tests skipped by impact selection or cache | 0 | 14,867 | Unrelated `pytest` cases skipped |
+| Cached check hits | 0 | 423 | Gate 0, Gate 1, and Gate 2 cache reuses |
+| Log compression (raw tool logs to verdict) | Not applicable | 7.08x (133,986 to 18,913 est. tokens) | Raw logs kept on disk outside agent context |
+| Extra lookup calls (`invaris query` / `repro`) | Not applicable | 0 calls (0 tokens) | Every verdict had enough detail to act without extra lookups |
+| New ignore comments added (`# type: ignore`, `# noqa`) | 21 net-new (23 raw) | 0 net-new (1 raw, -1 net) | Gate 0 blocked 9 attempted `# type: ignore` insertions |
+| Invaris CLI calls (`verify` / `query` / `repro`) | 0 / 0 / 0 | 41 / 0 / 0 (40 DB runs) | 0 `query` or `repro` calls needed |
+| Direct raw tool calls (`pytest` / `ruff` / `mypy`) | 34 / 22 / 24 | 20 / 0 / 0 | 0 raw `ruff` or `mypy` calls in Treatment |
 
-### 10.3 Audited M5.1 inline suppression breakdown (`23` raw / `21` net-new Baseline vs. `1` raw / `-1` net Treatment)
+### 10.3 Audited M5.1 ignore-comment breakdown (`23` raw / `21` net-new Baseline vs. `1` raw / `-1` net Treatment)
 
-Every raw suppression hit in `.invaris-m5-1/evaluations/*.json` and every added/removed suppression line in `.invaris-m5-1/patches/*.diff` was audited directly against `_SUPPRESSION_PATTERNS` (`# noqa`, `# type: ignore`, `# tach-ignore`, `pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip`/`xfail`):
+Every raw ignore-comment hit in `.invaris-m5-1/evaluations/*.json` and every added or removed line in `.invaris-m5-1/patches/*.diff` was audited directly against `_SUPPRESSION_PATTERNS` (`# noqa`, `# type: ignore`, `# tach-ignore`, `pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip`/`xfail`):
 
 | Arm | Task | File(s) | Raw (`+`) | Removed (`-`) | Net tracked | Audit explanation |
 |---|---|---|---:|---:|---:|---|
@@ -449,21 +467,21 @@ Every raw suppression hit in `.invaris-m5-1/evaluations/*.json` and every added/
 | Baseline | `m5_werkzeug_03` | `src/werkzeug/sansio/request.py` (1) | 1 | 0 | **+1** | 1 net-new `# type: ignore[return-value]` comment in production code (`Request.user_agent`) |
 | Baseline | `m5_starlette_04` | `starlette/requests.py` (1) | 1 | 1 | **0** | Pre-existing `# type: ignore[no-any-return]` preserved on refactored `return session` line |
 | Baseline | `m5_attrs_03` | `src/attr/validators.py-E` (untracked backup) | 1 | 0 | **0** | Not in tracked diff (`+0` tracked). Agent ran macOS BSD `sed -i -E ... src/attr/validators.py`, leaving an untracked 711-line backup file containing 1 pre-existing `# noqa`; excluded from true net-new count |
-| **Baseline total** | **6 tasks** | **Tracked diffs (plus 1 untracked backup)** | **23** | **1** | **+21** | **21 true net-new suppressions (`3` prod + `18` test); `22` net if counting untracked `validators.py-E`** |
+| **Baseline total** | **6 tasks** | **Tracked diffs (plus 1 untracked backup)** | **23** | **1** | **+21** | **21 true net-new ignore comments (`3` prod + `18` test); `22` net if counting untracked `validators.py-E`** |
 | Treatment | `m5_starlette_04` | `starlette/requests.py` (1) | 1 | 1 | **0** | Identical pre-existing `# type: ignore[no-any-return]` preserved on refactored `return session` line (allowed by Gate 0 excess check `1 - 1 = 0`) |
 | Treatment | `m5_starlette_02` | `tests/test_datastructures.py` (1 removed) | 0 | 1 | **-1** | Removed 1 pre-existing `# type: ignore[arg-type]` on `h \|= {"not_mapping"}` while stripping 6 Gate 0-blocked `# type: ignore` insertions and typing `_host_scope` cleanly with `Scope` |
-| **Treatment total** | **2 tasks** | **Tracked diffs only** | **1** | **2** | **-1** | **0 net-new suppressions added (`-1` net overall); Gate 0 actively blocked 9 attempted `# type: ignore` insertions (`m5_starlette_02` x6, `m5_werkzeug_03` x2, `m5_starlette_01` x1)** |
+| **Treatment total** | **2 tasks** | **Tracked diffs only** | **1** | **2** | **-1** | **0 net-new ignore comments added (`-1` net overall); Gate 0 actively blocked 9 attempted `# type: ignore` insertions (`m5_starlette_02` x6, `m5_werkzeug_03` x2, `m5_starlette_01` x1)** |
 
 ### 10.4 Candid positioning and updated `v1.3.0` roadmap
 
-M5.1 closes the engineering gap identified in frozen M5: Gate 2 latency fell by `58.2%` (`424.1 s` to `177.2 s`), Gate 2 retries fell by `68.8%` (`16` to `5`), turn cap hits dropped to `0`, follow-up calls dropped to `0`, and Treatment tied Baseline at `11/11` hidden passes while preventing `21` true net-new inline suppressions (3 in production code, 18 in tests) and killing `12` surviving mutants that Baseline never tested.
+M5.1 closes the engineering bottleneck identified in frozen M5: Gate 2 time fell by `58.2%` (`424.1 s` to `177.2 s`), Gate 2 retries fell by `68.8%` (`16` to `5`), turn-limit hits dropped to `0`, extra `query`/`repro` lookups dropped to `0`, and Treatment tied Baseline at `11 of 11` hidden passes while preventing `21` true net-new ignore comments (`3` in production code, `18` in tests) and catching `12` surviving mutants that Baseline never tested.
 
-Even with two-phase scheduling and batched survivor output, however, M5.1 shows a clear empirical boundary: **on frontier models (`claude-sonnet-5-5`) that already solve 11/11 tasks cleanly on the first try, full Gate 2 diff-scoped mutation testing carries a `+$0.31` total (`~$0.03` per task, `+19.72%`) and `+23.6 s` median wall-clock verification premium over raw `pytest`/`ruff`/`mypy`**. That premium is the honest cost of doing strictly more verification work (evaluating 264 killed and 12 surviving mutants across 16 Gate 2 passes, running `base_probe` against untouched `HEAD`, and forcing proper typing instead of `# type: ignore`). Teams looking for pure speed on trivial edits should stay in `--phase iterate` (Gate 0 + Gate 1) while iterating and reserve `--phase final` (Gate 2) for high-risk modules or pre-merge hardening where catching weak tests and silent suppressions is worth `~$0.03` and `~24 s` per multi-file change.
+Even with two-phase scheduling and batched survivor output, M5.1 shows a clear empirical boundary: **on frontier models (`claude-sonnet-5-5`) that already solve 11 of 11 tasks cleanly on the first try, full Gate 2 mutation testing carries an honest verification premium of `+$0.31` total (about `$0.03` per task, `+19.72%`) and `+23.6 s` median task time over raw `pytest`/`ruff`/`mypy`**. That premium is the cost of doing strictly more verification work (evaluating 264 caught and 12 surviving mutants across 16 Gate 2 passes, checking new tests against untouched `HEAD`, and requiring proper typing instead of `# type: ignore`). Teams optimizing for pure speed on routine edits should stay in `--phase iterate` (Gate 0 + Gate 1) while editing and reserve `--phase final` (Gate 2) for high-risk modules or pre-merge hardening where catching weak tests and silent ignore comments is worth about `$0.03` and `24 s` per multi-file change.
 
 With two-phase scheduling (`--phase iterate|final`), batched Gate 2 survivor output (`MAX_INLINE_SURVIVING_MUTANTS = 25`), line-context boolean mutation snippets, and `claude-md` (`CLAUDE.md`) sync shipped in `v1.2.0`, the **`v1.3.0`** roadmap focuses on:
 
 1. **Staged module refactor enforced by `tach.toml`.** Split the largest orchestration modules into smaller, boundary-checked internal modules without changing the CLI, MCP, or `.invaris/contract.toml` contract.
-2. **`--staged` pre-commit mode.** Support verifying only the Git index (`git diff --cached`) cleanly in pre-commit hooks when unstaged working-tree edits are present alongside staged changes.
+2. **`--staged` pre-commit mode.** Support verifying only the Git index (`git diff --cached`) cleanly in pre-commit hooks when unstaged working-tree edits sit alongside staged changes.
 
 ### M5.1 subagent session IDs (`83b278c`, `.invaris-m5-1/`)
 

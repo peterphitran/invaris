@@ -11,6 +11,13 @@
 - **Authoring budget.** Zero live model calls while drafting this protocol.
 - **Companion spec.** `docs/v1/SPEC.md`
 
+Key terms used in this protocol:
+
+- **Escaped bug.** A patch that fails either the hidden acceptance tests or the repository's existing test suite on a clean checkout.
+- **False rejection.** A false `FAIL` verdict from Invaris on a valid patch where inspection finds no real bug or missing test.
+- **Diff churn.** Lines added and removed in the final patch, split across production files and test files.
+- **Pre-registered verdict (`GO`, `REVISE`, `STOP`).** Fixed pass/fail rules locked before running any benchmark tasks so thresholds cannot be relaxed after seeing results.
+
 ## 1. Objective and hypothesis
 
 Milestone 4 tests whether Invaris v1 delivers measurable value on real Python bug-fix tasks compared to a fair, unhandicapped standard-tools baseline. Invaris runs Gate 0 anti-tamper and static checks, Gate 1 impact-selected pytest with diff branch coverage, failure deduplication, and `HEAD` attribution, and Gate 2 diff-scoped AST mutation testing plus bounded `query_evidence`.

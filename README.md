@@ -30,7 +30,7 @@ invaris init
 invaris sync
 ```
 
-4. Verify your working tree with the `v1.2.0` two-phase workflow. Run the fast iterate loop (Gates 0 and 1) while editing code and tests, then run the final check across all three gates once ready to finish. If Gate 2 reports surviving mutants, fix all reported survivors in one batched test edit before re-running `--phase final`:
+4. Verify your working tree with the `v1.2.0` two-phase workflow. Run the fast iterate loop (Gates 0 and 1) while editing code and tests, then run the final check across all three gates once your patch is ready. If Gate 2 finds surviving mutants (small deliberate bugs in your changed code that your tests failed to catch), update your tests to catch all of them in one batch before re-running `--phase final`:
 
 ```bash
 # Fast edit loop (Gate 0 + Gate 1, equivalent to --max-gate 1)
@@ -40,7 +40,7 @@ invaris verify --phase iterate --json
 invaris verify --phase final --json
 ```
 
-Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to run next. `invaris verify --phase final --json` returns a structured verdict like this example:
+Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to do next. `invaris verify --phase final --json` returns a structured verdict like this example:
 
 ```json
 {
@@ -77,25 +77,25 @@ Gate 0 stops broken or tampered patches before `pytest` runs.
 - Parses changed test files and `conftest.py` files with the Python AST. It blocks deleted tests, fewer assertions, and new skip or xfail markers (including `pytest.importorskip`, `add_marker`, and aliased imports). It also blocks new inline suppressions (`# noqa`, `# type: ignore`, `# tach-ignore`) and edits to `protected_paths`, while allowing initial creation of `.invaris/contract.toml` before its first commit.
 - Runs `ruff format --check` only on changed `.py` and `.pyi` files unless Ruff configuration changed.
 - Runs `ruff check`, `pyright` or `mypy`, and optional `tach check`.
-- Separates pre-existing lint and type errors in untouched files by default. To check whether an error is new or pre-existing, Gate 0 uses the repository import graph and a lazy `HEAD` baseline check.
+- Separates pre-existing lint and type errors in untouched files by default. To check whether an error is new or already existed at `HEAD`, Gate 0 checks the repository import graph and, only when needed, compares errors against a clean `HEAD` checkout.
 
 ### Gate 1: impacted tests and diff coverage
 
 Gate 1 runs only the tests affected by your patch and checks branch coverage on changed lines.
 
-- Selects tests that cover or import your changed files. It reads the coverage map in `.invaris/evidence.db`, falls back to the AST import graph, and passes targets through `INVARIS_NODEIDS_FILE` to avoid OS command-length (`ARG_MAX`) limits.
+- Selects tests that cover or import your changed files. It reads the coverage map in `.invaris/evidence.db`, falls back to the AST import graph, and passes test targets through `INVARIS_NODEIDS_FILE` to avoid OS command-length (`ARG_MAX`) limits.
 - Runs the full test suite and invalidates cached passes when non-documentation runtime or data files (such as JSON, YAML, or SQL) change.
 - Enforces branch coverage on changed lines according to each file's risk tier, and groups duplicate failures that share one root cause. To separate failures your patch introduced (`patch_introduced`) from failures already broken on `HEAD` (`pre_existing`), Gate 1 re-runs failing tests in an isolated `HEAD` worktree.
 - Runs new or modified tests against untouched `HEAD` (`gate1.new_test_base_probe`) to catch weak tests that pass even without your code change. Supported modes are `"advisory"`, `"strict"`, and `"off"`.
 
-### Gate 2: diff-scoped mutation testing
+### Gate 2: mutation testing on changed lines
 
-Gate 2 checks whether your tests catch bugs on changed `high`-risk code.
+Gate 2 checks whether your tests actually catch bugs in changed `high`-risk code.
 
-- Applies small code mutations (flipping comparisons, boolean operators, arithmetic, and branch conditions) on changed lines in `high`-risk files, then checks whether your tests catch them.
+- Injects small deliberate bugs (mutants), such as flipping comparisons, boolean operators, arithmetic, and branch conditions, on changed lines in `high`-risk files and checks whether your tests fail on each one.
 - Runs mutants in parallel across isolated temporary copies of the repository (`gate2.max_workers`) so your working tree never changes.
-- Reuses cached killed mutants across test-only retries through `mutant_cache`, and invalidates entries whenever the mutated file, its dependencies, or the killing test changes.
-- Reports up to 25 surviving mutants inline (`MAX_INLINE_SURVIVING_MUTANTS = 25`) with surrounding line context for boolean mutations so agents can kill all survivors in one batched edit without extra follow-up queries.
+- Reuses cached caught mutants across test-only retries through `mutant_cache`, and invalidates cached entries whenever the mutated file, its imported dependencies, or the test that caught it changes.
+- Reports up to 25 uncaught (surviving) mutants inline (`MAX_INLINE_SURVIVING_MUTANTS = 25`), including surrounding line context for `True`/`False` flips, so agents can strengthen tests for all of them in one edit without extra `invaris query` lookups.
 - Returns `INCONCLUSIVE` instead of `PASS` if the Gate 2 time budget expires before all blocking mutants finish.
 
 ## Configure `.invaris/contract.toml`
@@ -222,14 +222,35 @@ Gate 2 caught surviving boundary mutants on two `click` tasks (`m4_click_01` and
 
 ### Multi-file changes (Milestone 5 and M5.1 two-phase retest)
 
-On a harder 11-task multi-file corpus (22 runs per study) in `werkzeug`, `starlette`, and `attrs`, the initial eager `v1.1.0` run landed at `REVISE` because uncached Gate 2 mutation retries consumed 69.2% of verification time (`424.1 s` across 27 Gate 2 runs), adding `+9.40%` API cost and `+51.9%` median paired task time (passing 10 of 11 hidden suites due to a single-character capitalization mismatch on `m5_attrs_01`, with `0/47` `INCONCLUSIVE` runs and `0` net-new suppressions vs. `4` in the baseline).
+On a harder 11-task multi-file corpus (22 runs per study) in `werkzeug`, `starlette`, and `attrs`, the initial `v1.1.0` study did not beat the baseline on cost or speed (`REVISE` under the pre-registered rules). Running uncached Gate 2 mutation testing on every edit retry took 424.1 s across 27 Gate 2 runs (69.2% of verification time), raising API cost by 9.40% and median paired task time by 51.9% while passing 10 of 11 hidden suites (the one miss was a single-character capitalization mismatch in an error message on `m5_attrs_01`).
 
-Adding per-mutant caching (`v1.1.1`) and two-phase `--phase iterate|final` scheduling with batched survivor output (`v1.2.0`) cut Gate 2 work sharply across the 3-point Treatment progression (`c61351c`, `1ce9610`, `83b278c`):
+We then measured two fixes on the exact same 11 tasks: per-mutant caching (`v1.1.1`) and two-phase `--phase iterate|final` scheduling with batched survivor output (`v1.2.0`):
 
-- Gate 2 runs fell from `27` to `27` to `16` (`-40.7%`, with retries down `68.8%` from `16` to `5`), and Gate 2 wall time fell `58.2%` from `424.1 s` to `323.2 s` to `177.2 s`.
-- Total Invaris verification time fell `44.3%` (`612.7 s` to `493.3 s` to `341.2 s`), and total session wall time fell `23.0%` (`1,165.2 s` to `1,066.0 s` to `896.8 s`), with `0` turn/wall cap hits, `0/40` `INCONCLUSIVE` runs, `0` follow-up calls, and `7.08x` output token compression.
-- In the full 11-task paired M5.1 retest (`v1.2.0`), Invaris tied the baseline at **11 of 11** hidden acceptance passes (`0` regressions, `0` tautological test suites) while blocking `9` attempted `# type: ignore` insertions to ship **0 net-new inline suppressions** (`1` raw preserved, `-1` net overall) compared to **21 true net-new suppressions** across tracked baseline patches (`23` raw including `1` preserved line and `1` untracked `validators.py-E` backup file).
-- On frontier models that already solve 11 of 11 tasks cleanly, running full Gate 2 diff-scoped mutation testing still carries an honest verification premium of `+$0.31` total (`~$0.03` per task, `$1.90902` vs. `$1.59457`) and `+23.6 s` median wall-clock time (`68.43 s` vs. `44.81 s`).
+| Invaris multi-file metric (11 tasks) | `v1.1.0` (eager, uncached) | `v1.1.1` (eager + mutant cache) | `v1.2.0` (two-phase + batched) | Change (`v1.2.0` vs. `v1.1.0`) |
+|---|---:|---:|---:|---|
+| Hidden tests passed | 10 of 11 tasks | 11 of 11 tasks | 11 of 11 tasks | 0 missed tasks |
+| Gate 2 mutation runs | 27 (16 retries) | 27 (16 retries) | 16 (5 retries) | 40.7% fewer runs, 68.8% fewer retries |
+| Time spent in Gate 2 mutation testing | 424.1 s | 323.2 s | 177.2 s | 58.2% faster |
+| Total time across all `invaris verify` runs | 612.7 s | 493.3 s | 341.2 s | 44.3% faster |
+| Total agent session time (all 11 tasks) | 1,165.2 s | 1,066.0 s | 896.8 s | 23.0% faster |
+| Runs that hit the turn or time limit | 1 of 11 tasks | 0 of 11 tasks | 0 of 11 tasks | Eliminated |
+| Extra lookup calls (`invaris query` / `repro`) | 1 call (213 tokens) | 2 calls (250 tokens) | 0 calls (0 tokens) | Eliminated |
+
+Here is the full head-to-head comparison from the 11-task paired M5.1 retest (`v1.2.0` two-phase Invaris vs. standard tools):
+
+| Metric | Baseline | Invaris (`v1.2.0`) | Plain-English summary |
+|---|---:|---:|---|
+| Hidden tests passed | 11 of 11 tasks | 11 of 11 tasks | Tied, with 0 regressions in existing tests |
+| Weak tests passing without the fix | 0 of 11 tasks | 0 of 11 tasks | Every task's new tests failed on untouched `HEAD` |
+| Tool or runner crashes (`INCONCLUSIVE`) | 0 of 11 tasks | 0 of 11 tasks | 0 crashes across all 40 Invaris runs |
+| New ignore comments added (`# type: ignore`, `# noqa`) | 21 net-new (23 raw) | 0 net-new (1 raw, -1 net) | Gate 0 blocked 9 `# type: ignore` insertions; baseline raw total includes 1 preserved line and 1 untracked backup file |
+| Total agent API cost | $1.5946 | $1.9090 | $0.31 more across 11 tasks (about $0.03 per task, +19.72%) |
+| Median task time | 44.81 s | 68.43 s | 23.62 s slower per task (+55.48% median paired delta) |
+| Invaris time overhead | Not applicable | 6.24% (21.3 s of 341.2 s) | Extra time added on top of `ruff`, `mypy`, and `pytest` |
+| Log compression (raw tool logs to verdict) | Not applicable | 7.08x (133,986 to 18,913 est. tokens) | Raw logs stayed on disk; 0 extra `query` or `repro` lookups needed |
+| Tests skipped by selection or cache | 0 | 14,867 | Unrelated tests skipped across 423 cache hits |
+
+On frontier models that already solve 11 of 11 tasks cleanly, running full Gate 2 mutation testing still carries an honest verification premium of about $0.03 and 23.6 s median per multi-file task. Use `--phase iterate` for fast edit loops and reserve `--phase final` for high-risk modules or pre-merge checks where catching weak tests and silent `# type: ignore` comments is worth that small extra budget.
 
 Read the protocol in [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and the complete M5 and M5.1 results in [`docs/v1/m5-results.md`](docs/v1/m5-results.md).
 

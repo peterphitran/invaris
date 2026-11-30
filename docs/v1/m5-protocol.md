@@ -12,6 +12,13 @@
 - **Authoring budget.** Zero live benchmark subagent calls while curating M5.0.
 - **Companion docs.** `docs/v1/SPEC.md`, `docs/v1/m4-protocol.md`, `docs/v1/m4-1-results.md`
 
+Key terms used in this protocol:
+
+- **V4V (verified on disk before launch).** Each task commit was checked on disk to confirm that existing tests pass at `base_sha`, applying the hidden tests to `base_sha` fails, and the upstream `fix_sha` passes both existing and hidden tests.
+- **Tautological tests (`base_probe`).** New or modified tests that still pass even when run against untouched `HEAD` (without the agent's production code fix).
+- **False rejection.** A false `FAIL` verdict from Invaris on a valid patch where inspection finds no real bug or missing test.
+- **Brownfield repository.** An existing repository that already contains pre-existing lint or type errors on untouched code before the agent edits anything.
+
 ## 1. Objective and hypotheses
 
 Milestone 4.1 established that Invaris v1 cuts end-to-end billed cost (-17.64% USD) and median wall-clock time (-25.85%) on single-file bug-fix tasks across `pluggy`, `packaging`, and `click`, while tying hidden acceptance at 9/9. Milestone 5 raises task difficulty to multi-file stateful changes (2 to 5 production files, 27 to 86 production lines) across larger pure-Python repositories (`werkzeug`, `starlette`, `attrs`) and evaluates Invaris v1.1.0's two new capabilities: the Gate 1 new-test fail-on-base probe (`new_test_base_probe = "advisory"`) and parallel Gate 2 mutation testing (`max_workers = 4`).
