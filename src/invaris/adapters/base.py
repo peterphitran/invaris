@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from invaris.contract import resolve_repo_tool
+from invaris.paths import to_repo_rel_posix
 from invaris.verdict import CHECK_INCONCLUSIVE, CheckOutcome, Finding
 
 _VERSION_CACHE: dict[str, str] = {}
@@ -177,15 +178,7 @@ def get_tool_version(
 
 def to_rel_path(path_str: str, repo_root: Path) -> str:
     """Convert absolute or relative tool-reported file paths into repo-relative POSIX paths."""
-    if not path_str:
-        return ""
-    p = Path(path_str)
-    root = repo_root.resolve()
-    try:
-        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-        return resolved.relative_to(root).as_posix()
-    except ValueError:
-        return path_str.replace("\\", "/")
+    return to_repo_rel_posix(path_str, repo_root)
 
 
 def inconclusive_outcome(

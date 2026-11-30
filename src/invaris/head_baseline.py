@@ -13,7 +13,6 @@ import secrets
 import shutil
 import subprocess
 import tempfile
-import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -24,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from invaris.adapters.base import CommandResult, resolve_command, run_command
 from invaris.dedup import TestFailure
+from invaris.primitives import Deadline
 from invaris.pytest_targets import (
     PLUGIN_DIR,
     assert_safe_pytest_argv,
@@ -279,14 +279,14 @@ def attribute_failures(
     env: Mapping[str, str] | None = None,
 ) -> BaselineAttributionResult:
     """Re-run ONLY failing test nodes on clean `base_sha` in an isolated detached git worktree."""
-    t0 = time.monotonic()
+    deadline = Deadline.start(timeout_s)
     unique_nodes = sorted({f.nodeid for f in failures if f.nodeid})
     if not unique_nodes:
         return BaselineAttributionResult(attributions={}, elapsed_ms=0)
     if not base_sha:
         return BaselineAttributionResult(
             attributions={n: "unknown" for n in unique_nodes},
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             worktree_error="no base_sha available for HEAD baseline attribution",
         )
 
@@ -300,7 +300,7 @@ def attribute_failures(
             if wt_err or wt.wt_dir is None:
                 return BaselineAttributionResult(
                     attributions={n: "unknown" for n in unique_nodes},
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    elapsed_ms=deadline.elapsed_ms(),
                     worktree_error=wt_err or "worktree setup failed",
                     raw_output=wt_err,
                 )
@@ -318,7 +318,7 @@ def attribute_failures(
             if not present_nodes:
                 return BaselineAttributionResult(
                     attributions=attributions,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    elapsed_ms=deadline.elapsed_ms(),
                     raw_output="all failing tests are newly added relative to HEAD\n",
                 )
 
@@ -349,7 +349,7 @@ def attribute_failures(
                     attributions[nid] = "unknown"
                 return BaselineAttributionResult(
                     attributions=attributions,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    elapsed_ms=deadline.elapsed_ms(),
                     tool_elapsed_ms=tool_ms,
                     worktree_error=err,
                     raw_output="\n".join(raw_logs),
@@ -412,13 +412,13 @@ def attribute_failures(
             if not to_run_on_head:
                 return BaselineAttributionResult(
                     attributions=attributions,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    elapsed_ms=deadline.elapsed_ms(),
                     tool_elapsed_ms=tool_ms,
                     worktree_error=collect_err_msg,
                     raw_output="\n".join(raw_logs),
                 )
 
-            remaining = max(1.0, timeout_s - (time.monotonic() - t0))
+            remaining = deadline.remaining_s(floor_s=1.0)
             head_counts_by_file: dict[str, int] = {}
             for hnid in head_collected:
                 hf = hnid.split("::", 1)[0]
@@ -455,7 +455,7 @@ def attribute_failures(
                     attributions[nid] = "unknown"
                 return BaselineAttributionResult(
                     attributions=attributions,
-                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    elapsed_ms=deadline.elapsed_ms(),
                     tool_elapsed_ms=tool_ms,
                     worktree_error=err,
                     raw_output="\n".join(raw_logs),
@@ -484,7 +484,7 @@ def attribute_failures(
 
             return BaselineAttributionResult(
                 attributions=attributions,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 tool_elapsed_ms=tool_ms,
                 worktree_error=collect_err_msg,
                 raw_output="\n".join(raw_logs),
@@ -495,7 +495,7 @@ def attribute_failures(
             attributions.setdefault(nid, "unknown")
         return BaselineAttributionResult(
             attributions=attributions,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             tool_elapsed_ms=tool_ms,
             worktree_error=f"HEAD baseline attribution error: {exc}",
             raw_output="\n".join(raw_logs),
@@ -546,11 +546,11 @@ def run_head_static_baseline(
     Cached in SQLite by `(base_sha, check_id, tool_version, cmd_hash)`.
     Fail-closed: returns `counts=None` on worktree error, timeout, crash, or unparseable output.
     """
-    t0 = time.monotonic()
+    deadline = Deadline.start(timeout_s)
     if not base_sha:
         return HeadStaticBaselineResult(
             counts=None,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             error="no base_sha available for HEAD static baseline",
         )
 
@@ -561,15 +561,15 @@ def run_head_static_baseline(
         if cached_counts is not None:
             return HeadStaticBaselineResult(
                 counts=cached_counts,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 tool_elapsed_ms=0,
                 cached=True,
             )
 
-    if timeout_s <= 0.1:
+    if deadline.expired(margin_s=0.1):
         return HeadStaticBaselineResult(
             counts=None,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             error="gate0 budget exhausted before HEAD static baseline",
         )
 
@@ -577,20 +577,20 @@ def run_head_static_baseline(
     wt = worktree if worktree is not None else _HeadWorktree(repo_root, base_sha, prefix="head-g0")
     tool_ms = 0
     try:
-        wt_err = wt.ensure(timeout_s=min(30.0, timeout_s))
+        wt_err = wt.ensure(timeout_s=deadline.sub_timeout(30.0))
         if wt_err or wt.wt_dir is None:
             return HeadStaticBaselineResult(
                 counts=None,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 error=wt_err or "worktree setup failed",
             )
-        rem = timeout_s - (time.monotonic() - t0)
-        if rem <= 0.1:
+        if deadline.expired(margin_s=0.1):
             return HeadStaticBaselineResult(
                 counts=None,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 error="gate0 budget exhausted during HEAD worktree setup",
             )
+        rem = deadline.remaining_s()
         sanitized_env = _sanitized_base_env(repo_root, env)
         out = adapter_fn(resolved_cmd, wt.wt_dir, rem, env=sanitized_env, tool_version=tool_version)
         tool_ms = out.tool_elapsed_ms
@@ -601,7 +601,7 @@ def run_head_static_baseline(
         else:
             return HeadStaticBaselineResult(
                 counts=None,
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 tool_elapsed_ms=tool_ms,
                 error=f"HEAD {check_id} baseline inconclusive: {out.reason}",
             )
@@ -609,14 +609,14 @@ def run_head_static_baseline(
             db.store_head_static_cache(base_sha, check_id, tool_version, cmd_h, counts)
         return HeadStaticBaselineResult(
             counts=counts,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             tool_elapsed_ms=tool_ms,
             cached=False,
         )
     except Exception as exc:
         return HeadStaticBaselineResult(
             counts=None,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             tool_elapsed_ms=tool_ms,
             error=f"HEAD {check_id} baseline error: {exc}",
         )

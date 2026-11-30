@@ -24,7 +24,7 @@ from invaris.adapters.tach import run_tach
 from invaris.adapters.typecheck import run_typecheck
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
-from invaris.evidence_db import EvidenceDB, EvidenceDBError
+from invaris.evidence_db import EvidenceDB, EvidenceDBError, StaticCheckCacheEntry
 from invaris.head_baseline import _HeadWorktree, run_head_static_baseline
 from invaris.import_graph import bfs, build_import_graph, detect_source_roots
 from invaris.integrity import (
@@ -34,6 +34,7 @@ from invaris.integrity import (
     is_contract_newly_added,
 )
 from invaris.mutator import Gate2Result, run_gate2
+from invaris.primitives import Deadline
 from invaris.snapshot import (
     Snapshot,
     SnapshotError,
@@ -176,12 +177,12 @@ def _cached_tool_version(
         sig = f"{p.resolve()}:{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         return get_tool_version(cmd, root, env=env)
-    hit = db.lookup_cache("tool.version", sig, "v1")
-    if hit is not None and isinstance(hit["summary"].get("version"), str):
-        return str(hit["summary"]["version"])
+    hit = db.lookup_tool_version_cache(sig)
+    if hit is not None:
+        return hit
     ver = get_tool_version(cmd, root, env=env)
     if ver != "unknown":
-        db.store_cache("tool.version", sig, "v1", CHECK_PASS, {"version": ver}, "")
+        db.store_tool_version_cache(sig, ver)
     return ver
 
 
@@ -228,29 +229,28 @@ def _integrity_closure_hash(
 def _outcome_from_cache(
     check_id: str,
     gate: int,
-    cached_row: dict,
+    cached_row: StaticCheckCacheEntry,
     tool_version: str,
     repo_root: Path,
 ) -> CheckOutcome:
-    summary = cached_row["summary"]
-    findings = [Finding.from_cache_dict(d) for d in summary.get("findings", [])]
-    art_rel = str(cached_row.get("artifact_path") or "")
-    raw_bytes = int(summary.get("raw_bytes", 0))
+    findings = [Finding.from_cache_dict(d) for d in cached_row.findings]
+    art_rel = cached_row.artifact_path
+    raw_bytes = cached_row.raw_bytes
     if not raw_bytes and art_rel:
         art_file = repo_root / art_rel
         if art_file.is_file():
             raw_bytes = art_file.stat().st_size
-    raw_tokens = int(summary.get("raw_tokens", raw_bytes // 4))
+    raw_tokens = cached_row.raw_tokens if cached_row.raw_tokens else raw_bytes // 4
     return CheckOutcome(
         check_id=check_id,
         gate=gate,
-        status=cached_row["status"],
+        status=cached_row.status,
         decisive=True,
         cached=True,
         elapsed_ms=0,
         tool_elapsed_ms=0,
         tool_version=tool_version,
-        reason=str(summary.get("reason", "cached")),
+        reason=cached_row.reason,
         findings=findings,
         raw_bytes=raw_bytes,
         raw_tokens_est=raw_tokens,
@@ -411,8 +411,7 @@ def verify_patch(
     gaps: list[str] = []
     raw_bytes_suppressed = 0
     raw_tokens_suppressed = 0
-    t_gate0 = time.monotonic()
-    gate0_deadline = t_gate0 + contract.budgets.gate0_timeout_s
+    gate0_deadline = Deadline.start(contract.budgets.gate0_timeout_s)
 
     try:
         db = EvidenceDB(root)
@@ -436,7 +435,9 @@ def verify_patch(
             contract_newly_added=contract_newly_added,
         )
         cached = (
-            None if no_cache else db.lookup_cache(INTEGRITY_CHECK_ID, integ_hash, INTEGRITY_VERSION)
+            None
+            if no_cache
+            else db.lookup_static_check_cache(INTEGRITY_CHECK_ID, integ_hash, INTEGRITY_VERSION)
         )
         if cached is not None:
             integ_outcome = _outcome_from_cache(
@@ -452,18 +453,16 @@ def verify_patch(
             integ_outcome.artifact_path = art_rel
             integ_outcome.raw_bytes = art_bytes
             integ_outcome.raw_tokens_est = art_tokens
-            db.store_cache(
+            db.store_static_check_cache(
                 INTEGRITY_CHECK_ID,
                 integ_hash,
                 INTEGRITY_VERSION,
-                integ_outcome.status,
-                {
-                    "reason": integ_outcome.reason,
-                    "raw_bytes": art_bytes,
-                    "raw_tokens": art_tokens,
-                    "findings": [f.to_cache_dict() for f in integ_outcome.findings],
-                },
-                art_rel,
+                status=integ_outcome.status,
+                reason=integ_outcome.reason,
+                raw_bytes=art_bytes,
+                raw_tokens=art_tokens,
+                findings=[f.to_cache_dict() for f in integ_outcome.findings],
+                artifact_path=art_rel,
             )
         outcomes.append(integ_outcome)
 
@@ -585,7 +584,7 @@ def verify_patch(
                     cached = (
                         None
                         if (no_cache or not bin_ok)
-                        else db.lookup_cache(check_id, closure_h, tool_ver)
+                        else db.lookup_static_check_cache(check_id, closure_h, tool_ver)
                     )
                     if (
                         cached is None
@@ -597,16 +596,15 @@ def verify_patch(
                         full_h = _hash_from_precomputed(
                             file_hashes, cfg_names, extra_tokens=[check_id, *cmd, "scope:full"]
                         )
-                        full_hit = db.lookup_cache(check_id, full_h, tool_ver)
-                        if full_hit is not None and full_hit["status"] == CHECK_PASS:
+                        full_hit = db.lookup_static_check_cache(check_id, full_h, tool_ver)
+                        if full_hit is not None and full_hit.status == CHECK_PASS:
                             cached = full_hit
                     if cached is not None:
                         out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
                         raw_bytes_suppressed += out.raw_bytes
                         raw_tokens_suppressed += out.raw_tokens_est
                     else:
-                        remaining = gate0_deadline - time.monotonic()
-                        if remaining <= 0.0:
+                        if gate0_deadline.expired():
                             empty_res = CommandResult(
                                 command=list(cmd),
                                 returncode=None,
@@ -626,17 +624,21 @@ def verify_patch(
                                 empty_res,
                                 tool_version=tool_ver,
                             )
-                        elif check_id == "gate0.format" and bin_ok:
-                            out = run_ruff_format(
-                                cmd,
-                                root,
-                                remaining,
-                                env=env,
-                                target_files=format_target_files,
-                                tool_version=tool_ver,
-                            )
                         else:
-                            out = adapter_fn(cmd, root, remaining, env=env, tool_version=tool_ver)
+                            remaining = gate0_deadline.remaining_s()
+                            if check_id == "gate0.format" and bin_ok:
+                                out = run_ruff_format(
+                                    cmd,
+                                    root,
+                                    remaining,
+                                    env=env,
+                                    target_files=format_target_files,
+                                    tool_version=tool_ver,
+                                )
+                            else:
+                                out = adapter_fn(
+                                    cmd, root, remaining, env=env, tool_version=tool_ver
+                                )
 
                         art_text = (
                             out.raw_output
@@ -652,18 +654,16 @@ def verify_patch(
                         raw_tokens_suppressed += art_tokens
 
                         if out.status in (CHECK_PASS, CHECK_FAIL):
-                            db.store_cache(
+                            db.store_static_check_cache(
                                 check_id,
                                 closure_h,
                                 out.tool_version or tool_ver,
-                                out.status,
-                                {
-                                    "reason": out.reason,
-                                    "raw_bytes": art_bytes,
-                                    "raw_tokens": art_tokens,
-                                    "findings": [f.to_cache_dict() for f in out.findings],
-                                },
-                                art_rel,
+                                status=out.status,
+                                reason=out.reason,
+                                raw_bytes=art_bytes,
+                                raw_tokens=art_tokens,
+                                findings=[f.to_cache_dict() for f in out.findings],
+                                artifact_path=art_rel,
                             )
 
                     onboarding_cfgs = (
@@ -719,7 +719,7 @@ def verify_patch(
                             head_static_wt = _HeadWorktree(
                                 root, snapshot.base_sha, prefix="head-g0"
                             )
-                        head_rem = max(0.0, gate0_deadline - time.monotonic())
+                        head_rem = gate0_deadline.remaining_s()
                         head_res = run_head_static_baseline(
                             root,
                             snapshot.base_sha,
@@ -775,7 +775,7 @@ def verify_patch(
                 if head_static_wt is not None:
                     head_static_wt.close()
 
-        gate0_sec = time.monotonic() - t_gate0
+        gate0_sec = gate0_deadline.elapsed_s()
         gate0_verdict, _g0_reason = aggregate_verdict(outcomes)
         gate0_cache_hits = sum(1 for o in outcomes if o.cached)
 

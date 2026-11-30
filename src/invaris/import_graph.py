@@ -8,15 +8,14 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from invaris.paths import is_under_any_dir, normalize_posix_path
+
 PYTEST_CONFIG_FILES = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
 _DEFAULT_SOURCE_ROOTS: tuple[tuple[str, ...], ...] = ((), ("src",), ("lib",), ("python",))
 
 
 def _norm_root_parts(raw: str) -> tuple[str, ...] | None:
-    cleaned = raw.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    cleaned = cleaned.strip("/")
+    cleaned = normalize_posix_path(raw).strip("/")
     if not cleaned or cleaned == ".":
         return ()
     parts = tuple(p for p in cleaned.split("/") if p and p != ".")
@@ -285,4 +284,4 @@ def conftest_chain(test_file: str, all_repo_files: set[str]) -> list[str]:
 
 def under_any_dir(rel_path: str, dirs: Sequence[str]) -> bool:
     """Return True if `rel_path` lies inside any directory in `dirs`."""
-    return any(d in ("", ".") or rel_path == d or rel_path.startswith(f"{d}/") for d in dirs)
+    return is_under_any_dir(rel_path, dirs, allow_root=True)

@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 import shutil
-import time
 import traceback
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -16,6 +15,8 @@ from typing import TYPE_CHECKING, Literal
 from invaris.contract import Contract, matches_any_glob, resolve_repo_python
 from invaris.head_baseline import HeadPytestResult, PytestExitCode, _HeadWorktree, run_head_pytest
 from invaris.import_graph import _module_names_for_file, detect_source_roots
+from invaris.paths import is_under_any_dir, normalize_posix_path, paths_overlap
+from invaris.primitives import Deadline
 from invaris.pytest_targets import extract_probe_pytest_flags
 from invaris.snapshot import FileChange, Snapshot, sha256_file
 from invaris.test_ast_diff import find_modified_test_nodeids
@@ -68,25 +69,14 @@ class BaseProbeResult:
     artifact_path: str = ""
 
 
-def _norm_posix(raw: str) -> str:
-    norm = raw.replace("\\", "/").strip()
-    while norm.startswith("./"):
-        norm = norm.removeprefix("./")
-    return norm
-
-
 def _literal_glob_prefix(pattern: str) -> tuple[list[str], tuple[str, ...]]:
-    segs = [s for s in _norm_posix(pattern).split("/") if s]
+    segs = [s for s in normalize_posix_path(pattern).split("/") if s]
     prefix: list[str] = []
     for seg in segs:
         if any(ch in seg for ch in ("*", "?", "[")):
             break
         prefix.append(seg)
     return prefix, tuple(segs[len(prefix) :])
-
-
-def _paths_overlap(a: str, b: str) -> bool:
-    return a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
 
 
 def _derive_test_dirs(contract: Contract) -> list[str]:
@@ -102,14 +92,10 @@ def _derive_test_dirs(contract: Contract) -> list[str]:
         if not prefix or tail not in _WHOLE_DIR_GLOB_TAILS:
             continue
         candidate = "/".join(prefix)
-        if any(_paths_overlap(candidate, prod_root) for prod_root in prod_roots):
+        if any(paths_overlap(candidate, prod_root) for prod_root in prod_roots):
             continue
         dirs.add(candidate)
     return sorted(dirs)
-
-
-def _is_under_any_dir(rel_path: str, dirs: Sequence[str]) -> bool:
-    return any(rel_path == d or rel_path.startswith(f"{d}/") for d in dirs if d and d != ".")
 
 
 def classify_probe_paths(
@@ -128,12 +114,12 @@ def classify_probe_paths(
     overlay_delete: list[str] = []
 
     for ch in snapshot.changes:
-        rel = _norm_posix(ch.path)
+        rel = normalize_posix_path(ch.path)
         exists_working = ch.status != "D" and (root / rel).is_file()
         in_collected = rel in collected_files
         matches_test_glob = matches_any_glob(rel, contract.integrity.protected_test_globs)
         is_test_conftest = Path(rel).name == "conftest.py" and not rel.startswith("src/")
-        in_test_dir = _is_under_any_dir(rel, test_dirs)
+        in_test_dir = is_under_any_dir(rel, test_dirs)
 
         is_test_area = in_collected or matches_test_glob or is_test_conftest or in_test_dir
         if (
@@ -192,7 +178,7 @@ def hash_changed_test_files(
 def hash_target_nodeids(target_nodeids: Sequence[str]) -> str:
     """Deterministic SHA-256 over the sorted target nodeids probed on HEAD."""
     h = hashlib.sha256()
-    for nid in sorted({_norm_posix(n) for n in target_nodeids if _norm_posix(n)}):
+    for nid in sorted({normalize_posix_path(n) for n in target_nodeids if normalize_posix_path(n)}):
         h.update(f"node:{nid}\n".encode())
     return h.hexdigest()
 
@@ -206,7 +192,7 @@ def _hash_head_collect_key(base_sha: str, existing_test_paths: Sequence[str]) ->
 
 
 def _lexical_rel_path(rel: str) -> Path | None:
-    norm = _norm_posix(rel)
+    norm = normalize_posix_path(rel)
     if not norm or norm.startswith("/"):
         return None
     parts = norm.split("/")
@@ -263,7 +249,7 @@ def _apply_worktree_overlay(
 def _applicable_support_files(paths: Sequence[str]) -> set[str]:
     allowed: set[str] = {"conftest.py"}
     for raw in paths:
-        p = Path(_norm_posix(raw)).parent
+        p = Path(normalize_posix_path(raw)).parent
         while str(p) not in ("", "."):
             allowed.add(f"{p.as_posix()}/conftest.py")
             allowed.add(f"{p.as_posix()}/__init__.py")
@@ -277,14 +263,14 @@ def _has_attributable_failure(
     overlay_paths: Sequence[str],
     changed_test_paths: Sequence[str],
 ) -> dict | None:
-    target_set = {_norm_posix(n) for n in target_nodeids}
+    target_set = {normalize_posix_path(n) for n in target_nodeids}
     allowed_files = (
-        {_norm_posix(p) for p in overlay_paths}
-        | {_norm_posix(p) for p in changed_test_paths}
+        {normalize_posix_path(p) for p in overlay_paths}
+        | {normalize_posix_path(p) for p in changed_test_paths}
         | _applicable_support_files(changed_test_paths)
     )
     for rec in failures:
-        nid = _norm_posix(str(rec.get("nodeid") or ""))
+        nid = normalize_posix_path(str(rec.get("nodeid") or ""))
         if nid and nid in target_set:
             return rec
         fpath = nid.split("::", 1)[0] if nid else ""
@@ -292,7 +278,7 @@ def _has_attributable_failure(
             return rec
         if not fpath:
             for fr in rec.get("frames") or []:
-                fr_file = _norm_posix(str(fr.get("file") or ""))
+                fr_file = normalize_posix_path(str(fr.get("file") or ""))
                 if fr_file and fr_file in allowed_files:
                     return rec
     return None
@@ -320,7 +306,7 @@ def _unrelated_head_import_error(
     if not is_import_err:
         return ""
 
-    all_changed = [_norm_posix(p) for p in (*changed_prod_paths, *overlay_paths) if p]
+    all_changed = [normalize_posix_path(p) for p in (*changed_prod_paths, *overlay_paths) if p]
     if repo_root is not None:
         source_roots, _ = detect_source_roots(repo_root, all_changed)
     else:
@@ -356,7 +342,7 @@ def _unrelated_head_import_error(
     if isinstance(frames, list) and frames:
         last_frame = frames[-1]
         if isinstance(last_frame, Mapping):
-            fr_file = _norm_posix(str(last_frame.get("file") or ""))
+            fr_file = normalize_posix_path(str(last_frame.get("file") or ""))
             if fr_file and fr_file not in allowed_files:
                 return f"HEAD collection/import failed in untouched file `{fr_file}` ({exc_type})"
     return ""
@@ -380,13 +366,11 @@ def _resolve_head_nodeids(
     head_col_key = _hash_head_collect_key(base_sha, existing_on_head)
     col_ver = tool_version or "default"
     col_hit = (
-        None
-        if (db is None or no_cache)
-        else db.lookup_cache("gate1.head_nodeids", head_col_key, col_ver)
+        None if (db is None or no_cache) else db.lookup_head_nodeids_cache(head_col_key, col_ver)
     )
-    if col_hit is not None and isinstance(col_hit["summary"].get("collected"), list):
+    if col_hit is not None:
         return (
-            {_norm_posix(str(n)) for n in col_hit["summary"]["collected"]},
+            {normalize_posix_path(n) for n in col_hit},
             0,
             "",
             "",
@@ -440,19 +424,12 @@ def _resolve_head_nodeids(
             col_res.returncode,
         )
 
-    head_nodeids = {_norm_posix(str(n)) for n in (col.report_data.get("collected") or [])}
+    head_nodeids = {normalize_posix_path(str(n)) for n in (col.report_data.get("collected") or [])}
     if db is not None and col_res.returncode in (
         PytestExitCode.OK,
         PytestExitCode.NO_TESTS_COLLECTED,
     ):
-        db.store_cache(
-            "gate1.head_nodeids",
-            head_col_key,
-            col_ver,
-            CHECK_PASS,
-            {"collected": sorted(head_nodeids)},
-            "",
-        )
+        db.store_head_nodeids_cache(head_col_key, col_ver, sorted(head_nodeids))
     return head_nodeids, col_res.elapsed_ms, col.raw_log, "", "", col_res.returncode
 
 
@@ -649,29 +626,31 @@ def probe_new_tests_on_base(
     env: Mapping[str, str] | None = None,
 ) -> BaseProbeResult:
     """Probe new/modified tests against untouched `base_sha` production code in a temp worktree."""
-    t0 = time.monotonic()
-    norm_test_paths = sorted({_norm_posix(p) for p in changed_test_paths})
-    norm_overlay = sorted({_norm_posix(p) for p in overlay_paths})
-    norm_deleted = sorted({_norm_posix(p) for p in deleted_overlay_paths})
+    deadline = Deadline.start(timeout_s)
+    norm_test_paths = sorted({normalize_posix_path(p) for p in changed_test_paths})
+    norm_overlay = sorted({normalize_posix_path(p) for p in overlay_paths})
+    norm_deleted = sorted({normalize_posix_path(p) for p in deleted_overlay_paths})
     if changed_prod_paths is not None:
-        norm_changed_prod = sorted({_norm_posix(p) for p in changed_prod_paths if p})
+        norm_changed_prod = sorted({normalize_posix_path(p) for p in changed_prod_paths if p})
     else:
         overlay_set = set(norm_overlay) | set(norm_deleted)
         norm_changed_prod = sorted(
-            _norm_posix(p) for p in changes_by_path if _norm_posix(p) not in overlay_set
+            normalize_posix_path(p)
+            for p in changes_by_path
+            if normalize_posix_path(p) not in overlay_set
         )
     norm_extra_flags = list(extra_flags)
     cand_set = {
-        _norm_posix(n)
+        normalize_posix_path(n)
         for n in candidate_nodeids
-        if _norm_posix(n) and _norm_posix(n).split("::", 1)[0] in norm_test_paths
+        if normalize_posix_path(n) and normalize_posix_path(n).split("::", 1)[0] in norm_test_paths
     }
     if not norm_test_paths or not cand_set:
         return BaseProbeResult(
             status="skipped",
             overlay_paths=norm_overlay,
             deleted_overlay_paths=norm_deleted,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             reason="no candidate test targets in changed test files",
         )
     if not base_sha:
@@ -679,7 +658,7 @@ def probe_new_tests_on_base(
             status="inconclusive",
             overlay_paths=norm_overlay,
             deleted_overlay_paths=norm_deleted,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             error_rule="base_probe_error",
             reason="no base_sha available for Gate 1 base probe",
         )
@@ -694,7 +673,7 @@ def probe_new_tests_on_base(
             overlay_paths=norm_overlay,
             deleted_overlay_paths=norm_deleted,
             returncode=rc,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
+            elapsed_ms=deadline.elapsed_ms(),
             tool_elapsed_ms=tool_ms,
             error_rule=rule,
             reason=reason,
@@ -742,7 +721,7 @@ def probe_new_tests_on_base(
                         status="skipped",
                         overlay_paths=norm_overlay,
                         deleted_overlay_paths=norm_deleted,
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        elapsed_ms=deadline.elapsed_ms(),
                         tool_elapsed_ms=tool_ms,
                         reason="no new or modified test targets",
                         raw_output=raw_out,
@@ -782,7 +761,7 @@ def probe_new_tests_on_base(
                         overlay_paths=norm_overlay,
                         deleted_overlay_paths=norm_deleted,
                         returncode=csum.get("returncode"),
-                        elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        elapsed_ms=deadline.elapsed_ms(),
                         tool_elapsed_ms=tool_ms,
                         cached=True,
                         reason=str(csum.get("reason") or "cached"),
@@ -800,9 +779,9 @@ def probe_new_tests_on_base(
             if overlay_err:
                 return _inc("base_probe_error", overlay_err)
 
-            remaining = timeout_s - (time.monotonic() - t0)
-            if remaining <= 0.1:
+            if deadline.expired(margin_s=0.1):
                 return _inc("timeout", f"Gate 1 budget ({timeout_s:.1f}s) exhausted before probe")
+            remaining = deadline.remaining_s()
 
             run = run_head_pytest(
                 wt,
@@ -831,7 +810,7 @@ def probe_new_tests_on_base(
                 repo_root=repo_root,
                 remaining=remaining,
                 raw_out="\n".join(raw_logs),
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
+                elapsed_ms=deadline.elapsed_ms(),
                 tool_ms=tool_ms,
                 db=db,
                 tests_hash=tests_hash,
@@ -916,7 +895,7 @@ def run_gate1_base_probe(
     if not candidate_nodeids:
         return
 
-    changes_by_path = {_norm_posix(ch.path): ch for ch in snapshot.changes}
+    changes_by_path = {normalize_posix_path(ch.path): ch for ch in snapshot.changes}
     g1_budget = contract.budgets.gate1_timeout_s
     probe_timeout = max(min(15.0, g1_budget), g1_budget - (g1_result.elapsed_ms / 1000.0))
     extra_flags = extract_probe_pytest_flags(contract.tools.test)

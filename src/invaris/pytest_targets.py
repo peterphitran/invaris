@@ -27,6 +27,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from invaris.paths import normalize_posix_path
+
 PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
 MAX_ARGV_TARGETS = 30
 DEFAULT_COLLAPSE_THRESHOLD = 0.80
@@ -208,7 +210,7 @@ class PytestTargetPlan:
 
 
 def _norm_target(target: str) -> str:
-    return target.replace("\\", "/").strip()
+    return normalize_posix_path(target)
 
 
 def build_pytest_target_plan(

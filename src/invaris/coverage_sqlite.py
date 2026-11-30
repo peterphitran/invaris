@@ -7,24 +7,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from invaris.paths import normalize_posix_path, to_repo_rel_posix
+from invaris.primitives import FileCoverage
+
 _SQLITE_TIMEOUT_S = 10.0
 _SQLITE_BUSY_TIMEOUT_MS = 10_000
-
-
-def _strip_dot_slash(raw: str) -> str:
-    norm = raw.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm
-
-
-def _norm_rel_path(raw_path: str, root: Path) -> str:
-    p = Path(raw_path)
-    try:
-        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-        return resolved.relative_to(root).as_posix()
-    except (OSError, ValueError):
-        return _strip_dot_slash(raw_path)
 
 
 def _decode_numbits(numbits: bytes) -> list[int]:
@@ -48,23 +35,16 @@ def _encode_numbits(lines: Iterable[int]) -> bytes:
     return bytes(buf)
 
 
-def extract_coverage_from_sqlite(
+def extract_typed_coverage_from_sqlite(
     cov_data_file: Path,
     repo_root: Path,
 ) -> tuple[
     dict[str, dict[str, list[int]]],
-    dict[str, dict[str, dict[str, list[Any]]]],
-    dict[str, dict[str, list[Any]]],
+    dict[str, dict[str, FileCoverage]],
+    dict[str, FileCoverage],
     bool,
 ]:
-    """Read impact map, per-test-file coverage, and import-time coverage from `.coverage` SQLite.
-
-    Returns `(impact_map, test_file_cov, import_cov, ok)`:
-    - `impact_map`: `{test_node_id: {rel_file: [lines...]}}` (non-empty test contexts only)
-    - `test_file_cov`: `{test_file: {rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}}`
-    - `import_cov`: `{rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}` (context `""`)
-    - `ok`: `True` when `cov_data_file` was a readable coverage SQLite DB.
-    """
+    """Read typed impact map, test-file coverage, and import coverage from `.coverage` SQLite."""
     if not cov_data_file.is_file():
         return {}, {}, {}, False
     root = repo_root.resolve()
@@ -89,7 +69,7 @@ def extract_coverage_from_sqlite(
             int(cid): str(ctx) for cid, ctx in conn.execute("SELECT id, context FROM context")
         }
         files = {
-            int(fid): _norm_rel_path(str(fpath), root)
+            int(fid): to_repo_rel_posix(str(fpath), root)
             for fid, fpath in conn.execute("SELECT id, path FROM file")
         }
         saw_arc = False
@@ -110,7 +90,7 @@ def extract_coverage_from_sqlite(
                     if pair[1] > 0:
                         import_lines.setdefault(rel, set()).add(pair[1])
                 else:
-                    tfile = _strip_dot_slash(ctx.split("::", 1)[0])
+                    tfile = normalize_posix_path(ctx.split("::", 1)[0])
                     tf_arcs.setdefault(tfile, {}).setdefault(rel, set()).add(pair)
                     imp_s = impact_lines.setdefault(ctx, {}).setdefault(rel, set())
                     tf_s = tf_lines.setdefault(tfile, {}).setdefault(rel, set())
@@ -134,7 +114,7 @@ def extract_coverage_from_sqlite(
                 if ctx == "":
                     import_lines.setdefault(rel, set()).update(decoded)
                 else:
-                    tfile = _strip_dot_slash(ctx.split("::", 1)[0])
+                    tfile = normalize_posix_path(ctx.split("::", 1)[0])
                     impact_lines.setdefault(ctx, {}).setdefault(rel, set()).update(decoded)
                     tf_lines.setdefault(tfile, {}).setdefault(rel, set()).update(decoded)
     except sqlite3.Error:
@@ -146,26 +126,60 @@ def extract_coverage_from_sqlite(
         ctx: {rel: sorted(lines) for rel, lines in fdict.items() if lines}
         for ctx, fdict in impact_lines.items()
     }
-    test_file_out: dict[str, dict[str, dict[str, list[Any]]]] = {}
+    test_file_out: dict[str, dict[str, FileCoverage]] = {}
     for tfile in sorted(set(tf_lines) | set(tf_arcs)):
-        per_file: dict[str, dict[str, list[Any]]] = {}
+        per_file: dict[str, FileCoverage] = {}
         l_map = tf_lines.get(tfile, {})
         a_map = tf_arcs.get(tfile, {})
         for rel in sorted(set(l_map) | set(a_map)):
-            ls = sorted(l_map.get(rel, ()))
-            arcs_sorted = [[a, b] for a, b in sorted(a_map.get(rel, ()))]
-            if ls or arcs_sorted:
-                per_file[rel] = {"lines": ls, "arcs": arcs_sorted}
+            cov = FileCoverage(
+                executed_lines=frozenset(l_map.get(rel, ())),
+                executed_arcs=frozenset(a_map.get(rel, ())),
+            )
+            if not cov.is_empty:
+                per_file[rel] = cov
         if per_file:
             test_file_out[tfile] = per_file
 
-    import_out: dict[str, dict[str, list[Any]]] = {}
+    import_out: dict[str, FileCoverage] = {}
     for rel in sorted(set(import_lines) | set(import_arcs)):
-        ls = sorted(import_lines.get(rel, ()))
-        arcs_sorted = [[a, b] for a, b in sorted(import_arcs.get(rel, ()))]
-        if ls or arcs_sorted:
-            import_out[rel] = {"lines": ls, "arcs": arcs_sorted}
+        cov = FileCoverage(
+            executed_lines=frozenset(import_lines.get(rel, ())),
+            executed_arcs=frozenset(import_arcs.get(rel, ())),
+        )
+        if not cov.is_empty:
+            import_out[rel] = cov
 
+    return impact_out, test_file_out, import_out, True
+
+
+def extract_coverage_from_sqlite(
+    cov_data_file: Path,
+    repo_root: Path,
+) -> tuple[
+    dict[str, dict[str, list[int]]],
+    dict[str, dict[str, dict[str, list[Any]]]],
+    dict[str, dict[str, list[Any]]],
+    bool,
+]:
+    """Read impact map, per-test-file coverage, and import-time coverage from `.coverage` SQLite.
+
+    Returns `(impact_map, test_file_cov, import_cov, ok)`:
+    - `impact_map`: `{test_node_id: {rel_file: [lines...]}}` (non-empty test contexts only)
+    - `test_file_cov`: `{test_file: {rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}}`
+    - `import_cov`: `{rel_file: {"lines": [...], "arcs": [[fromno, tono], ...]}}` (context `""`)
+    - `ok`: `True` when `cov_data_file` was a readable coverage SQLite DB.
+    """
+    impact_out, typed_tf, typed_imp, ok = extract_typed_coverage_from_sqlite(
+        cov_data_file, repo_root
+    )
+    if not ok:
+        return {}, {}, {}, False
+    test_file_out = {
+        tfile: {rel: cov.to_cache_dict() for rel, cov in per_file.items()}
+        for tfile, per_file in typed_tf.items()
+    }
+    import_out = {rel: cov.to_cache_dict() for rel, cov in typed_imp.items()}
     return impact_out, test_file_out, import_out, True
 
 
@@ -174,14 +188,16 @@ def extract_impact_mapping_from_sqlite(
     repo_root: Path,
 ) -> dict[str, dict[str, list[int]]]:
     """Read `{test_node_id: {rel_file: [lines...]}}` directly from coverage.py's SQLite DB."""
-    impact_map, _tf_cov, _imp_cov, _ok = extract_coverage_from_sqlite(cov_data_file, repo_root)
+    impact_map, _tf_cov, _imp_cov, _ok = extract_typed_coverage_from_sqlite(
+        cov_data_file, repo_root
+    )
     return impact_map
 
 
 def merge_coverage_into_sqlite(
     cov_data_file: Path,
     repo_root: Path,
-    merged_files: Mapping[str, Mapping[str, Sequence[Any]]],
+    merged_files: Mapping[str, FileCoverage | Mapping[str, Sequence[Any]]],
     *,
     context_name: str = "__invaris_cached__",
 ) -> bool:
@@ -205,7 +221,7 @@ def merge_coverage_into_sqlite(
                 has_arcs = str(row[0]) not in ("0", "false", "False", "")
 
         existing_files: dict[str, int] = {
-            _norm_rel_path(str(fpath), root): int(fid)
+            to_repo_rel_posix(str(fpath), root): int(fid)
             for fid, fpath in conn.execute("SELECT id, path FROM file").fetchall()
         }
         with conn:
@@ -231,14 +247,18 @@ def merge_coverage_into_sqlite(
                     fid = int(frow[0])
                     existing_files[rel] = fid
 
-                arcs = fcov.get("arcs") or ()
-                lines = fcov.get("lines") or ()
+                if isinstance(fcov, FileCoverage):
+                    cov_obj = fcov
+                else:
+                    cov_obj = FileCoverage.from_cache_dict(fcov)
+                arcs = sorted(cov_obj.executed_arcs)
+                lines = sorted(cov_obj.executed_lines)
                 if has_arcs and "arc" in tables:
                     if arcs:
                         conn.executemany(
                             "INSERT OR IGNORE INTO arc (file_id, context_id, fromno, tono) "
                             "VALUES (?, ?, ?, ?)",
-                            [(fid, ctx_id, int(pair[0]), int(pair[1])) for pair in arcs],
+                            [(fid, ctx_id, fromno, tono) for fromno, tono in arcs],
                         )
                 elif "line_bits" in tables and lines:
                     existing_bits = conn.execute(

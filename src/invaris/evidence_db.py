@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,16 +23,20 @@ from invaris.evidence_query import (
     query_evidence,
     safe_run_artifact,
 )
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, Finding
+from invaris.primitives import FileCoverage
+from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckStatus, Finding
 
 __all__ = [
     "DB_REL_PATH",
     "RUNS_REL_DIR",
     "SCHEMA_VERSION",
     "VALID_QUERY_TYPES",
+    "DiffCoverageCacheEntry",
     "EvidenceDB",
     "EvidenceDBError",
     "EvidenceQueryError",
+    "PytestFileCacheEntry",
+    "StaticCheckCacheEntry",
     "empty_stats",
     "extract_coverage_from_sqlite",
     "extract_impact_mapping_from_sqlite",
@@ -42,10 +47,62 @@ __all__ = [
 
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _SQLITE_TIMEOUT_S = 10.0
 _SQLITE_BUSY_TIMEOUT_MS = 10_000
 _SQLITE_IN_CHUNK = 500
+_LEGACY_TOOL_VERSION_KEY = "tool.version"
+_LEGACY_HEAD_NODEIDS_KEY = "gate1.head_nodeids"
+_PYTEST_FILE_KEY_PREFIX = "gate1.pytest:"
+_DIFF_COV_KEY_PREFIX = "gate1.diffcov:"
+
+
+@dataclass(frozen=True)
+class StaticCheckCacheEntry:
+    """Typed cache entry for Gate 0 integrity and static check outcomes."""
+
+    status: CheckStatus
+    reason: str
+    raw_bytes: int
+    raw_tokens: int
+    findings: tuple[dict[str, Any], ...]
+    artifact_path: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PytestFileCacheEntry:
+    """Typed cache entry for Gate 1 per-test-file pytest outcomes and coverage."""
+
+    status: CheckStatus
+    failures: tuple[dict[str, Any], ...]
+    raw_bytes: int
+    raw_tokens: int
+    artifact_path: str
+    created_at: str
+    coverage: dict[str, FileCoverage] | None
+
+
+@dataclass(frozen=True)
+class DiffCoverageCacheEntry:
+    """Typed cache entry for Gate 1 per-file diff branch coverage metrics."""
+
+    covered: int
+    total: int
+    pct: float | None
+    missing_lines: tuple[int, ...]
+    missing_branches: tuple[tuple[int, int], ...]
+    artifact_path: str
+    created_at: str
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "covered": self.covered,
+            "total": self.total,
+            "pct": self.pct,
+            "missing_lines": list(self.missing_lines),
+            "missing_branches": [[a, b] for a, b in self.missing_branches],
+        }
 
 
 class EvidenceDBError(RuntimeError):
@@ -135,6 +192,20 @@ CREATE TABLE IF NOT EXISTS head_static_cache (
     counts_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (base_sha, check_name, tool_version, cmd_hash)
+);
+
+CREATE TABLE IF NOT EXISTS tool_version_cache (
+    binary_sig TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS head_nodeids_cache (
+    collect_key TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    nodeids_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (collect_key, tool_version)
 );
 
 CREATE TABLE IF NOT EXISTS mutant_cache (
@@ -234,10 +305,15 @@ class EvidenceDB:
         ver_row = self._conn.execute("PRAGMA user_version").fetchone()
         version = int(ver_row[0]) if ver_row is not None else 0
         if version >= SCHEMA_VERSION:
+            tables = self._existing_tables()
             row = self._conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='check_cache'"
             ).fetchone()
-            if row is not None and "coverage_json" in str(row[0]):
+            if (
+                row is not None
+                and "coverage_json" in str(row[0])
+                and {"tool_version_cache", "head_nodeids_cache"} <= tables
+            ):
                 return
 
         self._conn.executescript(_SCHEMA)
@@ -258,9 +334,66 @@ class EvidenceDB:
                 )
             if not self._has_column("check_cache", "coverage_json"):
                 self._conn.execute("ALTER TABLE check_cache ADD COLUMN coverage_json TEXT")
+            self._migrate_legacy_check_cache_namespaces()
             for idx_ddl in _INDEXES:
                 self._conn.execute(idx_ddl)
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _migrate_legacy_check_cache_namespaces(self) -> None:
+        """Non-destructively copy legacy tool-version and HEAD-nodeid rows to dedicated tables."""
+        tool_rows = self._conn.execute(
+            """
+            SELECT closure_hash, summary_json, created_at
+            FROM check_cache
+            WHERE check_key = ?
+            """,
+            (_LEGACY_TOOL_VERSION_KEY,),
+        ).fetchall()
+        for row in tool_rows:
+            try:
+                parsed = json.loads(row["summary_json"])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("version"), str):
+                ver = parsed["version"]
+                if ver:
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO tool_version_cache
+                            (binary_sig, version, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (str(row["closure_hash"]), ver, str(row["created_at"])),
+                    )
+
+        head_rows = self._conn.execute(
+            """
+            SELECT closure_hash, tool_version, summary_json, created_at
+            FROM check_cache
+            WHERE check_key = ?
+            """,
+            (_LEGACY_HEAD_NODEIDS_KEY,),
+        ).fetchall()
+        for row in head_rows:
+            try:
+                parsed = json.loads(row["summary_json"])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("collected"), list):
+                nodeids = [str(n) for n in parsed["collected"]]
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO head_nodeids_cache
+                        (collect_key, tool_version, nodeids_json, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["closure_hash"]),
+                        str(row["tool_version"]),
+                        json.dumps(nodeids, separators=(",", ":")),
+                        str(row["created_at"]),
+                    ),
+                )
 
     def close(self) -> None:
         self._conn.close()
@@ -359,6 +492,278 @@ class EvidenceDB:
                     cov_json,
                 ),
             )
+
+    def lookup_tool_version_cache(self, binary_sig: str) -> str | None:
+        """Look up cached `<binary> --version` output keyed by resolved path, mtime, and size."""
+        if not binary_sig:
+            return None
+        if self.read_only and "tool_version_cache" not in self._existing_tables():
+            return None
+        row = self._conn.execute(
+            "SELECT version FROM tool_version_cache WHERE binary_sig = ?",
+            (binary_sig,),
+        ).fetchone()
+        if row is None or not isinstance(row["version"], str) or not row["version"]:
+            return None
+        return str(row["version"])
+
+    def store_tool_version_cache(self, binary_sig: str, version: str) -> None:
+        """Persist `<binary> --version` output in the dedicated `tool_version_cache` table."""
+        if not binary_sig or not version or version == "unknown":
+            return
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO tool_version_cache
+                    (binary_sig, version, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (binary_sig, version, _utc_now()),
+            )
+
+    def lookup_head_nodeids_cache(self, collect_key: str, tool_version: str) -> list[str] | None:
+        """Look up cached HEAD pytest nodeid collection from `head_nodeids_cache`."""
+        if not collect_key:
+            return None
+        if self.read_only and "head_nodeids_cache" not in self._existing_tables():
+            return None
+        row = self._conn.execute(
+            """
+            SELECT nodeids_json
+            FROM head_nodeids_cache
+            WHERE collect_key = ? AND tool_version = ?
+            """,
+            (collect_key, tool_version),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["nodeids_json"])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, list):
+            return None
+        return [str(n) for n in parsed]
+
+    def store_head_nodeids_cache(
+        self,
+        collect_key: str,
+        tool_version: str,
+        nodeids: Sequence[str],
+    ) -> None:
+        """Persist collected HEAD pytest nodeids in `head_nodeids_cache`."""
+        if not collect_key:
+            return
+        payload = json.dumps(sorted(str(n) for n in nodeids), separators=(",", ":"))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO head_nodeids_cache
+                    (collect_key, tool_version, nodeids_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (collect_key, tool_version, payload, _utc_now()),
+            )
+
+    def lookup_static_check_cache(
+        self,
+        check_id: str,
+        closure_hash: str,
+        tool_version: str,
+    ) -> StaticCheckCacheEntry | None:
+        """Look up a typed Gate 0 static or integrity check outcome from `check_cache`."""
+        row = self.lookup_cache(check_id, closure_hash, tool_version)
+        if row is None or not isinstance(row.get("summary"), dict):
+            return None
+        raw_status = row.get("status")
+        if raw_status == CHECK_PASS:
+            status: CheckStatus = CHECK_PASS
+        elif raw_status == CHECK_FAIL:
+            status = CHECK_FAIL
+        else:
+            return None
+        summary = row["summary"]
+        raw_findings = summary.get("findings", [])
+        if not isinstance(raw_findings, list):
+            return None
+        findings = tuple(dict(item) for item in raw_findings if isinstance(item, dict))
+        raw_bytes = int(summary.get("raw_bytes", 0))
+        raw_tokens = int(summary.get("raw_tokens", raw_bytes // 4))
+        return StaticCheckCacheEntry(
+            status=status,
+            reason=str(summary.get("reason", "cached")),
+            raw_bytes=raw_bytes,
+            raw_tokens=raw_tokens,
+            findings=findings,
+            artifact_path=str(row.get("artifact_path") or ""),
+            created_at=str(row.get("created_at") or ""),
+        )
+
+    def store_static_check_cache(
+        self,
+        check_id: str,
+        closure_hash: str,
+        tool_version: str,
+        *,
+        status: str,
+        reason: str,
+        raw_bytes: int,
+        raw_tokens: int,
+        findings: Sequence[Mapping[str, Any]],
+        artifact_path: str,
+    ) -> None:
+        """Store a deterministic Gate 0 static or integrity check outcome in `check_cache`."""
+        self.store_cache(
+            check_id,
+            closure_hash,
+            tool_version,
+            status,
+            {
+                "reason": reason,
+                "raw_bytes": int(raw_bytes),
+                "raw_tokens": int(raw_tokens),
+                "findings": [dict(item) for item in findings],
+            },
+            artifact_path,
+        )
+
+    def lookup_pytest_file_cache(
+        self,
+        test_file: str,
+        closure_hash: str,
+        tool_version: str,
+    ) -> PytestFileCacheEntry | None:
+        """Look up a typed Gate 1 per-test-file pytest outcome and coverage payload."""
+        row = self.lookup_cache(f"{_PYTEST_FILE_KEY_PREFIX}{test_file}", closure_hash, tool_version)
+        if row is None or not isinstance(row.get("summary"), dict):
+            return None
+        raw_status = row.get("status")
+        if raw_status == CHECK_PASS:
+            status: CheckStatus = CHECK_PASS
+        elif raw_status == CHECK_FAIL:
+            status = CHECK_FAIL
+        else:
+            return None
+        summary = row["summary"]
+        raw_failures = summary.get("failures", [])
+        if not isinstance(raw_failures, list):
+            return None
+        failures = tuple(dict(item) for item in raw_failures if isinstance(item, dict))
+        raw_bytes = int(summary.get("raw_bytes", 0))
+        raw_tokens = int(summary.get("raw_tokens", raw_bytes // 4))
+        raw_cov = row.get("coverage")
+        typed_cov: dict[str, FileCoverage] | None = None
+        if isinstance(raw_cov, dict):
+            typed_cov = {
+                str(rel): FileCoverage.from_cache_dict(fcov)
+                for rel, fcov in raw_cov.items()
+                if isinstance(fcov, Mapping)
+            }
+        return PytestFileCacheEntry(
+            status=status,
+            failures=failures,
+            raw_bytes=raw_bytes,
+            raw_tokens=raw_tokens,
+            artifact_path=str(row.get("artifact_path") or ""),
+            created_at=str(row.get("created_at") or ""),
+            coverage=typed_cov,
+        )
+
+    def store_pytest_file_cache(
+        self,
+        test_file: str,
+        closure_hash: str,
+        tool_version: str,
+        *,
+        status: str,
+        failures: Sequence[Mapping[str, Any]],
+        raw_bytes: int,
+        raw_tokens: int,
+        artifact_path: str,
+        coverage: Mapping[str, FileCoverage] | None = None,
+    ) -> None:
+        """Store a deterministic Gate 1 per-test-file pytest result and optional coverage map."""
+        cov_dict = (
+            {rel: cov.to_cache_dict() for rel, cov in coverage.items()}
+            if coverage is not None
+            else None
+        )
+        self.store_cache(
+            f"{_PYTEST_FILE_KEY_PREFIX}{test_file}",
+            closure_hash,
+            tool_version,
+            status,
+            {
+                "failures": [dict(item) for item in failures],
+                "raw_bytes": int(raw_bytes),
+                "raw_tokens": int(raw_tokens),
+            },
+            artifact_path,
+            coverage=cov_dict,
+        )
+
+    def lookup_diff_coverage_cache(
+        self,
+        file_path: str,
+        closure_hash: str,
+        tool_version: str,
+    ) -> DiffCoverageCacheEntry | None:
+        """Look up a typed Gate 1 per-file diff coverage calculation from `check_cache`."""
+        row = self.lookup_cache(f"{_DIFF_COV_KEY_PREFIX}{file_path}", closure_hash, tool_version)
+        if row is None or not isinstance(row.get("summary"), dict):
+            return None
+        summary = row["summary"]
+        raw_lines = summary.get("missing_lines") or ()
+        raw_branches = summary.get("missing_branches") or ()
+        raw_pct = summary.get("pct")
+        return DiffCoverageCacheEntry(
+            covered=int(summary.get("covered", 0)),
+            total=int(summary.get("total", 0)),
+            pct=float(raw_pct) if raw_pct is not None else None,
+            missing_lines=(
+                tuple(int(ln) for ln in raw_lines) if isinstance(raw_lines, (list, tuple)) else ()
+            ),
+            missing_branches=(
+                tuple(
+                    (int(pair[0]), int(pair[1]))
+                    for pair in raw_branches
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                )
+                if isinstance(raw_branches, (list, tuple))
+                else ()
+            ),
+            artifact_path=str(row.get("artifact_path") or ""),
+            created_at=str(row.get("created_at") or ""),
+        )
+
+    def store_diff_coverage_cache(
+        self,
+        file_path: str,
+        closure_hash: str,
+        tool_version: str,
+        *,
+        covered: int,
+        total: int,
+        pct: float | None,
+        missing_lines: Sequence[int],
+        missing_branches: Sequence[Sequence[int]],
+        artifact_path: str,
+    ) -> None:
+        """Store a deterministic Gate 1 per-file diff coverage entry in `check_cache`."""
+        self.store_cache(
+            f"{_DIFF_COV_KEY_PREFIX}{file_path}",
+            closure_hash,
+            tool_version,
+            CHECK_PASS,
+            {
+                "covered": int(covered),
+                "total": int(total),
+                "pct": float(pct) if pct is not None else None,
+                "missing_lines": [int(ln) for ln in missing_lines],
+                "missing_branches": [[int(pair[0]), int(pair[1])] for pair in missing_branches],
+            },
+            artifact_path,
+        )
 
     def lookup_base_probe_cache(
         self,
@@ -868,7 +1273,13 @@ class EvidenceDB:
             by_kind = {}
         cache_terms = [
             f"(SELECT COUNT(*) FROM {tbl})"
-            for tbl in ("check_cache", "base_probe_cache", "mutant_cache")
+            for tbl in (
+                "check_cache",
+                "base_probe_cache",
+                "mutant_cache",
+                "head_nodeids_cache",
+                "tool_version_cache",
+            )
             if tbl in tables
         ]
         cache_entries = (

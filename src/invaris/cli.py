@@ -186,22 +186,49 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     if row["details_path"] and row["details_path"].endswith(".json"):
         dpath = root / row["details_path"]
         if dpath.is_file():
+            from invaris.artifacts import (
+                GATE1_FINDINGS_ARTIFACT,
+                GATE2_MUTANTS_ARTIFACT,
+                ArtifactError,
+                read_gate1_findings,
+                read_gate2_mutants,
+            )
+
             try:
-                details = json.loads(dpath.read_text(encoding="utf-8"))
-                if isinstance(details, list):
-                    for rec in details:
-                        if rec.get("root_cause_hash") == row["root_cause_hash"]:
-                            minimal_cmd = str(rec.get("minimal_command") or "")
-                            nodeids = list(rec.get("nodeids") or rec.get("impacted_tests") or [])
-                            unified_diff = str(rec.get("unified_diff") or "")
-                            probe_base_sha = str(rec.get("base_sha") or "")
-                            probe_overlay_paths = list(rec.get("overlay_paths") or [])
-                            probe_deleted_overlay = list(rec.get("deleted_overlay_paths") or [])
-                            probe_extra_flags = list(rec.get("extra_flags") or [])
+                if dpath.name == GATE1_FINDINGS_ARTIFACT:
+                    for g1_rec in read_gate1_findings(dpath):
+                        if g1_rec.root_cause_hash == row["root_cause_hash"]:
+                            minimal_cmd = g1_rec.minimal_command
+                            nodeids = list(g1_rec.nodeids)
                             if not minimal_cmd and nodeids:
                                 minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
                             break
-            except (OSError, json.JSONDecodeError):
+                elif dpath.name == GATE2_MUTANTS_ARTIFACT:
+                    for m_rec in read_gate2_mutants(dpath):
+                        if m_rec.root_cause_hash == row["root_cause_hash"]:
+                            nodeids = list(m_rec.impacted_tests)
+                            unified_diff = m_rec.unified_diff
+                            if nodeids:
+                                minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
+                            break
+                else:
+                    details = json.loads(dpath.read_text(encoding="utf-8"))
+                    if isinstance(details, list):
+                        for rec in details:
+                            if rec.get("root_cause_hash") == row["root_cause_hash"]:
+                                minimal_cmd = str(rec.get("minimal_command") or "")
+                                nodeids = list(
+                                    rec.get("nodeids") or rec.get("impacted_tests") or []
+                                )
+                                unified_diff = str(rec.get("unified_diff") or "")
+                                probe_base_sha = str(rec.get("base_sha") or "")
+                                probe_overlay_paths = list(rec.get("overlay_paths") or [])
+                                probe_deleted_overlay = list(rec.get("deleted_overlay_paths") or [])
+                                probe_extra_flags = list(rec.get("extra_flags") or [])
+                                if not minimal_cmd and nodeids:
+                                    minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
+                                break
+            except (OSError, json.JSONDecodeError, ArtifactError):
                 pass
     if not minimal_cmd and row["kind"] == "format" and row["file_path"]:
         minimal_cmd = f"ruff format --check {shlex.quote(row['file_path'])}"

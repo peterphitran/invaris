@@ -8,14 +8,8 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from invaris.paths import normalize_posix_path
 from invaris.snapshot import FileChange
-
-
-def _norm_posix(raw: str) -> str:
-    norm = raw.replace("\\", "/").strip()
-    while norm.startswith("./"):
-        norm = norm.removeprefix("./")
-    return norm
 
 
 def _strip_docstring_from_body(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -217,7 +211,7 @@ def _collect_top_level_symbols(
 
 
 def _matches_nodeid_prefix(nodeid: str, prefixes: set[str]) -> bool:
-    base = _norm_posix(nodeid).split("[", 1)[0]
+    base = normalize_posix_path(nodeid).split("[", 1)[0]
     if base in prefixes:
         return True
     parts = base.split("::")
@@ -293,7 +287,7 @@ def find_modified_test_nodeids(
 
     selected: list[str] = []
     for raw_nid in candidate_nodeids:
-        nid = _norm_posix(raw_nid)
+        nid = normalize_posix_path(raw_nid)
         if not nid:
             continue
         fpath = nid.split("::", 1)[0]
@@ -472,8 +466,8 @@ def extract_nodeid_ast_hash(
     """Resolve `killing_nodeid` inside `killing_test_file` to its AST hash, or None."""
     if fingerprint is None or not killing_nodeid:
         return None
-    norm_nid = _norm_posix(killing_nodeid)
-    norm_file = _norm_posix(killing_test_file)
+    norm_nid = normalize_posix_path(killing_nodeid)
+    norm_file = normalize_posix_path(killing_test_file)
     fpath, sep, rest = norm_nid.partition("::")
     if not sep or fpath != norm_file or not rest:
         return None

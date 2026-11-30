@@ -8,7 +8,15 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from invaris.coverage_sqlite import _strip_dot_slash
+from invaris.artifacts import (
+    GATE1_DIFF_COVERAGE_ARTIFACT,
+    GATE2_MUTANTS_ARTIFACT,
+    ArtifactError,
+    read_gate1_diff_coverage,
+    read_gate2_mutants,
+)
+from invaris.paths import normalize_posix_path
+from invaris.primitives import Deadline
 from invaris.verdict import estimate_tokens
 
 if TYPE_CHECKING:
@@ -131,7 +139,7 @@ def _query_finding_detail(
 
 
 def _query_uncovered_lines(db: EvidenceDB, *, run_id: str, file_path: str | None) -> dict:
-    dc_path = safe_run_artifact(db.runs_dir, run_id, "gate1.diff_coverage.json")
+    dc_path = safe_run_artifact(db.runs_dir, run_id, GATE1_DIFF_COVERAGE_ARTIFACT)
     if not dc_path.is_file():
         return {
             "query_type": "uncovered_lines",
@@ -140,15 +148,17 @@ def _query_uncovered_lines(db: EvidenceDB, *, run_id: str, file_path: str | None
             "note": "no diff coverage artifact recorded for this run",
         }
     try:
-        records = json.loads(dc_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise EvidenceQueryError(f"corrupt diff coverage artifact: {exc}") from exc
-    if not isinstance(records, list):
-        raise EvidenceQueryError("corrupt diff coverage artifact: expected JSON list")
+        typed_records = read_gate1_diff_coverage(dc_path)
+    except ArtifactError as exc:
+        raise EvidenceQueryError(str(exc)) from exc
     if file_path:
-        norm = _strip_dot_slash(file_path)
-        records = [r for r in records if isinstance(r, dict) and r.get("file") == norm]
-    return {"query_type": "uncovered_lines", "run_id": run_id, "files": records}
+        norm = normalize_posix_path(file_path)
+        typed_records = [r for r in typed_records if r.file == norm]
+    return {
+        "query_type": "uncovered_lines",
+        "run_id": run_id,
+        "files": [r.to_dict() for r in typed_records],
+    }
 
 
 def _query_mutant_diff(
@@ -159,15 +169,13 @@ def _query_mutant_diff(
     mutant_id: str | None,
     capped_chars: int,
 ) -> dict:
-    mpath = safe_run_artifact(db.runs_dir, run_id, "gate2.mutants.json")
+    mpath = safe_run_artifact(db.runs_dir, run_id, GATE2_MUTANTS_ARTIFACT)
     if not mpath.is_file():
         raise EvidenceQueryError(f"no Gate 2 mutant artifact for run {run_id!r}")
     try:
-        records = json.loads(mpath.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise EvidenceQueryError(f"corrupt Gate 2 mutant artifact: {exc}") from exc
-    if not isinstance(records, list):
-        raise EvidenceQueryError("corrupt Gate 2 mutant artifact: expected JSON list")
+        records = read_gate2_mutants(mpath)
+    except ArtifactError as exc:
+        raise EvidenceQueryError(str(exc)) from exc
     rc_hash = None
     if finding_id:
         row = db.get_finding(run_id, finding_id)
@@ -176,14 +184,11 @@ def _query_mutant_diff(
         rc_hash = row["root_cause_hash"]
     matched = None
     for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        if mutant_id and rec.get("mutant_id") == mutant_id:
+        if mutant_id and rec.mutant_id == mutant_id:
             matched = rec
             break
         if finding_id and (
-            rec.get("finding_id") == finding_id
-            or (rc_hash and rec.get("root_cause_hash") == rc_hash)
+            rec.finding_id == finding_id or (rc_hash and rec.root_cause_hash == rc_hash)
         ):
             matched = rec
             break
@@ -191,19 +196,19 @@ def _query_mutant_diff(
         raise EvidenceQueryError(
             f"no matching mutant for finding_id={finding_id!r}, mutant_id={mutant_id!r}"
         )
-    diff_text = str(matched.get("unified_diff") or "")
-    raw_impacted = list(matched.get("impacted_tests") or [])
+    diff_text = matched.unified_diff
+    raw_impacted = list(matched.impacted_tests)
     return {
         "query_type": "mutant_diff",
         "run_id": run_id,
-        "finding_id": finding_id or matched.get("finding_id", ""),
-        "mutant_id": matched.get("mutant_id", ""),
-        "file_path": matched.get("file_path", ""),
-        "line_no": matched.get("line_no"),
-        "operator": matched.get("operator", ""),
-        "status": matched.get("status", ""),
-        "original_snippet": matched.get("original_snippet", ""),
-        "mutated_snippet": matched.get("mutated_snippet", ""),
+        "finding_id": finding_id or matched.finding_id,
+        "mutant_id": matched.mutant_id,
+        "file_path": matched.file_path,
+        "line_no": matched.line_no,
+        "operator": matched.operator,
+        "status": matched.status,
+        "original_snippet": matched.original_snippet,
+        "mutated_snippet": matched.mutated_snippet,
         "impacted_tests_total": len(raw_impacted),
         "impacted_tests": raw_impacted[:10],
         "unified_diff": diff_text[:capped_chars],
@@ -247,9 +252,9 @@ def _query_raw_log_slice(
         except re.error as exc:
             raise EvidenceQueryError(f"invalid regex pattern: {exc}") from exc
         selected: list[str] = []
-        deadline = time.monotonic() + _REGEX_SCAN_BUDGET_S
+        scan_deadline = Deadline.start(_REGEX_SCAN_BUDGET_S)
         for idx, ln in enumerate(all_lines, start=1):
-            if (idx & 63) == 0 and time.monotonic() > deadline:
+            if (idx & 63) == 0 and scan_deadline.expired():
                 raise EvidenceQueryError("regex search exceeded time budget")
             if rx.search(ln[:_MAX_LOG_SCAN_LINE_CHARS]):
                 selected.append(f"{idx}: {ln}")

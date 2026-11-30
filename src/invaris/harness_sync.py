@@ -23,8 +23,8 @@ from invaris.contract import (
     ContractError,
     load_contract,
     matches_any_glob,
-    strip_dot_slash,
 )
+from invaris.paths import strip_dot_slash, to_repo_rel_posix
 
 MANAGED_MARKER = "# managed-by: invaris"
 AGENTS_START = "<!-- invaris:start -->"
@@ -334,13 +334,7 @@ def sync_harnesses(
 
 
 def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
-    p = Path(raw_path)
-    root = repo_root.resolve()
-    try:
-        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
-        return resolved.relative_to(root).as_posix()
-    except ValueError:
-        return strip_dot_slash(raw_path)
+    return to_repo_rel_posix(raw_path, repo_root, strip_fallback_slash=True)
 
 
 def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
