@@ -33,7 +33,7 @@ from invaris.pytest_targets import (
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, Attribution, CheckOutcome
 
 if TYPE_CHECKING:
-    from invaris.evidence_db import EvidenceDB
+    from invaris.evidence.store import EvidenceDB
 
 StaticFindingKey = tuple[str, str, str]
 

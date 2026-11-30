@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from invaris import __version__
-from invaris.evidence_db import VALID_QUERY_TYPES, EvidenceQueryError, load_repo_stats
-from invaris.evidence_db import query_evidence as run_query_evidence
+from invaris.evidence.schema import VALID_QUERY_TYPES, EvidenceQueryError
+from invaris.evidence.store import load_repo_stats
+from invaris.evidence_query import query_evidence as run_query_evidence
 from invaris.funnel import resolve_max_gate
 from invaris.funnel import verify_patch as run_verify_patch
 

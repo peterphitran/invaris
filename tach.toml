@@ -1,0 +1,452 @@
+# Layered architecture boundaries for Invaris (enforced by `tach check`).
+source_roots = ["src"]
+exclude = [
+    "tests",
+    "experiments",
+    "benchmarks",
+    "docs",
+    "results",
+    ".venv",
+    ".invaris-m5",
+    ".invaris-m5-v111",
+    ".invaris-m5-1",
+]
+forbid_circular_dependencies = true
+ignore_type_checking_imports = false
+
+# ---------------------------------------------------------------------------
+# Layer 0: Zero-internal-dependency leaves and standalone pytest plugins
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris"
+depends_on = []
+
+[[modules]]
+path = "invaris.artifacts"
+depends_on = []
+
+[[modules]]
+path = "invaris.ast_mutator"
+depends_on = []
+
+[[modules]]
+path = "invaris.paths"
+depends_on = []
+
+[[modules]]
+path = "invaris.primitives"
+depends_on = []
+
+[[modules]]
+path = "invaris.verdict"
+depends_on = []
+
+[[modules]]
+path = "invaris._plugins"
+depends_on = []
+
+# ---------------------------------------------------------------------------
+# Layer 1: Core repo, git snapshot, contract, AST, and coverage SQLite helpers
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.contract"
+depends_on = ["invaris.paths"]
+
+[[modules]]
+path = "invaris.import_graph"
+depends_on = ["invaris.paths"]
+
+[[modules]]
+path = "invaris.pytest_targets"
+depends_on = ["invaris.paths"]
+
+[[modules]]
+path = "invaris.coverage_sqlite"
+depends_on = ["invaris.paths", "invaris.primitives"]
+
+[[modules]]
+path = "invaris.snapshot"
+depends_on = ["invaris.contract"]
+
+[[modules]]
+path = "invaris.dedup"
+depends_on = ["invaris.contract", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.test_ast_diff"
+depends_on = ["invaris.paths", "invaris.snapshot"]
+
+[[modules]]
+path = "invaris.integrity"
+depends_on = ["invaris.contract", "invaris.snapshot", "invaris.verdict"]
+
+# ---------------------------------------------------------------------------
+# Layer 2: Evidence storage, read-only query, and compat facade (strict DAG)
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.evidence"
+depends_on = []
+
+[[modules]]
+path = "invaris.evidence.schema"
+depends_on = ["invaris.primitives", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.evidence.caches"
+depends_on = ["invaris.evidence.schema", "invaris.primitives", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.evidence.runs"
+depends_on = ["invaris.evidence.schema", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.evidence.store"
+depends_on = [
+    "invaris.evidence.caches",
+    "invaris.evidence.runs",
+    "invaris.evidence.schema",
+]
+
+[[modules]]
+path = "invaris.evidence_query"
+depends_on = [
+    "invaris.artifacts",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.evidence_db"
+depends_on = [
+    "invaris.coverage_sqlite",
+    "invaris.evidence.runs",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.evidence_query",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 3: Subprocess tool adapters and HEAD baseline worktree helpers
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.adapters.base"
+depends_on = ["invaris.contract", "invaris.paths", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.adapters.ruff"
+depends_on = ["invaris.adapters.base", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.adapters.tach"
+depends_on = ["invaris.adapters.base", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.adapters.typecheck"
+depends_on = ["invaris.adapters.base", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.head_baseline"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.dedup",
+    "invaris.evidence.store",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.verdict",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 4: Gate 0, Gate 1, and Gate 2 internals and facades (no cross-gate leaks)
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.gate0"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.adapters.ruff",
+    "invaris.adapters.tach",
+    "invaris.adapters.typecheck",
+    "invaris.contract",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.head_baseline",
+    "invaris.import_graph",
+    "invaris.integrity",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1"
+depends_on = []
+
+[[modules]]
+path = "invaris.gate1.selection"
+depends_on = [
+    "invaris.contract",
+    "invaris.dedup",
+    "invaris.evidence.store",
+    "invaris.import_graph",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1.coverage"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.artifacts",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.import_graph",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1.execution"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.artifacts",
+    "invaris.contract",
+    "invaris.coverage_sqlite",
+    "invaris.dedup",
+    "invaris.evidence.store",
+    "invaris.gate1.coverage",
+    "invaris.gate1.selection",
+    "invaris.head_baseline",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1.runner"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.contract",
+    "invaris.dedup",
+    "invaris.evidence.store",
+    "invaris.gate1.coverage",
+    "invaris.gate1.execution",
+    "invaris.gate1.selection",
+    "invaris.head_baseline",
+    "invaris.import_graph",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1.base_probe_plan"
+depends_on = [
+    "invaris.contract",
+    "invaris.import_graph",
+    "invaris.paths",
+    "invaris.snapshot",
+]
+
+[[modules]]
+path = "invaris.gate1.base_probe_exec"
+depends_on = [
+    "invaris.evidence.store",
+    "invaris.gate1.base_probe_plan",
+    "invaris.head_baseline",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.test_ast_diff",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.adapters.pytest_cov"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate1.runner",
+    "invaris.gate1.selection",
+    "invaris.head_baseline",
+    "invaris.snapshot",
+]
+
+[[modules]]
+path = "invaris.adapters"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.adapters.pytest_cov",
+    "invaris.adapters.ruff",
+    "invaris.adapters.tach",
+    "invaris.adapters.typecheck",
+]
+
+[[modules]]
+path = "invaris.base_probe"
+depends_on = [
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate1.base_probe_exec",
+    "invaris.gate1.base_probe_plan",
+    "invaris.gate1.selection",
+    "invaris.paths",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate2"
+depends_on = []
+
+[[modules]]
+path = "invaris.gate2.planning"
+depends_on = [
+    "invaris.artifacts",
+    "invaris.ast_mutator",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.import_graph",
+    "invaris.paths",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate2.execution"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.evidence.store",
+    "invaris.gate2.planning",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.test_ast_diff",
+]
+
+[[modules]]
+path = "invaris.gate2.reporting"
+depends_on = [
+    "invaris.artifacts",
+    "invaris.ast_mutator",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate2.execution",
+    "invaris.gate2.planning",
+    "invaris.primitives",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate2.runner"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.artifacts",
+    "invaris.ast_mutator",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate2.execution",
+    "invaris.gate2.planning",
+    "invaris.gate2.reporting",
+    "invaris.import_graph",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.mutator"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.ast_mutator",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate2.execution",
+    "invaris.gate2.planning",
+    "invaris.gate2.runner",
+    "invaris.snapshot",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 5: Verdict assembly and top-level verification funnel
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.verdict_assembly"
+depends_on = [
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate1.selection",
+    "invaris.gate2.planning",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.funnel"
+depends_on = [
+    "invaris.adapters.pytest_cov",
+    "invaris.base_probe",
+    "invaris.contract",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.gate0",
+    "invaris.head_baseline",
+    "invaris.import_graph",
+    "invaris.mutator",
+    "invaris.snapshot",
+    "invaris.verdict",
+    "invaris.verdict_assembly",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 6: Entrypoints and harness sync
+# ---------------------------------------------------------------------------
+
+[[modules]]
+path = "invaris.harness_sync"
+depends_on = ["invaris.contract", "invaris.paths"]
+
+[[modules]]
+path = "invaris.mcp_server"
+depends_on = [
+    "invaris",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.evidence_query",
+    "invaris.funnel",
+]
+
+[[modules]]
+path = "invaris.cli"
+depends_on = [
+    "invaris",
+    "invaris.adapters.base",
+    "invaris.artifacts",
+    "invaris.base_probe",
+    "invaris.contract",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.evidence_query",
+    "invaris.funnel",
+    "invaris.harness_sync",
+    "invaris.mcp_server",
+    "invaris.pytest_targets",
+    "invaris.verdict",
+]

@@ -6,7 +6,6 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from invaris.artifacts import (
     GATE1_DIFF_COVERAGE_ARTIFACT,
@@ -15,29 +14,21 @@ from invaris.artifacts import (
     read_gate1_diff_coverage,
     read_gate2_mutants,
 )
+from invaris.evidence.schema import (
+    DB_REL_PATH,
+    VALID_QUERY_TYPES,
+    EvidenceDBError,
+    EvidenceQueryError,
+)
+from invaris.evidence.store import EvidenceDB
 from invaris.paths import normalize_posix_path
 from invaris.primitives import Deadline
 from invaris.verdict import estimate_tokens
-
-if TYPE_CHECKING:
-    from invaris.evidence_db import EvidenceDB
-
-VALID_QUERY_TYPES = (
-    "list_runs",
-    "finding_detail",
-    "uncovered_lines",
-    "mutant_diff",
-    "raw_log_slice",
-)
 
 _MAX_QUERY_PATTERN_LEN = 256
 _MAX_LOG_SCAN_LINE_CHARS = 4096
 _REGEX_SCAN_BUDGET_S = 0.5
 _NESTED_QUANTIFIER_RE = re.compile(r"(?:[+*?]|\{\d+,?\d*\})\s*\)?\s*(?:[+*?]|\{\d+)")
-
-
-class EvidenceQueryError(ValueError):
-    """Raised on invalid or unsafe read-only evidence queries."""
 
 
 def safe_run_artifact(runs_dir: Path, run_id: str, artifact: str) -> Path:
@@ -343,8 +334,6 @@ def query_evidence(
     record_telemetry: bool = True,
 ) -> dict:
     """Read-only entrypoint for CLI (`invaris query`) and MCP (`query_evidence`), with logging."""
-    from invaris.evidence_db import DB_REL_PATH, EvidenceDB, EvidenceDBError
-
     root = repo_root.resolve()
     db_path = root / DB_REL_PATH
     if not db_path.is_file():

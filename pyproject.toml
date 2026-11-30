@@ -56,7 +56,7 @@ packages = ["src/invaris"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra -p no:tach"
 
 [tool.ruff]
 line-length = 100

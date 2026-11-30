@@ -114,7 +114,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    from invaris.evidence_db import EvidenceQueryError, load_repo_stats
+    from invaris.evidence.schema import EvidenceQueryError
+    from invaris.evidence.store import load_repo_stats
 
     try:
         stats, has_db = load_repo_stats(Path(args.repo))
@@ -158,7 +159,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     import time
 
     from invaris.contract import ContractError, load_contract, resolve_repo_python
-    from invaris.evidence_db import DB_REL_PATH, EvidenceDB, EvidenceDBError
+    from invaris.evidence.schema import DB_REL_PATH, EvidenceDBError
+    from invaris.evidence.store import EvidenceDB
     from invaris.verdict import estimate_tokens
 
     t0 = time.monotonic()
@@ -391,7 +393,8 @@ def _cmd_guard(args: argparse.Namespace) -> int:
 
 
 def _cmd_query(args: argparse.Namespace) -> int:
-    from invaris.evidence_db import EvidenceQueryError, query_evidence
+    from invaris.evidence.schema import EvidenceQueryError
+    from invaris.evidence_query import query_evidence
 
     try:
         res = query_evidence(
@@ -423,7 +426,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    from invaris.evidence_db import VALID_QUERY_TYPES
+    from invaris.evidence.schema import VALID_QUERY_TYPES
 
     parser = argparse.ArgumentParser(
         prog="invaris",

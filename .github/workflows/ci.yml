@@ -48,6 +48,9 @@ jobs:
       - name: Typecheck (mypy)
         run: .venv/bin/mypy src/invaris/
 
+      - name: Architecture boundaries (tach)
+        run: .venv/bin/tach check
+
       - name: Test suite (pytest)
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
