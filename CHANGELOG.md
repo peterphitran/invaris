@@ -5,6 +5,30 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-01
+
+### Added
+
+- **`--staged` pre-commit verification mode across CLI, Python API, MCP, and Git hooks.**
+  - Added `--staged` to `invaris verify`, `staged=True` to `verify_patch(...)`, and a `staged` boolean input to MCP `verify_patch`.
+  - Updated `invaris sync` so `.git/hooks/pre-commit` invokes `invaris verify --staged --max-gate 0`, verifying only staged Git index changes without letting unstaged working-tree edits leak into the check.
+  - Materializes the Git index in a read-only temporary worktree via `MaterializedIndexWorktree` (`src/invaris/staged_worktree.py`), preserving the user's working tree untouched, supporting unborn `HEAD` repositories, and failing closed when the index contains unmerged conflict entries.
+- **Self-enforced 7-layer module architecture via `tach.toml`.**
+  - Added `tach.toml` defining Layers 0 through 6 with `forbid_circular_dependencies = true`, wired `tach check --exact` into `.github/workflows/ci.yml` and `tests/test_v1_3_boundaries.py`, and extracted zero-internal-dependency leaf modules (`src/invaris/paths.py`, `src/invaris/primitives.py`, `src/invaris/artifacts.py`).
+- **Typed evidence cache schema v4.**
+  - Upgraded `.invaris/evidence.db` to `PRAGMA user_version = 4` with dedicated `tool_version_cache` and `head_nodeids_cache` tables and non-destructive migration of legacy rows from `check_cache`.
+- **Expanded automated test suite to 183 passing tests.**
+  - Added `tests/test_v1_3_foundations.py`, `tests/test_v1_3_boundaries.py`, and `tests/test_v1_3_staged.py`.
+
+### Changed
+
+- **Staged module refactor behind backward-compatible facades.**
+  - Decomposed the five largest modules (`adapters/pytest_cov.py`, `evidence_db.py`, `mutator.py`, `base_probe.py`, and `funnel.py`) into focused internal modules and subpackages (`evidence/`, `gate0.py`, `gate1/`, `gate2/`, and `verdict_assembly.py`) behind backward-compatible facades with zero CLI, MCP, or `.invaris/contract.toml` breaking changes.
+- **Removed dead Gate 1 JSON contexts fallback.**
+  - Deleted the unused `_extract_impact_mapping` JSON contexts fallback in Gate 1 coverage extraction now that per-test contexts are read directly from `.coverage` SQLite.
+- **Pruned redundant `return False` to `return None` mutations in Gate 2.**
+  - `src/invaris/ast_mutator.py` skips emitting truthiness-equivalent `return False` to `return None` mutations when `bool_false_to_true` (`return False` to `return True`) already covers the same return value, while preserving `return_none` for `return True`, `return 0`, `return ""`, and non-literal returns.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

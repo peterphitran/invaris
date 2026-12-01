@@ -2,7 +2,7 @@
 
 Invaris verifies Python patches locally for coding agents. It replaces repeated `ruff`, `mypy`, and full-suite `pytest` runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 158 automated tests.
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 183 automated tests.
 
 ## Quick start
 
@@ -24,13 +24,13 @@ uv pip install .
 invaris init
 ```
 
-3. Generate the Git pre-commit hook and agent instructions (`AGENTS.md`, `CLAUDE.md` when present or requested via `--targets claude-md`, Claude Code, and Cursor).
+3. Generate the Git pre-commit hook (runs `invaris verify --staged --max-gate 0` against staged index changes only) and agent instructions (`AGENTS.md`, `CLAUDE.md` when present or requested via `--targets claude-md`, Claude Code, and Cursor).
 
 ```bash
 invaris sync
 ```
 
-4. Verify your working tree with the `v1.2.0` two-phase workflow. Run the fast iterate loop (Gates 0 and 1) while editing code and tests, then run the final check across all three gates once your patch is ready. If Gate 2 finds surviving mutants (small deliberate bugs in your changed code that your tests failed to catch), update your tests to catch all of them in one batch before re-running `--phase final`:
+4. Verify your working tree with the two-phase workflow. Run the fast iterate loop (Gates 0 and 1) while editing code and tests, then run the final check across all three gates once your patch is ready. If Gate 2 finds surviving mutants (small deliberate bugs in your changed code that your tests failed to catch), update your tests to catch all of them in one batch before re-running `--phase final`:
 
 ```bash
 # Fast edit loop (Gate 0 + Gate 1, equivalent to --max-gate 1)
@@ -38,6 +38,9 @@ invaris verify --phase iterate --json
 
 # Final check including Gate 2 mutation testing (equivalent to --max-gate 2, the default)
 invaris verify --phase final --json
+
+# Pre-commit check against staged Git index changes only (ignores unstaged edits)
+invaris verify --staged --max-gate 0
 ```
 
 Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to do next. `invaris verify --phase final --json` returns a structured verdict like this example:
@@ -68,7 +71,7 @@ Use these follow-up commands when you need detail beyond the compact verdict:
 
 ## How the three gates work
 
-Every `invaris verify` call diffs your working tree against `--base-ref`, which defaults to `HEAD`. When a check's inputs (source files, imported modules, and tool config) have not changed, Invaris reuses the cached result from `.invaris/evidence.db`. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` instead of `PASS` and does not cache that outcome.
+Every `invaris verify` call diffs your working tree against `--base-ref`, which defaults to `HEAD`. Pass `--staged` (or `staged: true` in MCP `verify_patch`) to verify only the staged Git index in an isolated temporary worktree without reading unstaged edits or modifying your checkout; `invaris sync` wires `.git/hooks/pre-commit` to run `invaris verify --staged --max-gate 0`, supports unborn `HEAD` repositories, and fails closed if the index has unmerged conflicts. When a check's inputs (source files, imported modules, and tool config) have not changed, Invaris reuses the cached result from `.invaris/evidence.db`. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` instead of `PASS` and does not cache that outcome.
 
 ### Gate 0: static checks and anti-tamper
 

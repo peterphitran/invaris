@@ -21,7 +21,7 @@ Out of scope for v1:
 
 ## 2. System architecture
 
-Invaris v1 splits into four layers so the core engine behaves identically from a terminal, Git hook, or MCP client:
+Invaris v1 splits into four logical layers so the core engine behaves identically from a terminal, Git hook, or MCP client. Inside the Python package, module dependencies are self-enforced across 7 layers (Layers 0 through 6, with circular imports forbidden) by `tach.toml` (`tach check --exact`):
 
 ```text
 +-------------------------------------------------------------------+
@@ -52,11 +52,11 @@ Invaris v1 splits into four layers so the core engine behaves identically from a
 
 - **Single source of truth.** `.invaris/contract.toml` defines architecture boundaries, protected test and policy paths, directory risk tiers, static tools, and execution budgets.
 - **Repository initialization (`invaris init`).** Detects a Python and Git repository with Ruff, Pyright or mypy, Tach (a Rust-based Python import-boundary checker), pytest, and coverage, and creates `.invaris/contract.toml`.
-- **Config compiler (`invaris sync`).** Compiles `.invaris/contract.toml` into a Git pre-commit hook, native agent hooks, and short two-phase instruction blocks in `AGENTS.md`, `CLAUDE.md` (when present or requested via `--targets claude-md`), and `.cursor/rules/invaris.mdc`.
+- **Config compiler (`invaris sync`).** Compiles `.invaris/contract.toml` into a Git pre-commit hook (`.git/hooks/pre-commit`, running `invaris verify --staged --max-gate 0`), native agent hooks, and short two-phase instruction blocks in `AGENTS.md`, `CLAUDE.md` (when present or requested via `--targets claude-md`), and `.cursor/rules/invaris.mdc`.
 
 ### Layer 2: deterministic verification engine
 
-Every invocation captures a working-tree snapshot (Git `HEAD` SHA plus SHA-256 hashes of all modified and relevant untracked files) so every verdict maps to one exact code state. Two-phase scheduling lets agents run `--phase iterate` (`--max-gate 1`, Gates 0 and 1) during active edits and `--phase final` (`--max-gate 2`, all three gates) once ready to finish.
+Every invocation captures a snapshot (Git `HEAD` SHA plus SHA-256 hashes of all modified and relevant untracked files) so every verdict maps to one exact code state. Passing `--staged` (or `staged=True` / MCP `staged: true`) switches from the working tree to the staged Git index, materializing staged blobs into a read-only temporary worktree (`MaterializedIndexWorktree`) so unstaged edits never leak into pre-commit checks, with unborn `HEAD` support and fail-closed rejection of unmerged conflict entries. Two-phase scheduling lets agents run `--phase iterate` (`--max-gate 1`, Gates 0 and 1) during active edits and `--phase final` (`--max-gate 2`, all three gates) once ready to finish.
 
 - **Gate 0: anti-tamper and static checks.**
   1. AST test-integrity diff check that rejects edits to protected paths, deleted test functions or classes, fewer `assert` statements, new `skip`, `skipif`, `xfail`, `importorskip`, or `add_marker` skip calls, and new forbidden inline ignore comments (`# noqa`, `# type: ignore`, `# tach-ignore`).
@@ -75,7 +75,7 @@ Every invocation captures a working-tree snapshot (Git `HEAD` SHA plus SHA-256 h
 
 ### Layer 3: local evidence store and edit-loop cache
 
-Stored locally in `.invaris/evidence.db` (gitignored SQLite, schema `user_version = 3`):
+Stored locally in `.invaris/evidence.db` (gitignored SQLite, schema `user_version = 4`):
 
 - **Input-hashed caching.** Keyed by `(check_key, closure_hash, tool_version)`, where `closure_hash` hashes the check's source files, imported modules, and tool config. When an agent edits one file and re-runs `invaris verify`, checks whose inputs have not changed reuse cached results.
 - **Full artifacts on disk.** Raw stdout, stderr, reports, AST diffs, and reproducers live in `.invaris/runs/<run_id>/`. Raw logs stay out of the agent's context window unless explicitly queried.
@@ -84,7 +84,7 @@ Stored locally in `.invaris/evidence.db` (gitignored SQLite, schema `user_versio
 
 Invaris exposes three narrow tools over MCP with matching CLI commands:
 
-1. `verify_patch` (`invaris verify`) supports `--phase iterate|final` and `--max-gate 0|1|2`, returning a compact structured verdict (roughly 150 to 300 tokens, plus an optional `next_step` hint when iterating or when Gate 2 finds surviving mutants).
+1. `verify_patch` (`invaris verify`) supports `--phase iterate|final`, `--max-gate 0|1|2`, and `--staged` (`staged` boolean in MCP), returning a compact structured verdict (roughly 150 to 300 tokens, plus an optional `next_step` hint when iterating or when Gate 2 finds surviving mutants).
 2. `query_evidence` (`invaris query`) runs bounded read-only lookups against `.invaris/evidence.db`.
 3. `get_roi_stats` (`invaris stats`) reports cumulative cache hits, skipped tests, and time spent inside Invaris versus underlying tools.
 
@@ -175,7 +175,7 @@ Every verification run ends in one of three verdicts:
 
 ### D. SQLite evidence store (`.invaris/evidence.db`)
 
-Eight tables (`PRAGMA user_version = 3`):
+Ten tables (`PRAGMA user_version = 4`):
 
 - `runs` stores run metadata, verdict, wall-clock duration, tool time, Invaris overhead, cache hits, skipped tests, and log compression telemetry.
 - `check_cache` caches deterministic `pass` and `fail` check outcomes plus per-test-file coverage payloads (`coverage_json`).
@@ -184,6 +184,8 @@ Eight tables (`PRAGMA user_version = 3`):
 - `follow_up_events` records extra `invaris query` and `invaris repro` lookup calls and their returned token counts.
 - `base_probe_cache` caches deterministic Gate 1 new-test base-probe outcomes keyed by `(base_sha, changed_test_files_hash, target_nodeids_hash)`.
 - `head_static_cache` caches per-file `HEAD` lint and typecheck error counts so pre-existing errors in older repos do not block new patches.
+- `tool_version_cache` caches probed external tool versions keyed by binary signature (non-destructively migrated from legacy `check_cache` entries).
+- `head_nodeids_cache` caches collected `HEAD` pytest nodeids keyed by `(collect_key, tool_version)` (non-destructively migrated from legacy `check_cache` entries).
 - `mutant_cache` caches caught Gate 2 mutants keyed by mutated file hash, mutant fingerprint, and the catching test's dependency closure or AST fingerprint.
 
 ## 4. Milestone roadmap

@@ -421,12 +421,12 @@ def test_scoped_ruff_format_ignores_untouched_messy_files_and_scopes_reproducer(
 def test_cli_version_and_clean_v1_help(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert __version__ == "1.2.0"
+    assert __version__ == "1.3.0"
 
     with pytest.raises(SystemExit) as exc_v:
         cli_main(["--version"])
     assert exc_v.value.code == 0
-    assert capsys.readouterr().out.strip() == "invaris 1.2.0"
+    assert capsys.readouterr().out.strip() == "invaris 1.3.0"
 
     with pytest.raises(SystemExit) as exc_h:
         cli_main(["--help"])
@@ -465,8 +465,8 @@ def test_isolated_wheel_build_and_zero_dep_install_smoke(tmp_path: Path) -> None
         check=False,
     )
     assert build.returncode == 0, f"wheel build failed:\n{build.stdout}\n{build.stderr}"
-    wheels = list(dist_dir.glob("invaris-1.2.0-*.whl"))
-    assert len(wheels) == 1, f"expected single invaris-1.2.0 wheel, got {wheels}"
+    wheels = list(dist_dir.glob("invaris-1.3.0-*.whl"))
+    assert len(wheels) == 1, f"expected single invaris-1.3.0 wheel, got {wheels}"
     wheel_path = wheels[0]
 
     # Create a completely isolated temporary venv with ZERO third-party deps
@@ -506,7 +506,7 @@ def test_isolated_wheel_build_and_zero_dep_install_smoke(tmp_path: Path) -> None
         check=True,
     )
     meta_info = json.loads(meta.stdout)
-    assert meta_info == {"version": "1.2.0", "runtime_deps": []}
+    assert meta_info == {"version": "1.3.0", "runtime_deps": []}
 
     clean_env = {"PATH": f"{venv_dir / 'bin'}:{os.environ.get('PATH', '')}"}
 
@@ -519,7 +519,7 @@ def test_isolated_wheel_build_and_zero_dep_install_smoke(tmp_path: Path) -> None
         check=False,
     )
     assert r_ver.returncode == 0
-    assert r_ver.stdout.strip() == "invaris 1.2.0"
+    assert r_ver.stdout.strip() == "invaris 1.3.0"
 
     # 2. invaris --help
     r_help = subprocess.run(
@@ -578,7 +578,7 @@ def test_isolated_wheel_build_and_zero_dep_install_smoke(tmp_path: Path) -> None
     assert len(lines) == 2
     init_resp = json.loads(lines[0])
     tools_resp = json.loads(lines[1])
-    assert init_resp["result"]["serverInfo"] == {"name": "invaris", "version": "1.2.0"}
+    assert init_resp["result"]["serverInfo"] == {"name": "invaris", "version": "1.3.0"}
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
     assert tool_names == ["verify_patch", "query_evidence", "get_roi_stats"]
 
