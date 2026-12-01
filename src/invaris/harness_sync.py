@@ -77,10 +77,10 @@ def render_git_hook() -> str:
         "# Compiled from .invaris/contract.toml. Regenerate with `invaris sync`.\n"
         "set -eu\n"
         "if command -v invaris >/dev/null 2>&1; then\n"
-        "    exec invaris verify --max-gate 0\n"
+        "    exec invaris verify --staged --max-gate 0\n"
         "fi\n"
         f'if [ -x "{py}" ]; then\n'
-        f'    exec "{py}" -m invaris.cli verify --max-gate 0\n'
+        f'    exec "{py}" -m invaris.cli verify --staged --max-gate 0\n'
         "fi\n"
         'echo "invaris: CLI not found; refusing commit (fail-closed)." >&2\n'
         "exit 2\n"

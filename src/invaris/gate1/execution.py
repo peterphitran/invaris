@@ -116,12 +116,21 @@ def collect_pytest_nodeids(
     run_id: str,
     env: Mapping[str, str] | None,
     *,
+    sitecustomize_dir: Path | None = None,
+    candidate_root: Path | None = None,
     run_cmd: Callable[..., CommandResult] = run_command,
 ) -> CollectionResult:
     """Collect repository pytest nodeids with the isolated Gate 1 plugin."""
     collect_json = tmp_dir / "collect.json"
     col_remaining = deadline.remaining_s(floor_s=1.0)
-    col_env = build_pytest_env(root, base_env=env, report_path=collect_json)
+    col_env = build_pytest_env(
+        root,
+        base_env=env,
+        report_path=collect_json,
+        sitecustomize_dir=sitecustomize_dir,
+        candidate_root=candidate_root,
+        worktree_root=root if candidate_root is not None else None,
+    )
     col_cmd = [
         python_exe,
         "-m",
@@ -232,6 +241,9 @@ def execute_pytest_with_coverage(
         report_path=run_report_json,
         coverage_context=True,
         nodeids_file=target_plan.nodeids_file,
+        sitecustomize_dir=snapshot.sitecustomize_dir,
+        candidate_root=snapshot.source_repo_root,
+        worktree_root=root if snapshot.source_repo_root is not None else None,
     )
     run_argv = [
         python_exe,
@@ -423,25 +435,29 @@ def attribute_and_record_failures(
     ]
     tool_ms = raw_bytes = raw_tokens = 0
     if need_attr:
-        attr_res = attribute_failures_fn(
-            root,
-            snapshot.base_sha,
-            need_attr,
-            python_exe,
-            deadline.remaining_s(floor_s=5.0),
-            env=env,
-        )
-        tool_ms += attr_res.tool_elapsed_ms
-        if attr_res.raw_output:
-            _hb_art, hb_bytes = db.write_artifact(
-                run_id, "gate1.head_baseline.log", attr_res.raw_output
+        if not snapshot.base_sha:
+            for f in need_attr:
+                f.attribution = "patch_introduced"
+        else:
+            attr_res = attribute_failures_fn(
+                snapshot.git_root,
+                snapshot.base_sha,
+                need_attr,
+                python_exe,
+                deadline.remaining_s(floor_s=5.0),
+                env=env,
             )
-            raw_bytes += hb_bytes
-            raw_tokens += estimate_tokens(attr_res.raw_output)
-        if attr_res.worktree_error:
-            gaps.append(f"head_baseline_error: {attr_res.worktree_error[:160]}")
-        for f in need_attr:
-            f.attribution = attr_res.attributions.get(f.nodeid, "unknown")
+            tool_ms += attr_res.tool_elapsed_ms
+            if attr_res.raw_output:
+                _hb_art, hb_bytes = db.write_artifact(
+                    run_id, "gate1.head_baseline.log", attr_res.raw_output
+                )
+                raw_bytes += hb_bytes
+                raw_tokens += estimate_tokens(attr_res.raw_output)
+            if attr_res.worktree_error:
+                gaps.append(f"head_baseline_error: {attr_res.worktree_error[:160]}")
+            for f in need_attr:
+                f.attribution = attr_res.attributions.get(f.nodeid, "unknown")
 
     attr_by_node = {f.nodeid: f.attribution for f in all_failures}
     n_ran_total = max(1, len(nodes_to_run))

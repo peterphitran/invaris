@@ -61,7 +61,7 @@ def run_gate1_base_probe(
 ) -> None:
     """Run the Gate 1 new-test fail-on-base probe when all trigger conditions hold."""
     mode = contract.gate1.new_test_base_probe
-    if mode == "off":
+    if mode == "off" or not snapshot.base_sha:
         return
 
     plan = classify_probe_paths(snapshot, contract, g1_result.collected_by_file)
@@ -97,6 +97,7 @@ def run_gate1_base_probe(
         artifact_path=log_rel_hint,
         no_cache=no_cache,
         env=env,
+        git_root=snapshot.git_root,
     )
 
     g1_result.elapsed_ms += probe_res.elapsed_ms

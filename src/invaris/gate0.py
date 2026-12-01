@@ -197,10 +197,12 @@ def run_gate0(
     all_gates: bool = False,
     no_cache: bool = False,
     env: Mapping[str, str] | None = None,
+    repo_files: Sequence[str] | None = None,
     run_head_static_baseline_fn: Callable[..., HeadStaticBaselineResult] = run_head_static_baseline,
 ) -> Gate0Result:
     """Execute Gate 0: anti-tamper integrity, static checks, caching, and HEAD error subtraction."""
     root = snapshot.repo_root
+    git_root = snapshot.git_root
     gate0_deadline = Deadline.start(contract.budgets.gate0_timeout_s)
     outcomes: list[CheckOutcome] = []
     gaps: list[str] = []
@@ -220,7 +222,9 @@ def run_gate0(
         else db.lookup_static_check_cache(INTEGRITY_CHECK_ID, integ_hash, INTEGRITY_VERSION)
     )
     if cached is not None:
-        integ_outcome = _outcome_from_cache(INTEGRITY_CHECK_ID, 0, cached, INTEGRITY_VERSION, root)
+        integ_outcome = _outcome_from_cache(
+            INTEGRITY_CHECK_ID, 0, cached, INTEGRITY_VERSION, db.repo_root
+        )
     else:
         integ_outcome = check_integrity(
             snapshot, contract, allow_protected_edits=allow_protected_edits
@@ -298,7 +302,7 @@ def run_gate0(
     }
     if not halt_gate0:
         all_cfg = {name for _, _, _, cnames in static_specs for name in cnames}
-        shared_repo_files = list_repo_files(root)
+        shared_repo_files = list(repo_files) if repo_files is not None else list_repo_files(root)
         file_hashes: dict[str, str] = {}
         for rel in shared_repo_files:
             if rel.endswith((".py", ".pyi")) or rel in all_cfg or Path(rel).name in all_cfg:
@@ -378,7 +382,7 @@ def run_gate0(
                     if full_hit is not None and full_hit.status == CHECK_PASS:
                         cached = full_hit
                 if cached is not None:
-                    out = _outcome_from_cache(check_id, 0, cached, tool_ver, root)
+                    out = _outcome_from_cache(check_id, 0, cached, tool_ver, db.repo_root)
                     raw_bytes_suppressed += out.raw_bytes
                     raw_tokens_suppressed += out.raw_tokens_est
                 else:
@@ -485,10 +489,12 @@ def run_gate0(
                     )
                 ):
                     if head_static_wt is None:
-                        head_static_wt = _HeadWorktree(root, snapshot.base_sha, prefix="head-g0")
+                        head_static_wt = _HeadWorktree(
+                            git_root, snapshot.base_sha, prefix="head-g0"
+                        )
                     head_rem = gate0_deadline.remaining_s()
                     head_res = run_head_static_baseline_fn(
-                        root,
+                        git_root,
                         snapshot.base_sha,
                         check_id,
                         cmd,

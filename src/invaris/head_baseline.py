@@ -94,6 +94,14 @@ def _sanitized_base_env(repo_root: Path, env: Mapping[str, str] | None) -> dict[
     base = dict(env) if env is not None else dict(os.environ)
     root_res = repo_root.resolve()
     plugin_res = PLUGIN_DIR.resolve()
+    extra_strip: list[Path] = []
+    for env_key in ("INVARIS_WORKTREE_ROOT", "INVARIS_SITECUSTOMIZE_DIR"):
+        raw_val = base.get(env_key, "")
+        if raw_val:
+            try:
+                extra_strip.append(Path(raw_val).resolve())
+            except OSError:
+                pass
     for var_name in ("PYTHONPATH", "MYPYPATH"):
         existing = base.get(var_name, "")
         if not existing:
@@ -104,6 +112,8 @@ def _sanitized_base_env(repo_root: Path, env: Mapping[str, str] | None) -> dict[
                 continue
             try:
                 ep = Path(entry).resolve()
+                if any(ep == sr or ep.is_relative_to(sr) for sr in extra_strip):
+                    continue
                 if (
                     ep != plugin_res
                     and not ep.is_relative_to(plugin_res)
@@ -118,6 +128,9 @@ def _sanitized_base_env(repo_root: Path, env: Mapping[str, str] | None) -> dict[
             base[var_name] = os.pathsep.join(kept)
         else:
             base.pop(var_name, None)
+    base.pop("INVARIS_CANDIDATE_ROOT", None)
+    base.pop("INVARIS_WORKTREE_ROOT", None)
+    base.pop("INVARIS_SITECUSTOMIZE_DIR", None)
     return base
 
 

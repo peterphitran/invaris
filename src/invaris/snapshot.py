@@ -67,10 +67,17 @@ class Snapshot:
     changes: list[FileChange] = field(default_factory=list)
     diff_bytes: int = 0
     diff_tokens_est: int = 0
+    staged: bool = False
+    source_repo_root: Path | None = None
+    sitecustomize_dir: Path | None = None
 
     @property
     def changed_paths(self) -> list[str]:
         return [c.path for c in self.changes]
+
+    @property
+    def git_root(self) -> Path:
+        return self.source_repo_root if self.source_repo_root is not None else self.repo_root
 
 
 def _git(repo_root: Path, *args: str, text: bool = False) -> subprocess.CompletedProcess:
@@ -90,8 +97,26 @@ def _git(repo_root: Path, *args: str, text: bool = False) -> subprocess.Complete
         raise SnapshotError(f"git {' '.join(args[:2])} timed out") from exc
 
 
+def _is_unborn_head(repo_root: Path) -> bool:
+    """Return True if `repo_root` is a Git repo whose `HEAD` points to an unborn branch."""
+    sym = _git(repo_root, "symbolic-ref", "--quiet", "HEAD", text=True)
+    return sym.returncode == 0 and bool(sym.stdout.strip())
+
+
 def _read_git_blob(repo_root: Path, base_ref: str, rel_path: str) -> tuple[str | None, str | None]:
     res = _git(repo_root, "show", f"{base_ref}:{rel_path}", text=False)
+    if res.returncode != 0:
+        return None, None
+    raw: bytes = res.stdout
+    digest = sha256_bytes(raw)
+    try:
+        return raw.decode("utf-8"), digest
+    except UnicodeDecodeError:
+        return None, digest
+
+
+def _read_staged_blob(repo_root: Path, rel_path: str) -> tuple[str | None, str | None]:
+    res = _git(repo_root, "show", f":0:{rel_path}", text=False)
     if res.returncode != 0:
         return None, None
     raw: bytes = res.stdout
@@ -113,30 +138,9 @@ def _read_working_file(path: Path) -> tuple[str | None, str | None]:
         return None, digest
 
 
-def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
-    """Pin `base_sha` and SHA-256 hashes of all modified and relevant untracked files."""
-    root = repo_root.resolve()
-    rev = _git(
-        root, "rev-parse", "--show-toplevel", "--verify", f"{base_ref}^{{commit}}", text=True
-    )
-    if rev.returncode != 0:
-        err = rev.stderr.strip()
-        if "not a git repository" in err.lower():
-            raise SnapshotError(f"{root} is not inside a Git repository: {err}")
-        raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
-    rev_lines = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
-    if len(rev_lines) < 2:
-        raise SnapshotError(
-            f"cannot resolve base_ref {base_ref!r}: unexpected git rev-parse output"
-        )
-    base_sha = rev_lines[-1]
-
-    diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_ref, text=False)
-    if diff_ns.returncode != 0:
-        raise SnapshotError(f"git diff failed: {diff_ns.stderr.decode('utf-8', 'replace').strip()}")
-
+def _parse_name_status_z(stdout: bytes) -> dict[str, str]:
     status_by_path: dict[str, str] = {}
-    tokens = diff_ns.stdout.split(b"\x00")
+    tokens = stdout.split(b"\x00")
     i = 0
     while i + 1 < len(tokens):
         st_b, path_b = tokens[i], tokens[i + 1]
@@ -147,24 +151,93 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         if is_runtime_artifact(rel):
             continue
         status_by_path[rel] = st_b.decode("utf-8", "replace")[:1]
+    return status_by_path
 
-    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", text=False)
-    if untracked.returncode == 0:
-        for path_b in untracked.stdout.split(b"\x00"):
-            if not path_b:
-                continue
-            rel = path_b.decode("utf-8", "replace").replace("\\", "/")
-            if is_runtime_artifact(rel) or rel in status_by_path:
-                continue
-            status_by_path[rel] = "?"
+
+def capture_snapshot(
+    repo_root: Path,
+    base_ref: str = "HEAD",
+    *,
+    staged: bool = False,
+) -> Snapshot:
+    """Pin `base_sha` and SHA-256 hashes of modified files (working tree or staged index)."""
+    root = repo_root.resolve()
+    unborn_head = False
+    if staged:
+        top = _git(root, "rev-parse", "--show-toplevel", text=True)
+        if top.returncode != 0:
+            err = top.stderr.strip()
+            raise SnapshotError(f"{root} is not inside a Git repository: {err}")
+        rev = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}", text=True)
+        if rev.returncode == 0 and rev.stdout.strip():
+            base_sha = rev.stdout.strip().splitlines()[-1]
+        elif base_ref == "HEAD" and _is_unborn_head(root):
+            base_sha = ""
+            unborn_head = True
+        else:
+            err = rev.stderr.strip()
+            raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
+
+        diff_args = ["diff", "--cached", "--name-status", "-z", "--no-renames"]
+        if not unborn_head:
+            diff_args.append(base_ref)
+        diff_ns = _git(root, *diff_args, text=False)
+        if diff_ns.returncode != 0:
+            raise SnapshotError(
+                f"git diff --cached failed: {diff_ns.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        status_by_path = _parse_name_status_z(diff_ns.stdout)
+    else:
+        rev = _git(
+            root, "rev-parse", "--show-toplevel", "--verify", f"{base_ref}^{{commit}}", text=True
+        )
+        if rev.returncode != 0:
+            err = rev.stderr.strip()
+            if "not a git repository" in err.lower():
+                raise SnapshotError(f"{root} is not inside a Git repository: {err}")
+            raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
+        rev_lines = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
+        if len(rev_lines) < 2:
+            raise SnapshotError(
+                f"cannot resolve base_ref {base_ref!r}: unexpected git rev-parse output"
+            )
+        base_sha = rev_lines[-1]
+
+        diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_ref, text=False)
+        if diff_ns.returncode != 0:
+            raise SnapshotError(
+                f"git diff failed: {diff_ns.stderr.decode('utf-8', 'replace').strip()}"
+            )
+
+        status_by_path = _parse_name_status_z(diff_ns.stdout)
+
+        untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", text=False)
+        if untracked.returncode == 0:
+            for path_b in untracked.stdout.split(b"\x00"):
+                if not path_b:
+                    continue
+                rel = path_b.decode("utf-8", "replace").replace("\\", "/")
+                if is_runtime_artifact(rel) or rel in status_by_path:
+                    continue
+                status_by_path[rel] = "?"
 
     changes: list[FileChange] = []
     cand = hashlib.sha256()
     cand.update(f"base:{base_sha}\n".encode())
     for rel in sorted(status_by_path):
         st = status_by_path[rel]
-        base_text, base_h = _read_git_blob(root, base_ref, rel) if st != "?" else (None, None)
-        work_text, work_h = _read_working_file(root / rel) if st != "D" else (None, None)
+        if staged and st == "U":
+            raise SnapshotError(f"cannot verify staged index with unmerged path: {rel}")
+        if unborn_head or st in ("?", "A"):
+            base_text, base_h = None, None
+        else:
+            base_text, base_h = _read_git_blob(root, base_ref, rel)
+        if st == "D":
+            work_text, work_h = None, None
+        elif staged:
+            work_text, work_h = _read_staged_blob(root, rel)
+        else:
+            work_text, work_h = _read_working_file(root / rel)
         changes.append(
             FileChange(
                 path=rel,
@@ -197,7 +270,51 @@ def capture_snapshot(repo_root: Path, base_ref: str = "HEAD") -> Snapshot:
         changes=changes,
         diff_bytes=diff_bytes,
         diff_tokens_est=diff_tokens_est,
+        staged=staged,
     )
+
+
+def list_staged_files(repo_root: Path, *, worktree_root: Path | None = None) -> list[str]:
+    """Return sorted POSIX relative paths of files present in the Git index."""
+    root = repo_root.resolve()
+    check_root = worktree_root.resolve() if worktree_root is not None else root
+    paths: set[str] = set()
+    res = _git(root, "ls-files", "--cached", "-z", text=False)
+    if res.returncode == 0:
+        for p_b in res.stdout.split(b"\x00"):
+            if not p_b:
+                continue
+            rel = p_b.decode("utf-8", "replace").replace("\\", "/")
+            if is_runtime_artifact(rel):
+                continue
+            if (check_root / rel).is_file():
+                paths.add(rel)
+    return sorted(paths)
+
+
+def has_working_tree_conflicts(repo_root: Path) -> bool:
+    """Return True if unstaged working-tree edits or non-runtime untracked files exist."""
+    root = repo_root.resolve()
+    diff_wt = _git(root, "diff", "--name-only", "-z", text=False)
+    if diff_wt.returncode != 0:
+        return True
+    for p_b in diff_wt.stdout.split(b"\x00"):
+        if not p_b:
+            continue
+        rel = p_b.decode("utf-8", "replace").replace("\\", "/")
+        if not is_runtime_artifact(rel):
+            return True
+
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", text=False)
+    if untracked.returncode != 0:
+        return True
+    for p_b in untracked.stdout.split(b"\x00"):
+        if not p_b:
+            continue
+        rel = p_b.decode("utf-8", "replace").replace("\\", "/")
+        if not is_runtime_artifact(rel):
+            return True
+    return False
 
 
 def list_repo_files(repo_root: Path) -> list[str]:

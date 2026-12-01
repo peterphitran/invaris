@@ -59,6 +59,13 @@ TOOLS: list[dict[str, Any]] = [
                     ),
                 },
                 "max_gate": {"type": "integer", "enum": [0, 1, 2], "default": 2},
+                "staged": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Verify staged Git index changes instead of working tree (pre-commit mode)."
+                    ),
+                },
             },
             "required": ["repo_root"],
             "additionalProperties": False,
@@ -236,12 +243,16 @@ def _call_verify_patch(args: dict[str, Any]) -> dict[str, Any]:
     target_paths = args.get("target_paths") or []
     if not isinstance(target_paths, list) or not all(isinstance(p, str) for p in target_paths):
         return _tool_err("`target_paths` must be a list of strings")
+    staged = args.get("staged", False)
+    if not isinstance(staged, bool):
+        return _tool_err("`staged` must be a boolean")
     result = run_verify_patch(
         Path(repo_root),
         base_ref=base_ref,
         max_gate=effective_max_gate,
         phase=phase,
         target_paths=target_paths or None,
+        staged=staged,
     )
     return _tool_ok(result)
 

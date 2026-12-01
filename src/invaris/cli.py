@@ -82,6 +82,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         allow_protected_edits=args.allow_protected_edits,
         all_gates=args.all_gates,
         no_cache=args.no_cache,
+        staged=args.staged,
     )
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -491,6 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--all-gates",
         action="store_true",
         help="do not halt early on Gate 0/1 failure",
+    )
+    p.add_argument(
+        "--staged",
+        action="store_true",
+        help="verify staged Git index changes instead of working tree (pre-commit mode)",
     )
     p.set_defaults(func=_cmd_verify)
 

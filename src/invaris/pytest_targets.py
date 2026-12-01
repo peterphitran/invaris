@@ -56,10 +56,48 @@ def build_pytest_env(
     py_paths.append(str(repo_root))
     if include_plugin:
         py_paths.append(str(PLUGIN_DIR))
+
+    strip_roots: list[Path] = []
+    if candidate_root is not None:
+        prev_wt = env.get("INVARIS_WORKTREE_ROOT", "")
+        target_wt = (worktree_root or repo_root).resolve()
+        if prev_wt:
+            try:
+                prev_wt_p = Path(prev_wt).resolve()
+                if prev_wt_p != target_wt:
+                    strip_roots.append(prev_wt_p)
+            except OSError:
+                pass
+        prev_sc = env.get("INVARIS_SITECUSTOMIZE_DIR", "")
+        if prev_sc and sitecustomize_dir is not None:
+            try:
+                prev_sc_p = Path(prev_sc).resolve()
+                if prev_sc_p != sitecustomize_dir.resolve():
+                    strip_roots.append(prev_sc_p)
+            except OSError:
+                pass
+
     existing = env.get("PYTHONPATH", "")
     if existing:
-        py_paths.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+        for entry in existing.split(os.pathsep):
+            if not entry:
+                continue
+            if strip_roots:
+                try:
+                    ep = Path(entry).resolve()
+                    if any(ep == sr or ep.is_relative_to(sr) for sr in strip_roots):
+                        continue
+                except OSError:
+                    pass
+            py_paths.append(entry)
+
+    dedup_py: list[str] = []
+    seen_py: set[str] = set()
+    for entry in py_paths:
+        if entry and entry not in seen_py:
+            seen_py.add(entry)
+            dedup_py.append(entry)
+    env["PYTHONPATH"] = os.pathsep.join(dedup_py)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["INVARIS_COVERAGE_CONTEXT"] = "1" if coverage_context else "0"
     env["INVARIS_REPO_ROOT"] = str(repo_root)
@@ -70,6 +108,10 @@ def build_pytest_env(
     else:
         env.pop("INVARIS_CANDIDATE_ROOT", None)
         env.pop("INVARIS_WORKTREE_ROOT", None)
+    if sitecustomize_dir is not None:
+        env["INVARIS_SITECUSTOMIZE_DIR"] = str(sitecustomize_dir.resolve())
+    else:
+        env.pop("INVARIS_SITECUSTOMIZE_DIR", None)
     if report_path is not None:
         env["INVARIS_PYTEST_REPORT"] = str(report_path)
     else:

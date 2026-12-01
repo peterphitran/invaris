@@ -302,6 +302,7 @@ def probe_new_tests_on_base(
     artifact_path: str = "",
     no_cache: bool = False,
     env: Mapping[str, str] | None = None,
+    git_root: Path | None = None,
 ) -> BaseProbeResult:
     """Probe new/modified tests against untouched `base_sha` production code in a temp worktree."""
     deadline = Deadline.start(timeout_s)
@@ -361,7 +362,7 @@ def probe_new_tests_on_base(
         )
 
     try:
-        with _HeadWorktree(repo_root, base_sha, prefix="base-probe") as wt:
+        with _HeadWorktree(git_root or repo_root, base_sha, prefix="base-probe") as wt:
             existing_on_head = [
                 p
                 for p in norm_test_paths

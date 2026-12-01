@@ -521,6 +521,33 @@ def _check_inline_suppressions(change: FileChange, contract: Contract) -> list[F
     return findings
 
 
+def _is_unborn_head(repo_root: Path) -> bool:
+    try:
+        head_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if head_res.returncode == 0:
+            return False
+        sym_res = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return sym_res.returncode == 0 and bool(sym_res.stdout.strip())
+
+
 def _path_exists_at_head(repo_root: Path, rel_path: str) -> bool | None:
     try:
         res = subprocess.run(
@@ -548,12 +575,14 @@ def _path_exists_at_head(repo_root: Path, rel_path: str) -> bool | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return False if head_res.returncode == 0 else None
+    if head_res.returncode == 0:
+        return False
+    return False if _is_unborn_head(repo_root) else None
 
 
 def is_contract_newly_added(snapshot: Snapshot) -> bool:
     """Return True only when `.invaris/contract.toml` is absent in actual `HEAD` and being added."""
-    if _path_exists_at_head(snapshot.repo_root, _CONTRACT_POSIX) is not False:
+    if _path_exists_at_head(snapshot.git_root, _CONTRACT_POSIX) is not False:
         return False
     return any(
         c.path == _CONTRACT_POSIX and c.status in ("A", "?") and c.working_sha256 is not None
@@ -565,7 +594,11 @@ def _is_initial_contract_onboarding(
     change: FileChange,
     repo_root: Path,
     contract_newly_added: bool,
+    *,
+    unborn_head: bool = False,
 ) -> bool:
+    if unborn_head and change.status == "A" and change.working_sha256 is not None:
+        return True
     if not contract_newly_added:
         return False
     if (
@@ -586,6 +619,8 @@ def check_integrity(
     """Run deterministic Gate 0 anti-tamper & test-integrity checks on `snapshot`."""
     t0 = time.monotonic()
     findings: list[Finding] = []
+    git_root = snapshot.git_root
+    unborn_head = not snapshot.base_sha and _is_unborn_head(git_root)
     contract_newly_added = is_contract_newly_added(snapshot)
 
     for change in snapshot.changes:
@@ -596,7 +631,7 @@ def check_integrity(
             not allow_protected_edits
             and is_protected
             and not _is_initial_contract_onboarding(
-                change, snapshot.repo_root, contract_newly_added
+                change, git_root, contract_newly_added, unborn_head=unborn_head
             )
         ):
             findings.append(

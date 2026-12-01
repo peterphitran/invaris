@@ -277,6 +277,9 @@ def run_gate2(
                     base_env=env,
                     include_plugin=b_plan.nodeids_file is not None,
                     nodeids_file=b_plan.nodeids_file,
+                    sitecustomize_dir=snapshot.sitecustomize_dir,
+                    candidate_root=snapshot.source_repo_root,
+                    worktree_root=mirror_0 if snapshot.source_repo_root is not None else None,
                 )
                 b_cmd = build_mirror_pytest_cmd(python_exe, b_plan)
                 b_t0 = time.monotonic()
@@ -372,6 +375,8 @@ def run_gate2(
                     deadline=deadline,
                     per_mutant_timeout=per_mutant_timeout,
                     env=env,
+                    sitecustomize_dir=snapshot.sitecustomize_dir,
+                    candidate_root=snapshot.source_repo_root,
                     run_cmd=run_cmd,
                 )
                 tool_intervals.extend(worker_intervals)

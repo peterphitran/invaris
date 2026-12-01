@@ -82,6 +82,16 @@ depends_on = ["invaris.paths", "invaris.snapshot"]
 path = "invaris.integrity"
 depends_on = ["invaris.contract", "invaris.snapshot", "invaris.verdict"]
 
+[[modules]]
+path = "invaris.staged_worktree"
+depends_on = [
+    "invaris.contract",
+    "invaris.paths",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
 # ---------------------------------------------------------------------------
 # Layer 2: Evidence storage, read-only query, and compat facade (strict DAG)
 # ---------------------------------------------------------------------------
@@ -411,6 +421,7 @@ depends_on = [
     "invaris.import_graph",
     "invaris.mutator",
     "invaris.snapshot",
+    "invaris.staged_worktree",
     "invaris.verdict",
     "invaris.verdict_assembly",
 ]

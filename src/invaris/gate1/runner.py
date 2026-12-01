@@ -159,7 +159,16 @@ def run_gate1(
         with tempfile.TemporaryDirectory(prefix="inv24-g1-") as tmp_str:
             tmp_dir = Path(tmp_str)
             col = collect_pytest_nodeids(
-                python_exe, root, tmp_dir, deadline, db, run_id, env, run_cmd=run_cmd
+                python_exe,
+                root,
+                tmp_dir,
+                deadline,
+                db,
+                run_id,
+                env,
+                sitecustomize_dir=snapshot.sitecustomize_dir,
+                candidate_root=snapshot.source_repo_root,
+                run_cmd=run_cmd,
             )
             tool_ms_total += col.tool_elapsed_ms
             collected_nodeids = col.nodeids

@@ -4,18 +4,32 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.base_probe import run_gate1_base_probe
-from invaris.contract import ContractError, load_contract
+from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
 from invaris.gate0 import gate0_summary_line, run_gate0
 from invaris.head_baseline import run_head_static_baseline
 from invaris.import_graph import build_import_graph
 from invaris.mutator import Gate2Result, run_gate2
-from invaris.snapshot import SnapshotError, capture_snapshot, list_repo_files
+from invaris.snapshot import (
+    Snapshot,
+    SnapshotError,
+    capture_snapshot,
+    has_working_tree_conflicts,
+    list_repo_files,
+    list_staged_files,
+)
+from invaris.staged_worktree import (
+    MaterializedIndexWorktree,
+    bind_contract_for_worktree,
+    sanitize_finding_paths,
+)
 from invaris.verdict import CHECK_PASS, INCONCLUSIVE, PASS, CheckOutcome, Finding, aggregate_verdict
 from invaris.verdict_assembly import (
     MAX_INLINE_FINDINGS,
@@ -43,6 +57,56 @@ __all__ = [
 ]
 
 
+def _error_verdict_with_optional_db(
+    root: Path,
+    *,
+    run_id: str,
+    base_sha: str,
+    candidate_hash: str,
+    rule: str,
+    summary: str,
+    elapsed_ms: int,
+) -> dict:
+    if (root / ".invaris").is_dir():
+        try:
+            with EvidenceDB(root) as db:
+                return build_error_verdict(
+                    run_id=run_id,
+                    base_sha=base_sha,
+                    candidate_hash=candidate_hash,
+                    rule=rule,
+                    summary=summary,
+                    elapsed_ms=elapsed_ms,
+                    db=db,
+                )
+        except EvidenceDBError:
+            pass
+    return build_error_verdict(
+        run_id=run_id,
+        base_sha=base_sha,
+        candidate_hash=candidate_hash,
+        rule=rule,
+        summary=summary,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def _load_staged_contract(
+    real_root: Path,
+    wt_dir: Path,
+    snapshot: Snapshot,
+) -> Contract:
+    if (wt_dir / CONTRACT_REL_PATH).is_file():
+        return load_contract(wt_dir)
+    contract_posix = CONTRACT_REL_PATH.as_posix()
+    contract_deleted = any(
+        ch.path == contract_posix and ch.status == "D" for ch in snapshot.changes
+    )
+    if not contract_deleted and (real_root / CONTRACT_REL_PATH).is_file():
+        return load_contract(real_root)
+    return load_contract(wt_dir)
+
+
 def verify_patch(
     repo_root: Path,
     *,
@@ -53,6 +117,7 @@ def verify_patch(
     allow_protected_edits: bool = False,
     all_gates: bool = False,
     no_cache: bool = False,
+    staged: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict:
     """Run the fail-fast verification funnel and return a compact structured verdict dict."""
@@ -61,195 +126,252 @@ def verify_patch(
     root = repo_root.resolve()
     run_id = new_run_id()
 
-    try:
-        contract = load_contract(root)
-    except ContractError as exc:
-        elapsed_ms = int((time.monotonic() - t_start) * 1000)
-        if (root / ".invaris").is_dir():
-            try:
-                with EvidenceDB(root) as db:
-                    return build_error_verdict(
-                        run_id=run_id,
-                        base_sha="",
-                        candidate_hash="",
-                        rule="contract_error",
-                        summary=str(exc),
-                        elapsed_ms=elapsed_ms,
-                        db=db,
-                    )
-            except EvidenceDBError:
-                pass
-        return build_error_verdict(
-            run_id=run_id,
-            base_sha="",
-            candidate_hash="",
-            rule="contract_error",
-            summary=str(exc),
-            elapsed_ms=elapsed_ms,
-        )
+    with ExitStack() as stack:
+        wt_dir: Path | None = None
+        initial_repo_files: list[str] | None = None
+        exec_env: Mapping[str, str] | None = env
 
-    try:
-        snapshot = capture_snapshot(root, base_ref=base_ref)
-    except SnapshotError as exc:
-        elapsed_ms = int((time.monotonic() - t_start) * 1000)
-        try:
-            with EvidenceDB(root) as db:
-                return build_error_verdict(
+        if staged:
+            try:
+                snapshot = capture_snapshot(root, base_ref=base_ref, staged=True)
+            except SnapshotError as exc:
+                return _error_verdict_with_optional_db(
+                    root,
                     run_id=run_id,
                     base_sha="",
                     candidate_hash="",
                     rule="snapshot_error",
                     summary=str(exc),
-                    elapsed_ms=elapsed_ms,
-                    db=db,
+                    elapsed_ms=int((time.monotonic() - t_start) * 1000),
                 )
-        except EvidenceDBError:
+
+            if has_working_tree_conflicts(root):
+                try:
+                    wt = stack.enter_context(MaterializedIndexWorktree(root))
+                except SnapshotError as exc:
+                    return _error_verdict_with_optional_db(
+                        root,
+                        run_id=run_id,
+                        base_sha=snapshot.base_sha,
+                        candidate_hash=snapshot.candidate_hash,
+                        rule="snapshot_error",
+                        summary=str(exc),
+                        elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                    )
+                assert wt.wt_dir is not None
+                wt_dir = wt.wt_dir
+                try:
+                    raw_contract = _load_staged_contract(root, wt_dir, snapshot)
+                except ContractError as exc:
+                    return _error_verdict_with_optional_db(
+                        root,
+                        run_id=run_id,
+                        base_sha=snapshot.base_sha,
+                        candidate_hash=snapshot.candidate_hash,
+                        rule="contract_error",
+                        summary=str(exc),
+                        elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                    )
+                contract = bind_contract_for_worktree(raw_contract, root, wt_dir)
+                snapshot = replace(
+                    snapshot,
+                    repo_root=wt_dir,
+                    source_repo_root=root,
+                    sitecustomize_dir=wt.sitecustomize_dir,
+                )
+                exec_env = wt.build_env(env)
+                initial_repo_files = list_staged_files(root, worktree_root=wt_dir)
+            else:
+                try:
+                    contract = load_contract(root)
+                except ContractError as exc:
+                    return _error_verdict_with_optional_db(
+                        root,
+                        run_id=run_id,
+                        base_sha=snapshot.base_sha,
+                        candidate_hash=snapshot.candidate_hash,
+                        rule="contract_error",
+                        summary=str(exc),
+                        elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                    )
+                initial_repo_files = list_staged_files(root)
+        else:
+            try:
+                contract = load_contract(root)
+            except ContractError as exc:
+                return _error_verdict_with_optional_db(
+                    root,
+                    run_id=run_id,
+                    base_sha="",
+                    candidate_hash="",
+                    rule="contract_error",
+                    summary=str(exc),
+                    elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                )
+
+            try:
+                snapshot = capture_snapshot(root, base_ref=base_ref, staged=False)
+            except SnapshotError as exc:
+                return _error_verdict_with_optional_db(
+                    root,
+                    run_id=run_id,
+                    base_sha="",
+                    candidate_hash="",
+                    rule="snapshot_error",
+                    summary=str(exc),
+                    elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                )
+
+        try:
+            db = EvidenceDB(root)
+        except EvidenceDBError as exc:
+            elapsed_ms = int((time.monotonic() - t_start) * 1000)
             return build_error_verdict(
                 run_id=run_id,
-                base_sha="",
-                candidate_hash="",
-                rule="snapshot_error",
+                base_sha=snapshot.base_sha,
+                candidate_hash=snapshot.candidate_hash,
+                rule="evidence_db_error",
                 summary=str(exc),
                 elapsed_ms=elapsed_ms,
             )
 
-    try:
-        db = EvidenceDB(root)
-    except EvidenceDBError as exc:
-        elapsed_ms = int((time.monotonic() - t_start) * 1000)
-        return build_error_verdict(
-            run_id=run_id,
-            base_sha=snapshot.base_sha,
-            candidate_hash=snapshot.candidate_hash,
-            rule="evidence_db_error",
-            summary=str(exc),
-            elapsed_ms=elapsed_ms,
-        )
-
-    with db:
-        g0 = run_gate0(
-            snapshot,
-            contract,
-            db,
-            run_id,
-            allow_protected_edits=allow_protected_edits,
-            all_gates=all_gates,
-            no_cache=no_cache,
-            env=env,
-            run_head_static_baseline_fn=run_head_static_baseline,
-        )
-        gate0_verdict, _g0_reason = aggregate_verdict(g0.outcomes)
-        gates: dict[str, str] = {
-            "gate0_static_integrity": gate0_summary_line(g0.outcomes, gate0_verdict, g0.elapsed_s),
-        }
-        stopped_at_gate = 0
-        all_outcomes: list[CheckOutcome] = list(g0.outcomes)
-        pre_existing_objs: list[Finding] = []
-        gaps: list[str] = list(g0.gaps)
-        raw_bytes_suppressed = g0.raw_bytes_suppressed
-        raw_tokens_suppressed = g0.raw_tokens_suppressed
-        shared_repo_files = g0.shared_repo_files
-        shared_import_graph = g0.shared_import_graph
-        g1_result: Gate1Result | None = None
-
-        g1_verdict = PASS
-        should_run_gate1 = effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
-        if should_run_gate1:
-            if shared_repo_files is None:
-                shared_repo_files = list_repo_files(root)
-            if shared_import_graph is None:
-                shared_import_graph = build_import_graph(
-                    root, shared_repo_files, extra_sources=g0.deleted_py_sources
-                )
-            stopped_at_gate = 1
-            g1_result = run_gate1(
+        exec_root = snapshot.repo_root
+        with db:
+            g0 = run_gate0(
                 snapshot,
                 contract,
                 db,
                 run_id,
+                allow_protected_edits=allow_protected_edits,
+                all_gates=all_gates,
                 no_cache=no_cache,
-                env=env,
-                repo_files=shared_repo_files,
-                import_graph=shared_import_graph,
+                env=exec_env,
+                repo_files=initial_repo_files,
+                run_head_static_baseline_fn=run_head_static_baseline,
             )
-            g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
-            if g1_verdict == PASS and contract.gate1.new_test_base_probe != "off":
-                run_gate1_base_probe(
+            gate0_verdict, _g0_reason = aggregate_verdict(g0.outcomes)
+            gates: dict[str, str] = {
+                "gate0_static_integrity": gate0_summary_line(
+                    g0.outcomes, gate0_verdict, g0.elapsed_s
+                ),
+            }
+            stopped_at_gate = 0
+            all_outcomes: list[CheckOutcome] = list(g0.outcomes)
+            pre_existing_objs: list[Finding] = []
+            gaps: list[str] = list(g0.gaps)
+            raw_bytes_suppressed = g0.raw_bytes_suppressed
+            raw_tokens_suppressed = g0.raw_tokens_suppressed
+            shared_repo_files = (
+                g0.shared_repo_files if g0.shared_repo_files is not None else initial_repo_files
+            )
+            shared_import_graph = g0.shared_import_graph
+            g1_result: Gate1Result | None = None
+
+            g1_verdict = PASS
+            should_run_gate1 = effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
+            if should_run_gate1:
+                if shared_repo_files is None:
+                    shared_repo_files = list_repo_files(exec_root)
+                if shared_import_graph is None:
+                    shared_import_graph = build_import_graph(
+                        exec_root, shared_repo_files, extra_sources=g0.deleted_py_sources
+                    )
+                stopped_at_gate = 1
+                g1_result = run_gate1(
                     snapshot,
                     contract,
                     db,
                     run_id,
-                    g1_result,
                     no_cache=no_cache,
-                    env=env,
+                    env=exec_env,
+                    repo_files=shared_repo_files,
+                    import_graph=shared_import_graph,
                 )
                 g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
-            gates["gate1_behavior_coverage"] = g1_result.summary_line(g1_verdict)
-            all_outcomes.extend(g1_result.outcomes)
-            pre_existing_objs.extend(g1_result.pre_existing_findings)
-            gaps.extend(g1_result.gaps)
-            raw_bytes_suppressed += g1_result.raw_bytes_suppressed
-            raw_tokens_suppressed += g1_result.raw_tokens_est
+                if g1_verdict == PASS and contract.gate1.new_test_base_probe != "off":
+                    run_gate1_base_probe(
+                        snapshot,
+                        contract,
+                        db,
+                        run_id,
+                        g1_result,
+                        no_cache=no_cache,
+                        env=exec_env,
+                    )
+                    g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
+                gates["gate1_behavior_coverage"] = g1_result.summary_line(g1_verdict)
+                all_outcomes.extend(g1_result.outcomes)
+                pre_existing_objs.extend(g1_result.pre_existing_findings)
+                gaps.extend(g1_result.gaps)
+                raw_bytes_suppressed += g1_result.raw_bytes_suppressed
+                raw_tokens_suppressed += g1_result.raw_tokens_est
 
-        g2_result: Gate2Result | None = None
-        should_run_gate2 = effective_max_gate >= 2 and (
-            (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
-        )
-        if should_run_gate2:
-            if shared_repo_files is None:
-                shared_repo_files = list_repo_files(root)
-            if shared_import_graph is None:
-                shared_import_graph = build_import_graph(
-                    root, shared_repo_files, extra_sources=g0.deleted_py_sources
-                )
-            g2_result = run_gate2(
-                snapshot,
-                contract,
-                db,
-                run_id,
-                target_paths=target_paths,
-                no_cache=no_cache,
-                env=env,
-                repo_files=shared_repo_files,
-                import_graph=shared_import_graph,
-                known_counts_by_file=(
-                    g1_result.collected_counts_by_file if g1_result is not None else None
-                ),
-                pytest_version=(g1_result.pytest_version if g1_result is not None else ""),
+            g2_result: Gate2Result | None = None
+            should_run_gate2 = effective_max_gate >= 2 and (
+                (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
             )
-            if g2_result.skipped:
-                gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)
-            else:
-                stopped_at_gate = 2
-                if any(o.decisive for o in g2_result.outcomes):
-                    g2_verdict, _g2_reason = aggregate_verdict(g2_result.outcomes)
-                elif all(o.status == CHECK_PASS for o in g2_result.outcomes):
-                    g2_verdict = PASS
+            if should_run_gate2:
+                if shared_repo_files is None:
+                    shared_repo_files = list_repo_files(exec_root)
+                if shared_import_graph is None:
+                    shared_import_graph = build_import_graph(
+                        exec_root, shared_repo_files, extra_sources=g0.deleted_py_sources
+                    )
+                g2_result = run_gate2(
+                    snapshot,
+                    contract,
+                    db,
+                    run_id,
+                    target_paths=target_paths,
+                    no_cache=no_cache,
+                    env=exec_env,
+                    repo_files=shared_repo_files,
+                    import_graph=shared_import_graph,
+                    known_counts_by_file=(
+                        g1_result.collected_counts_by_file if g1_result is not None else None
+                    ),
+                    pytest_version=(g1_result.pytest_version if g1_result is not None else ""),
+                )
+                if g2_result.skipped:
+                    gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)
                 else:
-                    g2_verdict = INCONCLUSIVE
-                gates["gate2_diff_mutation"] = g2_result.summary_line(g2_verdict)
-                all_outcomes.extend(g2_result.outcomes)
-                gaps.extend(g2_result.gaps)
-                raw_bytes_suppressed += g2_result.raw_bytes_suppressed
-                raw_tokens_suppressed += g2_result.raw_tokens_est
+                    stopped_at_gate = 2
+                    if any(o.decisive for o in g2_result.outcomes):
+                        g2_verdict, _g2_reason = aggregate_verdict(g2_result.outcomes)
+                    elif all(o.status == CHECK_PASS for o in g2_result.outcomes):
+                        g2_verdict = PASS
+                    else:
+                        g2_verdict = INCONCLUSIVE
+                    gates["gate2_diff_mutation"] = g2_result.summary_line(g2_verdict)
+                    all_outcomes.extend(g2_result.outcomes)
+                    gaps.extend(g2_result.gaps)
+                    raw_bytes_suppressed += g2_result.raw_bytes_suppressed
+                    raw_tokens_suppressed += g2_result.raw_tokens_est
 
-        elapsed_ms = int((time.monotonic() - t_start) * 1000)
-        return assemble_and_persist_verdict(
-            db=db,
-            run_id=run_id,
-            snapshot=snapshot,
-            effective_max_gate=effective_max_gate,
-            stopped_at_gate=stopped_at_gate,
-            gates=gates,
-            gate0_outcomes=g0.outcomes,
-            all_outcomes=all_outcomes,
-            gate0_pre_existing=g0.pre_existing,
-            pre_existing_objs=pre_existing_objs,
-            gaps=gaps,
-            g1_result=g1_result,
-            g2_result=g2_result,
-            head_static_cache_hits=g0.head_static_cache_hits,
-            raw_bytes_suppressed=raw_bytes_suppressed,
-            raw_tokens_suppressed=raw_tokens_suppressed,
-            elapsed_ms=elapsed_ms,
-        )
+            if wt_dir is not None:
+                sanitize_finding_paths(
+                    all_outcomes,
+                    [*pre_existing_objs, *(pf for pf, _art in g0.pre_existing)],
+                    wt_dir,
+                )
+
+            elapsed_ms = int((time.monotonic() - t_start) * 1000)
+            return assemble_and_persist_verdict(
+                db=db,
+                run_id=run_id,
+                snapshot=snapshot,
+                effective_max_gate=effective_max_gate,
+                stopped_at_gate=stopped_at_gate,
+                gates=gates,
+                gate0_outcomes=g0.outcomes,
+                all_outcomes=all_outcomes,
+                gate0_pre_existing=g0.pre_existing,
+                pre_existing_objs=pre_existing_objs,
+                gaps=gaps,
+                g1_result=g1_result,
+                g2_result=g2_result,
+                head_static_cache_hits=g0.head_static_cache_hits,
+                raw_bytes_suppressed=raw_bytes_suppressed,
+                raw_tokens_suppressed=raw_tokens_suppressed,
+                elapsed_ms=elapsed_ms,
+            )

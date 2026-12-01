@@ -247,6 +247,25 @@ def _mutate_infix_token(
     )
 
 
+def _is_node_targeted(
+    node: ast.AST,
+    skip_ids: set[int],
+    changed_lines: set[int],
+    uncov: set[int],
+) -> bool:
+    if id(node) in skip_ids:
+        return False
+    ln = getattr(node, "lineno", None)
+    if not isinstance(ln, int):
+        return False
+    eln = getattr(node, "end_lineno", None)
+    end_ln = eln if isinstance(eln, int) else ln
+    node_lines = set(range(ln, end_ln + 1))
+    if not (node_lines & changed_lines):
+        return False
+    return not (ln in uncov and not (node_lines - uncov))
+
+
 def generate_mutants(
     source: str,
     rel_path: str,
@@ -275,17 +294,10 @@ def generate_mutants(
             mutants.append(m)
 
     for node in ast.walk(tree):
-        if id(node) in skip_ids:
+        if not _is_node_targeted(node, skip_ids, changed_lines, uncov):
             continue
         ln = getattr(node, "lineno", None)
         if not isinstance(ln, int):
-            continue
-        eln = getattr(node, "end_lineno", None)
-        end_ln = eln if isinstance(eln, int) else ln
-        node_lines = set(range(ln, end_ln + 1))
-        if not (node_lines & changed_lines):
-            continue
-        if ln in uncov and not (node_lines - uncov):
             continue
 
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
@@ -409,6 +421,13 @@ def generate_mutants(
 
         elif isinstance(node, ast.Return) and node.value is not None:
             if isinstance(node.value, ast.Constant) and node.value.value is None:
+                continue
+            if (
+                isinstance(node.value, ast.Constant)
+                and node.value.value is False
+                and _is_node_targeted(node.value, skip_ids, changed_lines, uncov)
+                and _node_span(offsets, node.value) is not None
+            ):
                 continue
             v_span = _node_span(offsets, node.value)
             if v_span:

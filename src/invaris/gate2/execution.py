@@ -296,6 +296,8 @@ def execute_mutant_pool(
     deadline: Deadline,
     per_mutant_timeout: float,
     env: Mapping[str, str] | None,
+    sitecustomize_dir: Path | None = None,
+    candidate_root: Path | None = None,
     run_cmd: Callable[..., CommandResult] = run_command,
 ) -> tuple[
     list[tuple[MutantWorkItem, str, int | None, int, str, str | None, str | None]],
@@ -341,6 +343,9 @@ def execute_mutant_pool(
                     base_env=env,
                     include_plugin=work.nodeids_file is not None,
                     nodeids_file=work.nodeids_file,
+                    sitecustomize_dir=sitecustomize_dir,
+                    candidate_root=candidate_root,
+                    worktree_root=w_mirror if candidate_root is not None else None,
                 )
                 env_by_file[work.file_idx] = w_env
 
