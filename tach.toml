@@ -93,7 +93,7 @@ depends_on = [
 ]
 
 # ---------------------------------------------------------------------------
-# Layer 2: Evidence storage, read-only query, and compat facade (strict DAG)
+# Layer 2: Evidence storage, GC, read-only query/status, and compat facade (strict DAG)
 # ---------------------------------------------------------------------------
 
 [[modules]]
@@ -118,6 +118,24 @@ depends_on = [
     "invaris.evidence.caches",
     "invaris.evidence.runs",
     "invaris.evidence.schema",
+]
+
+[[modules]]
+path = "invaris.evidence.gc"
+depends_on = [
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.final_status"
+depends_on = [
+    "invaris.evidence.runs",
+    "invaris.evidence.schema",
+    "invaris.evidence.store",
+    "invaris.snapshot",
+    "invaris.verdict",
 ]
 
 [[modules]]
@@ -452,9 +470,11 @@ depends_on = [
     "invaris.artifacts",
     "invaris.base_probe",
     "invaris.contract",
+    "invaris.evidence.gc",
     "invaris.evidence.schema",
     "invaris.evidence.store",
     "invaris.evidence_query",
+    "invaris.final_status",
     "invaris.funnel",
     "invaris.harness_sync",
     "invaris.mcp_server",

@@ -16,7 +16,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - `snapshot.base_sha`, `base_content` blobs, the working-tree diff, Gate 0 static baseline subtraction, the Gate 1 base probe and failure attribution, and all cache keys use the pinned base commit. Base-probe messages now say "base" instead of "HEAD".
   - Gate 0 contract onboarding still checks actual `HEAD`, so edits to an already-committed `.invaris/contract.toml` stay blocked under any `--base`.
 - **Reusable GitHub Action.** `action.yml` installs Python and Invaris, runs `invaris verify --base <ref> --phase <phase> --json` (with `max-gate`, `python-version`, `working-directory`, `install-command`, and `allow-protected-edits` inputs), writes the verdict to the job summary, emits `::error` annotations for findings, and exposes `verdict`, `stopped-at-gate`, `run-id`, `base-sha`, `finding-count`, `exit-code`, and `verdict-json` outputs. An example workflow lives at `docs/v1/ci-github-actions.yml`.
-- `tests/test_v1_4_base_ref.py` covering merge-base scoping, Gate 0 tamper across commits, Gate 1 base probe, Gate 2 diff scope, `--staged --base` and invalid-ref failures, MCP `base_ref`, and `action.yml` structure.
+- **`invaris gc [--dry-run] [--max-runs N] [--max-age-days D] [--max-db-mb M] [--json]`.**
+  - Evicts old runs (rows, findings, follow-up events, and `.invaris/runs/<run_id>/` directories), orphaned run directories, and stale cache rows, then runs `wal_checkpoint(TRUNCATE)`, `VACUUM`, and `PRAGMA optimize`. `--dry-run` opens the database read-only and reports exact counts.
+  - Always keeps the newest run, the newest `PASS` run, and the newest `PASS` run that ran through Gate 2.
+- **`invaris status [--require-final] [--base REF] [--json]`.** A strictly read-only Stop-hook gate: exits 0 for a clean tree or when an exact-match `PASS` run through Gate 2 exists for the current `candidate_hash`, and exits 2 (fail-closed) otherwise.
+- **Stop-hook wiring in `invaris sync`.** The `claude` target merges a `Stop` hook, the `cursor` target adds `.cursor/hooks.json` plus `.cursor/hooks/invaris-stop.sh`, and the new `opencode` target writes `.opencode/plugins/invaris-stop.js`.
+
+### Changed
+
+- Evidence schema v5 adds `runs.max_gate` so a Gate 2 run that was skipped (no high-risk hunks) is still provably a final-phase run. Existing v4 rows are backfilled from `stopped_at_gate`.
 
 ## [1.3.0] - 2026-12-01
 

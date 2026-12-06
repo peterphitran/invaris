@@ -7,8 +7,10 @@ import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 
-from invaris.evidence.schema import SQLITE_IN_CHUNK, existing_tables, utc_now
-from invaris.verdict import Finding
+from invaris.evidence.schema import SQLITE_IN_CHUNK, existing_tables, has_column, utc_now
+from invaris.verdict import PASS, Finding
+
+FINAL_GATE = 2
 
 
 def empty_stats(db_path: Path) -> dict:
@@ -57,6 +59,7 @@ class EvidenceRunsMixin:
         raw_bytes_suppressed: int,
         returned_tokens_est: int,
         cache_hits: int,
+        max_gate: int | None = None,
         tests_skipped: int = 0,
         raw_output_tokens_est: int = 0,
         tool_elapsed_ms: int = 0,
@@ -67,9 +70,10 @@ class EvidenceRunsMixin:
                 """
                 INSERT OR REPLACE INTO runs
                     (run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
-                     elapsed_ms, tool_elapsed_ms, invaris_overhead_ms, raw_bytes_suppressed,
-                     raw_output_tokens_est, returned_tokens_est, cache_hits, tests_skipped)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     max_gate, elapsed_ms, tool_elapsed_ms, invaris_overhead_ms,
+                     raw_bytes_suppressed, raw_output_tokens_est, returned_tokens_est,
+                     cache_hits, tests_skipped)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -78,6 +82,7 @@ class EvidenceRunsMixin:
                     candidate_hash,
                     verdict,
                     stopped_at_gate,
+                    stopped_at_gate if max_gate is None else max_gate,
                     elapsed_ms,
                     tool_elapsed_ms,
                     invaris_overhead_ms,
@@ -88,6 +93,59 @@ class EvidenceRunsMixin:
                     tests_skipped,
                 ),
             )
+
+    def _max_gate_expr(self) -> str:
+        return "max_gate" if has_column(self._conn, "runs", "max_gate") else "stopped_at_gate"
+
+    def latest_run(self) -> dict | None:
+        """Return the newest recorded run, or `None` when no run exists."""
+        if "runs" not in existing_tables(self._conn):
+            return None
+        row = self._conn.execute(
+            f"""
+            SELECT run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
+                   {self._max_gate_expr()} AS max_gate
+            FROM runs
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def latest_run_for_candidate(self, candidate_hash: str) -> dict | None:
+        """Return the newest run recorded for this exact candidate, whatever its verdict."""
+        if "runs" not in existing_tables(self._conn):
+            return None
+        row = self._conn.execute(
+            f"""
+            SELECT run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
+                   {self._max_gate_expr()} AS max_gate
+            FROM runs
+            WHERE candidate_hash = ?
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT 1
+            """,
+            (candidate_hash,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def find_final_pass_run(self, candidate_hash: str, base_sha: str) -> dict | None:
+        """Return the newest `PASS` run for this exact candidate that ran through Gate 2."""
+        if "runs" not in existing_tables(self._conn):
+            return None
+        row = self._conn.execute(
+            f"""
+            SELECT run_id, timestamp, base_sha, candidate_hash, verdict, stopped_at_gate,
+                   {self._max_gate_expr()} AS max_gate
+            FROM runs
+            WHERE candidate_hash = ? AND base_sha = ? AND verdict = ?
+              AND {self._max_gate_expr()} >= ?
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT 1
+            """,
+            (candidate_hash, base_sha, PASS, FINAL_GATE),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def record_follow_up(
         self,

@@ -14,7 +14,7 @@ from invaris.verdict import CheckStatus
 
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 SQLITE_TIMEOUT_S = 10.0
 SQLITE_BUSY_TIMEOUT_MS = 10_000
 SQLITE_IN_CHUNK = 500
@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS runs (
     candidate_hash TEXT NOT NULL,
     verdict TEXT NOT NULL,
     stopped_at_gate INTEGER NOT NULL,
+    max_gate INTEGER NOT NULL DEFAULT 0,
     elapsed_ms INTEGER NOT NULL,
     tool_elapsed_ms INTEGER NOT NULL DEFAULT 0,
     invaris_overhead_ms INTEGER NOT NULL DEFAULT 0,
@@ -304,12 +305,16 @@ def migrate_schema(conn: sqlite3.Connection) -> None:
             row is not None
             and "coverage_json" in str(row[0])
             and {"tool_version_cache", "head_nodeids_cache"} <= tables
+            and has_column(conn, "runs", "max_gate")
         ):
             return
 
     conn.executescript(_SCHEMA)
     with conn:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "max_gate" not in cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN max_gate INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE runs SET max_gate = stopped_at_gate")
         for col, ddl in (
             ("tests_skipped", "INTEGER NOT NULL DEFAULT 0"),
             ("raw_output_tokens_est", "INTEGER NOT NULL DEFAULT 0"),

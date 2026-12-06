@@ -154,6 +154,67 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gc(args: argparse.Namespace) -> int:
+    from invaris.evidence.gc import gc_evidence
+    from invaris.evidence.schema import EvidenceDBError
+
+    try:
+        report = gc_evidence(
+            Path(args.repo),
+            dry_run=args.dry_run,
+            max_runs=args.max_runs,
+            max_age_days=args.max_age_days,
+            max_db_mb=args.max_db_mb,
+            orphan_grace_s=args.orphan_grace_seconds,
+        )
+    except (EvidenceDBError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    verb = "would delete" if report["dry_run"] else "deleted"
+    print(
+        f"invaris gc ({'dry run' if report['dry_run'] else 'applied'}): "
+        f"{verb} {report['runs_deleted']} run(s), {report['orphan_dirs_deleted']} orphan dir(s), "
+        f"{report['cache_rows_deleted']} cache row(s); kept {report['runs_kept']} run(s)"
+    )
+    print(
+        f"  run dir bytes {'reclaimable' if report['dry_run'] else 'reclaimed'}: "
+        f"{report['bytes_reclaimed_runs']:,}"
+    )
+    if report["dry_run"]:
+        print(
+            f"  db bytes: {report['db_bytes_before']:,} (estimated reclaimable: "
+            f"{report['estimated_db_bytes_reclaimed']:,})"
+        )
+    else:
+        print(f"  db bytes: {report['db_bytes_before']:,} -> {report['db_bytes_after']:,}")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    from invaris.final_status import STATUS_ERROR, evaluate_final_status
+
+    payload = evaluate_final_status(Path(args.repo), base_ref=args.base_ref)
+    blocked = args.require_final and not payload["ok"]
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        if blocked:
+            print(f"invaris: {payload['reason']}. {payload['next_step']}", file=sys.stderr)
+    else:
+        out = sys.stderr if blocked else sys.stdout
+        line = f"invaris status: {payload['status']}: {payload['reason']}"
+        if payload["candidate_hash"]:
+            line += f" (candidate {payload['candidate_hash'][:19]})"
+        print(line, file=out)
+        if payload["next_step"]:
+            print(f"  next_step: {payload['next_step']}", file=out)
+    if blocked or payload["status"] == STATUS_ERROR:
+        return 2
+    return 0
+
+
 def _cmd_repro(args: argparse.Namespace) -> int:
     import shlex
     import subprocess
@@ -440,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(
         dest="command",
         title="commands",
-        metavar="{init,sync,verify,query,repro,stats,guard,mcp}",
+        metavar="{init,sync,verify,query,repro,stats,status,gc,guard,mcp}",
     )
 
     p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
@@ -455,7 +516,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--targets",
         action="append",
-        help="comma-separated or repeated targets: git, agents-md, claude-md, claude, cursor",
+        help=(
+            "comma-separated or repeated targets: "
+            "git, agents-md, claude-md, claude, cursor, opencode"
+        ),
     )
     p.add_argument("--check", action="store_true", help="check for drift without writing files")
     p.add_argument("--force", action="store_true", help="overwrite unmanaged existing hooks")
@@ -539,6 +603,66 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_stats)
+
+    p = sub.add_parser(
+        "status",
+        help="read-only check of whether the working tree has a matching Gate 2 PASS run",
+    )
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument(
+        "--base",
+        "--base-ref",
+        dest="base_ref",
+        default="HEAD",
+        help="Git ref the working tree is compared against (default: HEAD)",
+    )
+    p.add_argument(
+        "--require-final",
+        action="store_true",
+        help=(
+            "exit 2 unless the working tree is clean or an exact-match PASS run through Gate 2 "
+            "exists (agent Stop hook mode)"
+        ),
+    )
+    p.add_argument("--json", action="store_true", help="emit JSON output")
+    p.set_defaults(func=_cmd_status)
+
+    p = sub.add_parser(
+        "gc",
+        help="bound .invaris/ storage: evict old runs, prune stale caches, VACUUM the database",
+    )
+    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report what would be deleted without modifying the database or run directories",
+    )
+    p.add_argument(
+        "--max-runs",
+        type=int,
+        default=None,
+        help="keep at most N newest runs plus protected runs (default: 200)",
+    )
+    p.add_argument(
+        "--max-age-days",
+        type=float,
+        default=None,
+        help="evict unprotected runs and cache rows older than D days (default: 30)",
+    )
+    p.add_argument(
+        "--max-db-mb",
+        type=float,
+        default=None,
+        help="after retention, drop oldest cache rows then oldest unprotected runs to fit M MB",
+    )
+    p.add_argument(
+        "--orphan-grace-seconds",
+        type=float,
+        default=3600.0,
+        help="spare unreferenced run directories modified within this window (default: 3600)",
+    )
+    p.add_argument("--json", action="store_true", help="emit JSON output")
+    p.set_defaults(func=_cmd_gc)
 
     p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
     p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])

@@ -299,6 +299,7 @@ def assemble_and_persist_verdict(
         candidate_hash=snapshot.candidate_hash,
         verdict=verdict,
         stopped_at_gate=stopped_at_gate,
+        max_gate=effective_max_gate,
         elapsed_ms=elapsed_ms,
         raw_bytes_suppressed=raw_bytes_suppressed,
         raw_output_tokens_est=raw_tokens_suppressed,
