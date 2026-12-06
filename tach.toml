@@ -50,13 +50,21 @@ depends_on = []
 path = "invaris._plugins"
 depends_on = []
 
+[[modules]]
+path = "invaris.languages"
+depends_on = []
+
+[[modules]]
+path = "invaris.languages.ids"
+depends_on = []
+
 # ---------------------------------------------------------------------------
 # Layer 1: Core repo, git snapshot, contract, AST, and coverage SQLite helpers
 # ---------------------------------------------------------------------------
 
 [[modules]]
 path = "invaris.contract"
-depends_on = ["invaris.layout", "invaris.paths"]
+depends_on = ["invaris.languages.ids", "invaris.layout", "invaris.paths"]
 
 [[modules]]
 path = "invaris.import_graph"
@@ -73,6 +81,10 @@ depends_on = ["invaris.paths", "invaris.primitives"]
 [[modules]]
 path = "invaris.snapshot"
 depends_on = ["invaris.contract"]
+
+[[modules]]
+path = "invaris.languages.detect"
+depends_on = ["invaris.languages.ids", "invaris.snapshot"]
 
 [[modules]]
 path = "invaris.dedup"
@@ -190,6 +202,32 @@ path = "invaris.adapters.typecheck"
 depends_on = ["invaris.adapters.base", "invaris.verdict"]
 
 [[modules]]
+path = "invaris.languages.protocol"
+depends_on = [
+    "invaris.contract",
+    "invaris.languages.ids",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.languages.selection"
+depends_on = [
+    "invaris.contract",
+    "invaris.languages.protocol",
+    "invaris.snapshot",
+]
+
+[[modules]]
+path = "invaris.languages.toolchain"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.contract",
+    "invaris.languages.protocol",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.head_baseline"
 depends_on = [
     "invaris.adapters.base",
@@ -225,6 +263,30 @@ depends_on = [
 [[modules]]
 path = "invaris.gate1"
 depends_on = []
+
+[[modules]]
+path = "invaris.languages.gate0_generic"
+depends_on = [
+    "invaris.contract",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.selection",
+    "invaris.languages.toolchain",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate1.generic"
+depends_on = [
+    "invaris.contract",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.selection",
+    "invaris.languages.toolchain",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
 
 [[modules]]
 path = "invaris.gate1.selection"
@@ -378,6 +440,20 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.gate2.generic"
+depends_on = [
+    "invaris.contract",
+    "invaris.gate2.planning",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.selection",
+    "invaris.languages.toolchain",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.gate2.reporting"
 depends_on = [
     "invaris.artifacts",
@@ -451,6 +527,27 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.languages.python_adapter"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.adapters.pytest_cov",
+    "invaris.ast_mutator",
+    "invaris.base_probe",
+    "invaris.contract",
+    "invaris.evidence.store",
+    "invaris.gate1.execution",
+    "invaris.gate2.execution",
+    "invaris.gate2.planning",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.paths",
+    "invaris.primitives",
+    "invaris.pytest_targets",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.mutator"
 depends_on = [
     "invaris.adapters.base",
@@ -480,6 +577,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.languages.registry"
+depends_on = [
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.python_adapter",
+]
+
+[[modules]]
 path = "invaris.funnel"
 depends_on = [
     "invaris.adapters.pytest_cov",
@@ -488,9 +593,18 @@ depends_on = [
     "invaris.evidence.schema",
     "invaris.evidence.store",
     "invaris.gate0",
+    "invaris.gate1.generic",
+    "invaris.gate2.generic",
     "invaris.gate3",
     "invaris.head_baseline",
     "invaris.import_graph",
+    "invaris.languages.detect",
+    "invaris.languages.gate0_generic",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.registry",
+    "invaris.languages.selection",
+    "invaris.languages.toolchain",
     "invaris.mutator",
     "invaris.snapshot",
     "invaris.staged_worktree",

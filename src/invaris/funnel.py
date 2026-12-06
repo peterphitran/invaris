@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
@@ -13,10 +13,19 @@ from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
-from invaris.gate0 import gate0_summary_line, run_gate0
+from invaris.gate0 import Gate0Result, gate0_summary_line, run_gate0
+from invaris.gate1.generic import execute_generic_gate1
+from invaris.gate2.generic import run_generic_gate2
 from invaris.gate3 import Gate3Result, run_gate3
 from invaris.head_baseline import run_head_static_baseline
 from invaris.import_graph import build_import_graph
+from invaris.languages.detect import narrow_snapshot, resolve_active_languages
+from invaris.languages.gate0_generic import run_generic_gate0
+from invaris.languages.ids import LanguageId, language_for_path, namespaced_check_id
+from invaris.languages.protocol import LanguageAdapter
+from invaris.languages.registry import get_adapter
+from invaris.languages.selection import language_paths
+from invaris.languages.toolchain import fail_closed_outcome, probe_failure_outcome
 from invaris.mutator import Gate2Result, run_gate2
 from invaris.snapshot import (
     Snapshot,
@@ -31,7 +40,15 @@ from invaris.staged_worktree import (
     bind_contract_for_worktree,
     sanitize_finding_paths,
 )
-from invaris.verdict import CHECK_PASS, INCONCLUSIVE, PASS, CheckOutcome, Finding, aggregate_verdict
+from invaris.verdict import (
+    CHECK_NA,
+    CHECK_PASS,
+    INCONCLUSIVE,
+    PASS,
+    CheckOutcome,
+    Finding,
+    aggregate_verdict,
+)
 from invaris.verdict_assembly import (
     MAX_INLINE_FINDINGS,
     MAX_INLINE_SURVIVING_MUTANTS,
@@ -58,6 +75,147 @@ __all__ = [
     "run_head_static_baseline",
     "verify_patch",
 ]
+
+
+@dataclass
+class LanguageRun:
+    outcomes: list[CheckOutcome] = field(default_factory=list)
+    gates: dict[str, str] = field(default_factory=dict)
+    gaps: list[str] = field(default_factory=list)
+    stopped_at_gate: int = 0
+
+
+def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
+    live = [o for o in outcomes if o.status != CHECK_NA]
+    return aggregate_verdict(live)[0] if live else PASS
+
+
+def _gate_line(outcomes: Sequence[CheckOutcome], started: float) -> str:
+    return (
+        f"{_gate_verdict(outcomes)} ({len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
+    )
+
+
+def _run_language_adapter(
+    adapter: LanguageAdapter,
+    snapshot: Snapshot,
+    contract: Contract,
+    run_id: str,
+    *,
+    max_gate: int,
+    all_gates: bool,
+    allow_protected_edits: bool,
+    env: Mapping[str, str] | None,
+) -> LanguageRun:
+    language = adapter.language_id
+    run = LanguageRun()
+    try:
+        probe = adapter.probe_toolchain(snapshot.repo_root, contract, env)
+        if not probe.ok:
+            run.outcomes.append(
+                probe_failure_outcome(namespaced_check_id(language, "toolchain"), 0, probe)
+            )
+            run.gates[f"{language}:gate0_static_integrity"] = f"INCONCLUSIVE ({probe.tool})"
+            return run
+
+        t0 = time.monotonic()
+        g0 = run_generic_gate0(
+            adapter,
+            snapshot,
+            contract,
+            run_id,
+            allow_protected_edits=allow_protected_edits,
+            env=env,
+        )
+        run.outcomes.extend(g0)
+        g0_verdict = _gate_verdict(g0)
+        run.gates[f"{language}:gate0_static_integrity"] = _gate_line(g0, t0)
+
+        if max_gate < 1 or (g0_verdict != PASS and not all_gates):
+            return run
+        run.stopped_at_gate = 1
+        t1 = time.monotonic()
+        g1 = execute_generic_gate1(adapter, snapshot, contract, run_id, env=env)
+        run.outcomes.extend(g1.outcomes)
+        run.gaps.extend(g1.gaps)
+        g1_verdict = _gate_verdict(g1.outcomes)
+        run.gates[f"{language}:gate1_behavior_coverage"] = _gate_line(g1.outcomes, t1)
+
+        if max_gate < 2 or not ((g0_verdict == PASS and g1_verdict == PASS) or all_gates):
+            return run
+        run.stopped_at_gate = 2
+        t2 = time.monotonic()
+        g2 = run_generic_gate2(adapter, snapshot, contract, g1.coverage, run_id, env=env)
+        run.outcomes.append(g2)
+        run.gates[f"{language}:gate2_diff_mutation"] = _gate_line([g2], t2)
+    except Exception as exc:
+        run.outcomes.append(
+            fail_closed_outcome(
+                namespaced_check_id(language, "adapter"),
+                run.stopped_at_gate,
+                "adapter_exception",
+                f"{type(exc).__name__}: {exc}",
+            )
+        )
+    return run
+
+
+def _run_other_languages(
+    active: Sequence[LanguageId],
+    snapshot: Snapshot,
+    contract: Contract,
+    run_id: str,
+    *,
+    max_gate: int,
+    all_gates: bool,
+    allow_protected_edits: bool,
+    env: Mapping[str, str] | None,
+) -> LanguageRun:
+    combined = LanguageRun()
+    for language in active:
+        if language == "python":
+            continue
+        adapter = get_adapter(language)
+        if adapter is None:
+            if any(language_for_path(c.path) == language for c in snapshot.changes):
+                combined.outcomes.append(
+                    fail_closed_outcome(
+                        namespaced_check_id(language, "adapter"),
+                        0,
+                        "adapter_unregistered",
+                        f"no adapter is registered for language `{language}`",
+                    )
+                )
+                combined.gates[f"{language}:gate0_static_integrity"] = "INCONCLUSIVE (unregistered)"
+            continue
+        paths = language_paths(adapter, snapshot)
+        if not paths:
+            continue
+        scoped = narrow_snapshot(snapshot, paths)
+        run = _run_language_adapter(
+            adapter,
+            scoped,
+            contract,
+            run_id,
+            max_gate=max_gate,
+            all_gates=all_gates,
+            allow_protected_edits=allow_protected_edits,
+            env=env,
+        )
+        combined.outcomes.extend(run.outcomes)
+        combined.gates.update(run.gates)
+        combined.gaps.extend(run.gaps)
+        combined.stopped_at_gate = max(combined.stopped_at_gate, run.stopped_at_gate)
+    return combined
+
+
+def _python_scope(snapshot: Snapshot, active: Sequence[LanguageId]) -> tuple[Snapshot, bool]:
+    if tuple(active) == ("python",):
+        return snapshot, True
+    others = set(active) - {"python"}
+    kept = [c.path for c in snapshot.changes if language_for_path(c.path) not in others]
+    scoped = narrow_snapshot(snapshot, kept)
+    return scoped, "python" in active and bool(scoped.changes)
 
 
 def _error_verdict_with_optional_db(
@@ -253,25 +411,32 @@ def verify_patch(
             )
 
         exec_root = snapshot.repo_root
+        active_languages = resolve_active_languages(
+            contract.project.languages, exec_root, snapshot.changes
+        )
+        py_snapshot, run_python = _python_scope(snapshot, active_languages)
         with db:
-            g0 = run_gate0(
-                snapshot,
-                contract,
-                db,
-                run_id,
-                allow_protected_edits=allow_protected_edits,
-                all_gates=all_gates,
-                no_cache=no_cache,
-                env=exec_env,
-                repo_files=initial_repo_files,
-                run_head_static_baseline_fn=run_head_static_baseline,
-            )
-            gate0_verdict, _g0_reason = aggregate_verdict(g0.outcomes)
-            gates: dict[str, str] = {
-                "gate0_static_integrity": gate0_summary_line(
+            gates: dict[str, str] = {}
+            if run_python:
+                g0 = run_gate0(
+                    py_snapshot,
+                    contract,
+                    db,
+                    run_id,
+                    allow_protected_edits=allow_protected_edits,
+                    all_gates=all_gates,
+                    no_cache=no_cache,
+                    env=exec_env,
+                    repo_files=initial_repo_files,
+                    run_head_static_baseline_fn=run_head_static_baseline,
+                )
+                gate0_verdict, _g0_reason = aggregate_verdict(g0.outcomes)
+                gates["gate0_static_integrity"] = gate0_summary_line(
                     g0.outcomes, gate0_verdict, g0.elapsed_s
-                ),
-            }
+                )
+            else:
+                g0 = Gate0Result(outcomes=[])
+                gate0_verdict = PASS
             stopped_at_gate = 0
             all_outcomes: list[CheckOutcome] = list(g0.outcomes)
             pre_existing_objs: list[Finding] = []
@@ -286,7 +451,9 @@ def verify_patch(
 
             g1_verdict = PASS
             g2_verdict = PASS
-            should_run_gate1 = effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
+            should_run_gate1 = (
+                run_python and effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
+            )
             if should_run_gate1:
                 if shared_repo_files is None:
                     shared_repo_files = list_repo_files(exec_root)
@@ -296,7 +463,7 @@ def verify_patch(
                     )
                 stopped_at_gate = 1
                 g1_result = run_gate1(
-                    snapshot,
+                    py_snapshot,
                     contract,
                     db,
                     run_id,
@@ -308,7 +475,7 @@ def verify_patch(
                 g1_verdict, _g1_reason = aggregate_verdict(g1_result.outcomes)
                 if g1_verdict == PASS and contract.gate1.new_test_base_probe != "off":
                     run_gate1_base_probe(
-                        snapshot,
+                        py_snapshot,
                         contract,
                         db,
                         run_id,
@@ -325,8 +492,10 @@ def verify_patch(
                 raw_tokens_suppressed += g1_result.raw_tokens_est
 
             g2_result: Gate2Result | None = None
-            should_run_gate2 = effective_max_gate >= 2 and (
-                (gate0_verdict == PASS and g1_verdict == PASS) or all_gates
+            should_run_gate2 = (
+                run_python
+                and effective_max_gate >= 2
+                and ((gate0_verdict == PASS and g1_verdict == PASS) or all_gates)
             )
             if should_run_gate2:
                 if shared_repo_files is None:
@@ -336,7 +505,7 @@ def verify_patch(
                         exec_root, shared_repo_files, extra_sources=g0.deleted_py_sources
                     )
                 g2_result = run_gate2(
-                    snapshot,
+                    py_snapshot,
                     contract,
                     db,
                     run_id,
@@ -372,9 +541,31 @@ def verify_patch(
                     raw_bytes_suppressed += g2_result.raw_bytes_suppressed
                     raw_tokens_suppressed += g2_result.raw_tokens_est
 
+            lang_run = _run_other_languages(
+                active_languages,
+                snapshot,
+                contract,
+                run_id,
+                max_gate=effective_max_gate,
+                all_gates=all_gates,
+                allow_protected_edits=allow_protected_edits,
+                env=exec_env,
+            )
+            all_outcomes.extend(lang_run.outcomes)
+            gates.update(lang_run.gates)
+            gaps.extend(lang_run.gaps)
+            stopped_at_gate = max(stopped_at_gate, lang_run.stopped_at_gate)
+            lang_verdict = _gate_verdict(lang_run.outcomes)
+
             g3_result: Gate3Result | None = None
             should_run_gate3 = effective_max_gate >= GATE3 and (
-                (gate0_verdict == PASS and g1_verdict == PASS and g2_verdict == PASS) or all_gates
+                (
+                    gate0_verdict == PASS
+                    and g1_verdict == PASS
+                    and g2_verdict == PASS
+                    and lang_verdict == PASS
+                )
+                or all_gates
             )
             if should_run_gate3:
                 stopped_at_gate = GATE3

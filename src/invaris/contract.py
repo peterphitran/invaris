@@ -11,7 +11,13 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from invaris.languages.ids import (
+    AUTO_LANGUAGES,
+    DEFAULT_LANGUAGES,
+    SUPPORTED_LANGUAGES,
+)
 from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
 from invaris.paths import strip_dot_slash
 
@@ -68,6 +74,7 @@ class ProjectConfig:
     name: str
     ecosystem: str = "python"
     python_version: str = "3.12"
+    languages: tuple[str, ...] = DEFAULT_LANGUAGES
 
 
 @dataclass(frozen=True)
@@ -166,6 +173,7 @@ class Contract:
     gate1: Gate1Config = field(default_factory=Gate1Config)
     gate2: Gate2Config = field(default_factory=Gate2Config)
     gate3: Gate3Config = field(default_factory=Gate3Config)
+    language_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
@@ -193,6 +201,11 @@ class Contract:
             f"name = {_q(self.project.name)}",
             f"ecosystem = {_q(self.project.ecosystem)}",
             f"python_version = {_q(self.project.python_version)}",
+            *(
+                [f"languages = {_arr(self.project.languages)}"]
+                if self.project.languages != DEFAULT_LANGUAGES
+                else []
+            ),
             "",
             "[budgets]",
             f"gate0_timeout_s = {_num(self.budgets.gate0_timeout_s)}",
@@ -267,6 +280,14 @@ class Contract:
             if g3.spec_sha256 is not None:
                 lines.append(f"spec_sha256 = {_q(g3.spec_sha256)}")
             lines.append("")
+        for language, tools in self.language_tools.items():
+            if not tools:
+                continue
+            lines.append(f"[languages.{language}.tools]")
+            for key, value in tools.items():
+                rendered = _arr(value) if isinstance(value, list) else _q(value)
+                lines.append(f"{key} = {rendered}")
+            lines.append("")
         return "\n".join(lines)
 
 
@@ -297,6 +318,54 @@ def _opt_cmd(tbl: dict, key: str) -> tuple[str, ...] | None:
     if not isinstance(val, list) or not val or not all(isinstance(x, str) and x for x in val):
         raise ContractError(f"[tools].{key} must be a non-empty list of strings")
     return tuple(val)
+
+
+_TOOL_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _parse_languages(proj: dict) -> tuple[str, ...]:
+    raw = proj.get("languages")
+    if raw is None:
+        return DEFAULT_LANGUAGES
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) for x in raw):
+        raise ContractError("[project].languages must be a non-empty list of strings")
+    if len(set(raw)) != len(raw):
+        raise ContractError("[project].languages must not contain duplicates")
+    if AUTO_LANGUAGES in raw and len(raw) > 1:
+        raise ContractError('[project].languages = ["auto"] cannot be combined with other entries')
+    unknown = [x for x in raw if x != AUTO_LANGUAGES and x not in SUPPORTED_LANGUAGES]
+    if unknown:
+        supported = ", ".join(repr(x) for x in (*SUPPORTED_LANGUAGES, AUTO_LANGUAGES))
+        raise ContractError(f"unsupported [project].languages {unknown!r}; supported: {supported}")
+    return tuple(raw)
+
+
+def _parse_language_tools(raw: dict) -> dict[str, dict[str, Any]]:
+    languages = _req_dict(raw, "languages")
+    parsed: dict[str, dict[str, Any]] = {}
+    for language, body in languages.items():
+        if language not in SUPPORTED_LANGUAGES:
+            raise ContractError(f"unsupported language table [languages.{language}]")
+        if not isinstance(body, dict):
+            raise ContractError(f"[languages.{language}] must be a table")
+        extra = sorted(set(body) - {"tools"})
+        if extra:
+            raise ContractError(f"[languages.{language}] has unsupported key(s): {extra}")
+        tools_raw = _req_dict(body, "tools")
+        tools: dict[str, Any] = {}
+        for key, value in tools_raw.items():
+            where = f"[languages.{language}.tools].{key}"
+            if not _TOOL_KEY.fullmatch(key):
+                raise ContractError(f"{where} is not a valid tool name")
+            if isinstance(value, str) and value.strip():
+                tools[key] = value
+            elif isinstance(value, list) and value and all(isinstance(x, str) and x for x in value):
+                tools[key] = list(value)
+            else:
+                raise ContractError(f"{where} must be a non-empty string or list of strings")
+        if tools:
+            parsed[language] = tools
+    return parsed
 
 
 def _pos_float(tbl: dict, key: str, default: float) -> float:
@@ -390,6 +459,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     pyver = proj.get("python_version", "3.12")
     if not isinstance(pyver, str) or not pyver.strip():
         raise ContractError("[project].python_version must be a non-empty string")
+    languages = _parse_languages(proj)
 
     bud = _req_dict(raw, "budgets")
     budgets = BudgetsConfig(
@@ -467,7 +537,12 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     )
 
     return Contract(
-        project=ProjectConfig(name=name.strip(), ecosystem=ecosystem, python_version=pyver.strip()),
+        project=ProjectConfig(
+            name=name.strip(),
+            ecosystem=ecosystem,
+            python_version=pyver.strip(),
+            languages=languages,
+        ),
         budgets=budgets,
         integrity=integrity,
         tools=tools,
@@ -475,6 +550,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         gate1=gate1,
         gate2=gate2,
         gate3=gate3,
+        language_tools=_parse_language_tools(raw),
         source_path=source_path,
     )
 
