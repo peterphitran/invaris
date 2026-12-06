@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -104,8 +105,10 @@ def build_claude_code_command(
     executor_model: str,
     advisor_model: str | None,
     max_turns: int,
+    use_bare: bool | None = None,
 ) -> list[str]:
     tools = ",".join(CLAUDE_CODE_TOOLS)
+    bare = bool(os.environ.get("ANTHROPIC_API_KEY")) if use_bare is None else use_bare
     cmd = ["claude", "-p", prompt, "--model", executor_model]
     if advisor_model:
         cmd.extend(["--advisor", advisor_model])
@@ -113,7 +116,9 @@ def build_claude_code_command(
         [
             "--output-format",
             "json",
+            "--verbose",
             "--no-session-persistence",
+            "--bare" if bare else "--safe-mode",
             "--max-turns",
             str(max_turns),
             "--tools",
@@ -163,14 +168,138 @@ def _int(value: Any) -> int:
     return int(_num(value))
 
 
-def _select_result_object(payload: Any) -> dict[str, Any]:
+_MODEL_USAGE_TOKEN_KEYS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+)
+
+
+def _parse_claude_code_payload(
+    raw: str | dict[str, Any] | list[Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if isinstance(raw, str):
+        try:
+            payload: Any = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            lines = [line.strip() for line in raw.splitlines() if line.strip()]
+            if not lines:
+                raise ValueError(f"claude-code output is not JSON: {exc}") from exc
+            parsed_lines: list[Any] = []
+            for line in lines:
+                try:
+                    parsed_lines.append(json.loads(line))
+                except json.JSONDecodeError:
+                    raise ValueError(f"claude-code output is not JSON: {exc}") from exc
+            payload = parsed_lines
+    else:
+        payload = raw
+
     if isinstance(payload, dict):
-        return payload
+        return payload, [payload]
     if isinstance(payload, list):
-        results = [x for x in payload if isinstance(x, dict) and x.get("type") == "result"]
+        events = [x for x in payload if isinstance(x, dict)]
+        results = [x for x in events if x.get("type") == "result"]
         if results:
-            return results[-1]
+            return results[-1], events
     raise ValueError("claude-code output has no result object")
+
+
+def _canonical_model_key(raw_key: str, entry: dict[str, Any]) -> str:
+    canonical = entry.get("canonicalModel")
+    if isinstance(canonical, str) and canonical.strip():
+        return canonical.strip()
+    return re.sub(r"(\[[^\]]*\]|:[^:]+)$", "", raw_key).strip()
+
+
+def _aggregate_model_usage(raw_model_usage: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for raw_key, entry in raw_model_usage.items():
+        if not isinstance(entry, dict):
+            continue
+        canon = _canonical_model_key(str(raw_key), entry)
+        bucket = grouped.setdefault(
+            canon,
+            {
+                "uncached_input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "has_tokens": False,
+            },
+        )
+        bucket["uncached_input_tokens"] += _int(entry.get("inputTokens"))
+        bucket["cache_read_tokens"] += _int(entry.get("cacheReadInputTokens"))
+        bucket["cache_write_tokens"] += _int(entry.get("cacheCreationInputTokens"))
+        bucket["output_tokens"] += _int(entry.get("outputTokens"))
+        bucket["cost_usd"] += _num(entry.get("costUSD"))
+        bucket["has_tokens"] = bucket["has_tokens"] or any(
+            k in entry for k in _MODEL_USAGE_TOKEN_KEYS
+        )
+    for bucket in grouped.values():
+        bucket["input_tokens"] = (
+            bucket["uncached_input_tokens"]
+            + bucket["cache_read_tokens"]
+            + bucket["cache_write_tokens"]
+        )
+        bucket["cost_usd"] = round(bucket["cost_usd"], 6)
+    return grouped
+
+
+def _extract_event_stats(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    has_assistant = False
+    advisor_calls = 0
+    seen_advisor_ids: set[str] = set()
+    final_phase_calls = 0
+    seen_tool_ids: set[str] = set()
+    inferred_executor_model: str | None = None
+
+    for ev in events:
+        etype = ev.get("type")
+        if etype == "system" and ev.get("subtype") == "init":
+            model = ev.get("model")
+            if isinstance(model, str) and model:
+                inferred_executor_model = model
+        elif etype == "assistant":
+            has_assistant = True
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            model = msg.get("model")
+            if inferred_executor_model is None and isinstance(model, str) and model:
+                inferred_executor_model = model
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                bname = block.get("name")
+                bid = block.get("id")
+                if btype == "server_tool_use" and bname == "advisor":
+                    if isinstance(bid, str) and bid:
+                        if bid in seen_advisor_ids:
+                            continue
+                        seen_advisor_ids.add(bid)
+                    advisor_calls += 1
+                elif btype == "tool_use" and bname == "Bash":
+                    if isinstance(bid, str) and bid:
+                        if bid in seen_tool_ids:
+                            continue
+                        seen_tool_ids.add(bid)
+                    inp = block.get("input")
+                    cmd = str(inp.get("command") or "") if isinstance(inp, dict) else ""
+                    final_phase_calls += int(_is_final_verify(cmd))
+
+    return {
+        "has_assistant": has_assistant,
+        "advisor_calls": advisor_calls,
+        "final_phase_calls": final_phase_calls,
+        "inferred_executor_model": inferred_executor_model,
+    }
 
 
 def _advisor_iterations(usage: dict[str, Any]) -> list[dict[str, Any]]:
@@ -181,28 +310,24 @@ def _advisor_iterations(usage: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _model_matches(key: str, models: set[str]) -> bool:
-    return any(m == key or m in key for m in models)
+    k = key.lower()
+    for model in models:
+        m = model.lower()
+        if not m:
+            continue
+        if m == k or (len(m) >= 3 and len(k) >= 3 and (m in k or k in m)):
+            return True
+    return False
 
 
 def _advisor_usd(
     iterations: list[dict[str, Any]],
-    model_usage: dict[str, Any],
-    advisor_models: set[str],
-    executor_model: str | None,
+    advisor_entries: list[dict[str, Any]],
 ) -> tuple[float, str]:
     if iterations and all(isinstance(it.get("cost_usd"), (int, float)) for it in iterations):
         return round(sum(_num(it["cost_usd"]) for it in iterations), 6), "iterations"
-    separable = bool(advisor_models) and (
-        executor_model is None or not _model_matches(executor_model, advisor_models)
-    )
-    if separable and model_usage:
-        hits = [
-            _num(v.get("costUSD"))
-            for k, v in model_usage.items()
-            if _model_matches(k, advisor_models) and isinstance(v, dict)
-        ]
-        if hits:
-            return round(sum(hits), 6), "model_usage"
+    if advisor_entries:
+        return round(sum(_num(v.get("cost_usd")) for v in advisor_entries), 6), "model_usage"
     return 0.0, "none"
 
 
@@ -212,20 +337,51 @@ def parse_claude_code_result(
     executor_model: str | None = None,
     advisor_model: str | None = None,
 ) -> dict[str, Any]:
-    try:
-        payload = json.loads(raw) if isinstance(raw, str) else raw
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"claude-code output is not JSON: {exc}") from exc
-    obj = _select_result_object(payload)
+    obj, events = _parse_claude_code_payload(raw)
+    event_stats = _extract_event_stats(events)
 
     usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
-    model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else {}
+    raw_model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else {}
+    agg_model_usage = _aggregate_model_usage(raw_model_usage)
     iterations = _advisor_iterations(usage)
 
+    effective_executor = executor_model or event_stats["inferred_executor_model"]
+    advisor_calls = (
+        event_stats["advisor_calls"] if event_stats["has_assistant"] else len(iterations)
+    )
+
     advisor_models = {str(it["model"]) for it in iterations if it.get("model")}
-    if advisor_model and (iterations or advisor_model in model_usage):
-        advisor_models.add(advisor_model)
-    advisor_usd, usd_source = _advisor_usd(iterations, model_usage, advisor_models, executor_model)
+    if advisor_model:
+        matched = {k for k in agg_model_usage if _model_matches(k, {advisor_model})}
+        if matched:
+            advisor_models.update(matched)
+        elif advisor_calls > 0:
+            advisor_models.add(advisor_model)
+    elif advisor_calls > 0 and effective_executor and not advisor_models:
+        advisor_models.update(
+            k for k in agg_model_usage if not _model_matches(k, {effective_executor})
+        )
+
+    separable = bool(advisor_models) and (
+        effective_executor is None or not _model_matches(effective_executor, advisor_models)
+    )
+    advisor_entries = (
+        [v for k, v in agg_model_usage.items() if _model_matches(k, advisor_models)]
+        if separable
+        else []
+    )
+    advisor_usd, usd_source = _advisor_usd(iterations, advisor_entries)
+
+    if advisor_entries and any(v["has_tokens"] for v in advisor_entries):
+        adv_uncached = sum(_int(v["uncached_input_tokens"]) for v in advisor_entries)
+        adv_cache_read = sum(_int(v["cache_read_tokens"]) for v in advisor_entries)
+        adv_cache_write = sum(_int(v["cache_write_tokens"]) for v in advisor_entries)
+        adv_output = sum(_int(v["output_tokens"]) for v in advisor_entries)
+    else:
+        adv_uncached = sum(_int(it.get("input_tokens")) for it in iterations)
+        adv_cache_read = sum(_int(it.get("cache_read_input_tokens")) for it in iterations)
+        adv_cache_write = sum(_int(it.get("cache_creation_input_tokens")) for it in iterations)
+        adv_output = sum(_int(it.get("output_tokens")) for it in iterations)
 
     uncached = _int(usage.get("input_tokens"))
     cache_read = _int(usage.get("cache_read_input_tokens"))
@@ -236,12 +392,13 @@ def parse_claude_code_result(
     if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool):
         billed = round(float(total_cost), 6)
     else:
-        billed = round(sum(_num(v.get("costUSD")) for v in model_usage.values()), 6)
+        billed = round(sum(_num(v.get("cost_usd")) for v in agg_model_usage.values()), 6)
     executor_usd = round(max(0.0, billed - advisor_usd), 6)
 
     subtype = str(obj.get("subtype") or "")
     hit_turn_cap = subtype == "error_max_turns"
-    return {
+    denials = obj.get("permission_denials")
+    result: dict[str, Any] = {
         "backend": "claude-code",
         "session_id": str(obj.get("session_id") or ""),
         "is_error": bool(obj.get("is_error")),
@@ -250,6 +407,7 @@ def parse_claude_code_result(
         "wall_clock_s": round(_num(obj.get("duration_ms")) / 1000.0, 2),
         "hit_turn_cap": hit_turn_cap,
         "budget_starved": hit_turn_cap,
+        "permission_denials": len(denials) if isinstance(denials, list) else 0,
         "input_tokens": uncached + cache_read + cache_write,
         "uncached_input_tokens": uncached,
         "cache_read_tokens": cache_read,
@@ -258,16 +416,33 @@ def parse_claude_code_result(
         "executor_usd": executor_usd,
         "billed_usd": billed,
         "advisor": {
-            "calls": len(iterations),
-            "uncached_input_tokens": sum(_int(it.get("input_tokens")) for it in iterations),
-            "output_tokens": sum(_int(it.get("output_tokens")) for it in iterations),
+            "calls": advisor_calls,
+            "input_tokens": adv_uncached + adv_cache_read + adv_cache_write,
+            "uncached_input_tokens": adv_uncached,
+            "cache_read_tokens": adv_cache_read,
+            "cache_write_tokens": adv_cache_write,
+            "output_tokens": adv_output,
             "usd": advisor_usd,
             "usd_share": round(advisor_usd / billed, 4) if billed > 0 else 0.0,
             "usd_source": usd_source,
             "models": sorted(advisor_models),
         },
+        "model_usage": {
+            k: {
+                "input_tokens": v["input_tokens"],
+                "uncached_input_tokens": v["uncached_input_tokens"],
+                "cache_read_tokens": v["cache_read_tokens"],
+                "cache_write_tokens": v["cache_write_tokens"],
+                "output_tokens": v["output_tokens"],
+                "cost_usd": v["cost_usd"],
+            }
+            for k, v in sorted(agg_model_usage.items())
+        },
         "result_text": str(obj.get("result") or ""),
     }
+    if event_stats["has_assistant"]:
+        result["final_phase_calls"] = event_stats["final_phase_calls"]
+    return result
 
 
 def _is_final_verify(cmd: str) -> bool:
@@ -358,9 +533,22 @@ def _advisor_totals(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     blocks = [r.get("advisor") or {} for r in recs]
     usd = round(sum(_num(b.get("usd")) for b in blocks), 5)
     billed = round(sum(_num(r.get("billed_usd")) for r in recs), 5)
+    uncached = sum(_int(b.get("uncached_input_tokens")) for b in blocks)
+    cache_read = sum(_int(b.get("cache_read_tokens")) for b in blocks)
+    cache_write = sum(_int(b.get("cache_write_tokens")) for b in blocks)
     return {
         "calls": sum(_int(b.get("calls")) for b in blocks),
-        "uncached_input_tokens": sum(_int(b.get("uncached_input_tokens")) for b in blocks),
+        "input_tokens": sum(
+            _int(b["input_tokens"])
+            if "input_tokens" in b
+            else _int(b.get("uncached_input_tokens"))
+            + _int(b.get("cache_read_tokens"))
+            + _int(b.get("cache_write_tokens"))
+            for b in blocks
+        ),
+        "uncached_input_tokens": uncached,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
         "output_tokens": sum(_int(b.get("output_tokens")) for b in blocks),
         "usd": usd,
         "usd_share_pct": round(usd / billed * 100.0, 2) if billed > 0 else 0.0,
@@ -634,6 +822,8 @@ def run_claude_code(
     transcripts = m5.STATE_DIR / "transcripts"
     transcripts.mkdir(parents=True, exist_ok=True)
     (transcripts / f"{ws.name}.json").write_text(res.stdout, encoding="utf-8")
+    if res.stderr:
+        (transcripts / f"{ws.name}.stderr.txt").write_text(res.stderr, encoding="utf-8")
     try:
         parsed = parse_claude_code_result(
             res.stdout, executor_model=args.model, advisor_model=advisor_model
@@ -642,6 +832,7 @@ def run_claude_code(
         return {
             "backend": "claude-code",
             "error": str(exc),
+            "stderr": res.stderr[:500] if res.stderr else "",
             "returncode": res.returncode,
             "wall_clock_s": round(time.monotonic() - started, 2),
         }
@@ -805,9 +996,17 @@ def build_plan(args: argparse.Namespace, version: dict[str, Any]) -> dict[str, A
     }
 
 
-def run_arm(arm: str, args: argparse.Namespace, version: dict[str, Any], n_arms: int) -> list[dict]:
+def run_arm(
+    arm: str,
+    args: argparse.Namespace,
+    version: dict[str, Any],
+    n_arms: int,
+    *,
+    prior_spent_usd: float | None = None,
+) -> list[dict]:
     state_dir = resolve_state_dir(args.state_dir, arm, args.track, args.model, n_arms)
     work_root = WORK_BASE / state_dir.name
+    base_prior = args.prior_spent_usd if prior_spent_usd is None else prior_spent_usd
     records: list[dict[str, Any]] = []
     with m5_paths(state_dir, work_root):
         state = load_state(state_dir)
@@ -824,7 +1023,7 @@ def run_arm(arm: str, args: argparse.Namespace, version: dict[str, Any], n_arms:
         }
         save_state(state_dir, state)
         for task_id in select_tasks(args):
-            cumulative = round(args.prior_spent_usd + spent_usd(state), 5)
+            cumulative = round(base_prior + spent_usd(state), 5)
             if cumulative >= args.circuit_breaker_usd:
                 print(f"[m6] circuit breaker tripped at ${cumulative:.4f}", file=sys.stderr)
                 break
@@ -856,8 +1055,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0
     arms = selected_arms(args)
     records: list[dict[str, Any]] = []
+    prior_spent = args.prior_spent_usd
     for arm in arms:
-        records.extend(run_arm(arm, args, version, len(arms)))
+        arm_records = run_arm(arm, args, version, len(arms), prior_spent_usd=prior_spent)
+        records.extend(arm_records)
+        prior_spent = round(prior_spent + sum(_num(r.get("billed_usd")) for r in arm_records), 5)
     print(json.dumps(compute_m6_scorecard(records, version=version), indent=2))
     return 0
 

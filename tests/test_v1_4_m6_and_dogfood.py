@@ -875,3 +875,293 @@ def test_m6_reads_gate2_killed_survived_from_artifacts_and_aggregates_scorecard(
     assert fallback_g2["source"] == "evidence_db"
     assert fallback_g2["run_id"] == "run_g2_pass"
     assert fallback_g2["survived"] == 0
+
+
+def test_m6_claude_code_command_isolation_flags_follow_api_key(
+    m6: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    oauth_cmd = m6.build_claude_code_command(
+        "task", executor_model="claude-haiku-5-5", advisor_model="claude-opus-5-5", max_turns=20
+    )
+    assert "--verbose" in oauth_cmd
+    assert "--safe-mode" in oauth_cmd
+    assert "--bare" not in oauth_cmd
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    api_cmd = m6.build_claude_code_command(
+        "task", executor_model="claude-haiku-5-5", advisor_model=None, max_turns=20
+    )
+    assert "--verbose" in api_cmd
+    assert "--bare" in api_cmd
+    assert "--safe-mode" not in api_cmd
+
+
+def _claude_2_1_337_verbose_events() -> list[dict]:
+    return [
+        {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "00000000-1111-2222-3333-444444444444",
+            "model": "claude-haiku-5-5",
+            "permissionMode": "default",
+            "claude_code_version": "2.1.337",
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-haiku-5-5",
+                "id": "msg_turn1",
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_adv_1",
+                        "name": "advisor",
+                        "input": {},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-haiku-5-5",
+                "id": "msg_turn1",
+                "content": [
+                    {
+                        "type": "advisor_tool_result",
+                        "tool_use_id": "srvtoolu_adv_1",
+                        "content": {"type": "advisor_redacted_result", "encrypted_content": "xxx"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-haiku-5-5",
+                "id": "msg_turn1",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bash_1",
+                        "name": "Bash",
+                        "input": {"command": ".venv/bin/invaris verify --phase iterate --json"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-haiku-5-5",
+                "id": "msg_turn2",
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_adv_2",
+                        "name": "advisor",
+                        "input": {},
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bash_2",
+                        "name": "Bash",
+                        "input": {"command": ".venv/bin/invaris verify --phase final --json"},
+                    },
+                ],
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 12450,
+            "num_turns": 3,
+            "result": "Done.",
+            "session_id": "00000000-1111-2222-3333-444444444444",
+            "total_cost_usd": 0.123456,
+            "permission_denials": [],
+            "usage": {
+                "input_tokens": 12,
+                "cache_creation_input_tokens": 4200,
+                "cache_read_input_tokens": 28000,
+                "output_tokens": 350,
+                "iterations": [
+                    {
+                        "type": "message",
+                        "input_tokens": 4,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 9000,
+                        "cache_creation_input_tokens": 200,
+                    }
+                ],
+            },
+            "modelUsage": {
+                "claude-haiku-5-5": {
+                    "inputTokens": 12,
+                    "outputTokens": 350,
+                    "cacheReadInputTokens": 28000,
+                    "cacheCreationInputTokens": 4200,
+                    "costUSD": 0.003456,
+                    "canonicalModel": "claude-haiku-5-5",
+                    "provider": "firstParty",
+                    "costBasis": "list",
+                },
+                "claude-opus-5-5": {
+                    "inputTokens": 11000,
+                    "outputTokens": 400,
+                    "cacheReadInputTokens": 5000,
+                    "cacheCreationInputTokens": 1000,
+                    "costUSD": 0.07,
+                    "canonicalModel": "claude-opus-5-5",
+                    "provider": "firstParty",
+                    "costBasis": "list",
+                },
+                "claude-opus-5-5[1m]": {
+                    "inputTokens": 9000,
+                    "outputTokens": 250,
+                    "cacheReadInputTokens": 3000,
+                    "cacheCreationInputTokens": 500,
+                    "costUSD": 0.05,
+                    "canonicalModel": "claude-opus-5-5",
+                    "provider": "firstParty",
+                    "costBasis": "list",
+                },
+            },
+        },
+    ]
+
+
+def test_parse_claude_code_2_1_337_multiturn_verbose_and_ndjson(m6: ModuleType) -> None:
+    events = _claude_2_1_337_verbose_events()
+    for raw in (
+        json.dumps(events),
+        "\n".join(json.dumps(ev) for ev in events),
+    ):
+        rec = m6.parse_claude_code_result(raw, executor_model="haiku", advisor_model="opus")
+        assert rec["turns"] == 3
+        assert rec["permission_denials"] == 0
+        assert rec["final_phase_calls"] == 1
+        assert rec["uncached_input_tokens"] == 12
+        assert rec["cache_read_tokens"] == 28000
+        assert rec["cache_write_tokens"] == 4200
+        assert rec["input_tokens"] == 32212
+        assert rec["output_tokens"] == 350
+        assert rec["billed_usd"] == pytest.approx(0.123456)
+        assert rec["executor_usd"] == pytest.approx(0.003456)
+
+        adv = rec["advisor"]
+        assert adv["calls"] == 2
+        assert adv["uncached_input_tokens"] == 20000
+        assert adv["cache_read_tokens"] == 8000
+        assert adv["cache_write_tokens"] == 1500
+        assert adv["input_tokens"] == 29500
+        assert adv["output_tokens"] == 650
+        assert adv["usd"] == pytest.approx(0.12)
+        assert adv["usd_source"] == "model_usage"
+        assert adv["models"] == ["claude-opus-5-5"]
+
+        assert sorted(rec["model_usage"]) == ["claude-haiku-5-5", "claude-opus-5-5"]
+        assert rec["model_usage"]["claude-opus-5-5"]["cost_usd"] == pytest.approx(0.12)
+
+    # Also resolves executor and advisor cleanly when model kwargs are omitted
+    inferred = m6.parse_claude_code_result(events)
+    assert inferred["advisor"]["calls"] == 2
+    assert inferred["advisor"]["usd"] == pytest.approx(0.12)
+    assert inferred["advisor"]["models"] == ["claude-opus-5-5"]
+
+
+def test_parse_claude_code_advisor_configured_but_unused(m6: ModuleType) -> None:
+    events = [
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "Done without advisor."}],
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 2100,
+            "num_turns": 1,
+            "result": "Done without advisor.",
+            "session_id": "55555555-6666-7777-8888-999999999999",
+            "total_cost_usd": 0.0015,
+            "permission_denials": [],
+            "usage": {
+                "input_tokens": 5,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 4000,
+                "output_tokens": 40,
+            },
+            "modelUsage": {
+                "claude-haiku-5-5:fast": {
+                    "inputTokens": 5,
+                    "outputTokens": 40,
+                    "cacheReadInputTokens": 4000,
+                    "cacheCreationInputTokens": 1000,
+                    "costUSD": 0.0015,
+                }
+            },
+        },
+    ]
+    rec = m6.parse_claude_code_result(
+        events, executor_model="claude-haiku-5-5", advisor_model="claude-opus-5-5"
+    )
+    assert rec["advisor"]["calls"] == 0
+    assert rec["advisor"]["usd"] == 0.0
+    assert rec["advisor"]["input_tokens"] == 0
+    assert rec["advisor"]["models"] == []
+    assert list(rec["model_usage"]) == ["claude-haiku-5-5"]
+
+
+def test_m6_cmd_run_propagates_circuit_breaker_across_arms(
+    m6: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[tuple[str, float]] = []
+
+    def fake_run_arm(
+        arm: str,
+        args: object,
+        version: dict,
+        n_arms: int,
+        *,
+        prior_spent_usd: float | None = None,
+    ) -> list[dict]:
+        calls.append((arm, float(prior_spent_usd or 0.0)))
+        if (prior_spent_usd or 0.0) >= 1.0:
+            return []
+        return [_record("m5_starlette_02", arm, usd=0.6)]
+
+    monkeypatch.setattr(m6, "run_arm", fake_run_arm)
+    args = m6.parse_args(
+        [
+            "run",
+            "--track",
+            "B",
+            "--arm",
+            "all",
+            "--backend",
+            "claude-code",
+            "--model",
+            "claude-haiku-5-5",
+            "--advisor-model",
+            "claude-opus-5-5",
+            "--tasks",
+            "m5_starlette_02",
+            "--circuit-breaker-usd",
+            "1.00",
+        ]
+    )
+    assert m6.cmd_run(args) == 0
+    assert calls == [
+        ("baseline", 0.0),
+        ("invaris", 0.6),
+        ("advisor", 1.2),
+        ("combined", 1.2),
+    ]
+    out = json.loads(capsys.readouterr().out)
+    assert out["run_count"] == 2
