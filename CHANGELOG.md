@@ -9,6 +9,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- **Opt-in Gate 3: implementation-blind spec verification** (`invaris verify --phase spec` or `--max-gate 3`, MCP `phase: "spec"` or `max_gate: 3`).
+  - Off by default. Gates 0 to 2 and the default verdict are unchanged unless `[gate3] enabled = true`; requesting Gate 3 while disabled returns `INCONCLUSIVE` with a `gate3_disabled` finding, never a silent `PASS`.
+  - The spec (`.invaris/spec.toml`, requirement text plus declarative cases) is read from the `base_sha` git blob, so editing it in the working tree cannot weaken the check. `spec_sha256` pins a digest instead, for specs kept out of tree; a mismatch is `INCONCLUSIVE`.
+  - Cases run black-box in isolated subprocesses and are judged from a `BlindEnvelope` that carries only the requirement, a signature-only interface manifest, the cases, and capped, traceback-scrubbed observations. A leak guard raises `BlindnessViolationError` (`INCONCLUSIVE`) if any changed production line of 24 or more characters would reach the verifier.
+  - Two stdlib-only providers: `declarative` (deterministic expectations, no `eval`) and `command` (external verifier over JSON on stdin and stdout, empty temp working directory, `PATH`-only environment, optional `sandbox-exec` or `bwrap` isolation, `require_sandbox` to fail closed without one).
+  - `probe_base = true` re-runs the cases on `git archive` of `base_sha` and reports `spec_unverified` when no case separates base from candidate.
+  - New finding kinds: `spec_violation` (`FAIL`) and `spec_unverified` (`INCONCLUSIVE`).
 - **Arbitrary `--base <ref>` with merge-base pinning.**
   - `invaris verify --base <ref>` (alias of `--base-ref`), `verify_patch(base_ref=...)`, and the MCP `verify_patch` `base_ref` input now pin any non-`HEAD` ref to `git merge-base <ref> HEAD`. A multi-commit PR branch is verified from its fork point (committed branch changes plus uncommitted edits) and is not polluted by commits that landed on the base branch afterward.
   - When no merge-base exists (unrelated histories, truncated shallow history, or unborn `HEAD`), the ref's own commit is used. An unresolvable ref, or one starting with `-`, fails closed as `INCONCLUSIVE` with a `snapshot_error` finding.

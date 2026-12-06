@@ -37,6 +37,8 @@ FindingKind = Literal[
     "diff_coverage",
     "surviving_mutant",
     "tautological_new_tests",
+    "spec_violation",
+    "spec_unverified",
     "tool_error",
 ]
 KIND_TAUTOLOGICAL_NEW_TESTS: Literal["tautological_new_tests"] = "tautological_new_tests"

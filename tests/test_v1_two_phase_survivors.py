@@ -192,7 +192,7 @@ def test_mcp_verify_patch_phase_parameter_and_schema(tmp_path: Path) -> None:
     assert "phase='iterate'" in verify_tool["description"]
     assert "batched" in verify_tool["description"]
     phase_prop = verify_tool["inputSchema"]["properties"]["phase"]
-    assert phase_prop["enum"] == ["iterate", "final"]
+    assert phase_prop["enum"] == ["iterate", "final", "spec"]
     assert "next_step" in verify_tool["outputSchema"]["properties"]
 
     repo = _make_high_risk_repo(tmp_path, "mcp_two_phase")

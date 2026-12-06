@@ -1,4 +1,4 @@
-"""Fail-fast verification orchestrator across Gates 0, 1, and 2."""
+"""Fail-fast verification orchestrator across Gates 0, 1, 2, and the opt-in Gate 3."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_co
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
 from invaris.gate0 import gate0_summary_line, run_gate0
+from invaris.gate3 import Gate3Result, run_gate3
 from invaris.head_baseline import run_head_static_baseline
 from invaris.import_graph import build_import_graph
 from invaris.mutator import Gate2Result, run_gate2
@@ -44,6 +45,8 @@ from invaris.verdict_assembly import (
 from invaris.verdict_assembly import (
     select_inline_findings as _select_inline_findings,
 )
+
+GATE3 = 3
 
 __all__ = [
     "MAX_INLINE_FINDINGS",
@@ -222,6 +225,20 @@ def verify_patch(
                     elapsed_ms=int((time.monotonic() - t_start) * 1000),
                 )
 
+        if effective_max_gate >= GATE3 and not contract.gate3.enabled:
+            return _error_verdict_with_optional_db(
+                root,
+                run_id=run_id,
+                base_sha=snapshot.base_sha,
+                candidate_hash=snapshot.candidate_hash,
+                rule="gate3_disabled",
+                summary=(
+                    "Gate 3 was requested (max_gate=3 or --phase spec) but [gate3] enabled = false "
+                    "in .invaris/contract.toml; enable it and commit a spec before verifying"
+                ),
+                elapsed_ms=int((time.monotonic() - t_start) * 1000),
+            )
+
         try:
             db = EvidenceDB(root)
         except EvidenceDBError as exc:
@@ -268,6 +285,7 @@ def verify_patch(
             g1_result: Gate1Result | None = None
 
             g1_verdict = PASS
+            g2_verdict = PASS
             should_run_gate1 = effective_max_gate >= 1 and (gate0_verdict == PASS or all_gates)
             if should_run_gate1:
                 if shared_repo_files is None:
@@ -348,6 +366,25 @@ def verify_patch(
                     raw_bytes_suppressed += g2_result.raw_bytes_suppressed
                     raw_tokens_suppressed += g2_result.raw_tokens_est
 
+            g3_result: Gate3Result | None = None
+            should_run_gate3 = effective_max_gate >= GATE3 and (
+                (gate0_verdict == PASS and g1_verdict == PASS and g2_verdict == PASS) or all_gates
+            )
+            if should_run_gate3:
+                stopped_at_gate = GATE3
+                g3_result = run_gate3(snapshot, contract, run_id, env=exec_env)
+                g3_verdict, _g3_reason = aggregate_verdict(g3_result.outcomes)
+                gates["gate3_blind_spec"] = g3_result.summary_line(g3_verdict)
+                report_path, _report_bytes = db.write_artifact(
+                    run_id, "gate3.report.json", g3_result.report_json()
+                )
+                for outcome in g3_result.outcomes:
+                    outcome.artifact_path = report_path
+                all_outcomes.extend(g3_result.outcomes)
+                gaps.extend(g3_result.gaps)
+                raw_bytes_suppressed += g3_result.raw_bytes_suppressed
+                raw_tokens_suppressed += g3_result.raw_tokens_est
+
             if wt_dir is not None:
                 sanitize_finding_paths(
                     all_outcomes,
@@ -370,6 +407,7 @@ def verify_patch(
                 gaps=gaps,
                 g1_result=g1_result,
                 g2_result=g2_result,
+                g3_result=g3_result,
                 head_static_cache_hits=g0.head_static_cache_hits,
                 raw_bytes_suppressed=raw_bytes_suppressed,
                 raw_tokens_suppressed=raw_tokens_suppressed,

@@ -107,6 +107,23 @@ class Gate2Config:
     max_workers: int = 4
 
 
+VALID_GATE3_PROVIDERS = ("declarative", "command")
+DEFAULT_SPEC_PATH = ".invaris/spec.toml"
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class Gate3Config:
+    enabled: bool = False
+    spec_path: str = DEFAULT_SPEC_PATH
+    spec_sha256: str | None = None
+    provider: str = "declarative"
+    verifier_cmd: tuple[str, ...] = ()
+    probe_base: bool = False
+    require_sandbox: bool = False
+    timeout_s: int = 30
+
+
 @dataclass(frozen=True)
 class IntegrityConfig:
     protected_paths: tuple[str, ...] = (".invaris/**", "tach.toml", "pyproject.toml")
@@ -148,6 +165,7 @@ class Contract:
     risk_tiers: RiskTiersConfig = field(default_factory=RiskTiersConfig)
     gate1: Gate1Config = field(default_factory=Gate1Config)
     gate2: Gate2Config = field(default_factory=Gate2Config)
+    gate3: Gate3Config = field(default_factory=Gate3Config)
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
@@ -232,6 +250,23 @@ class Contract:
                 "",
             ]
         )
+        if self.gate3 != Gate3Config():
+            g3 = self.gate3
+            lines.extend(
+                [
+                    "[gate3]",
+                    f"enabled = {'true' if g3.enabled else 'false'}",
+                    f"spec_path = {_q(g3.spec_path)}",
+                    f"provider = {_q(g3.provider)}",
+                    f"verifier_cmd = {_arr(g3.verifier_cmd)}",
+                    f"probe_base = {'true' if g3.probe_base else 'false'}",
+                    f"require_sandbox = {'true' if g3.require_sandbox else 'false'}",
+                    f"timeout_s = {g3.timeout_s}",
+                ]
+            )
+            if g3.spec_sha256 is not None:
+                lines.append(f"spec_sha256 = {_q(g3.spec_sha256)}")
+            lines.append("")
         return "\n".join(lines)
 
 
@@ -311,6 +346,34 @@ def _choice(
     return val
 
 
+def _parse_gate3(tbl: dict) -> Gate3Config:
+    spec_path = tbl.get("spec_path", DEFAULT_SPEC_PATH)
+    if not isinstance(spec_path, str) or not spec_path.strip():
+        raise ContractError("[gate3].spec_path must be a non-empty string")
+    sha = tbl.get("spec_sha256")
+    if sha is not None and (not isinstance(sha, str) or not SHA256_HEX.fullmatch(sha)):
+        raise ContractError("[gate3].spec_sha256 must be 64 lowercase hex characters")
+    spec_parts = Path(spec_path).parts
+    if sha is None and (Path(spec_path).is_absolute() or ".." in spec_parts):
+        raise ContractError(
+            "[gate3].spec_path must be repo-relative without '..' unless spec_sha256 pins it"
+        )
+    provider = _choice(tbl, "provider", "declarative", VALID_GATE3_PROVIDERS, section="gate3")
+    verifier_cmd = _str_list(tbl, "verifier_cmd", ())
+    if provider == "command" and not verifier_cmd:
+        raise ContractError('[gate3].verifier_cmd is required when provider = "command"')
+    return Gate3Config(
+        enabled=_bool(tbl, "enabled", False, section="gate3"),
+        spec_path=spec_path.strip(),
+        spec_sha256=sha,
+        provider=provider,
+        verifier_cmd=verifier_cmd,
+        probe_base=_bool(tbl, "probe_base", False, section="gate3"),
+        require_sandbox=_bool(tbl, "require_sandbox", False, section="gate3"),
+        timeout_s=_pos_int(tbl, "timeout_s", 30, section="gate3"),
+    )
+
+
 def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     try:
         raw = tomllib.loads(text)
@@ -364,6 +427,8 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         max_workers=_pos_int(g2_raw, "max_workers", 4, section="gate2"),
     )
 
+    gate3 = _parse_gate3(_req_dict(raw, "gate3"))
+
     integ = _req_dict(raw, "integrity")
     integrity = IntegrityConfig(
         protected_paths=_str_list(
@@ -409,6 +474,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         risk_tiers=risk_tiers,
         gate1=gate1,
         gate2=gate2,
+        gate3=gate3,
         source_path=source_path,
     )
 

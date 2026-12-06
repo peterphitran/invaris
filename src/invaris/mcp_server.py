@@ -60,13 +60,15 @@ TOOLS: list[dict[str, Any]] = [
                 "intent": {"type": "string", "default": ""},
                 "phase": {
                     "type": "string",
-                    "enum": ["iterate", "final"],
+                    "enum": ["iterate", "final", "spec"],
                     "description": (
-                        "Two-phase shortcut: 'iterate' runs Gate 0+1 (max_gate=1) while editing; "
-                        "'final' runs Gate 0+1+2 (max_gate=2) once ready to finish."
+                        "Workflow shortcut: 'iterate' runs Gate 0+1 (max_gate=1) while editing; "
+                        "'final' runs Gate 0+1+2 (max_gate=2) once ready to finish; 'spec' adds "
+                        "the opt-in implementation-blind Gate 3 (max_gate=3, needs [gate3] "
+                        "enabled = true)."
                     ),
                 },
-                "max_gate": {"type": "integer", "enum": [0, 1, 2], "default": 2},
+                "max_gate": {"type": "integer", "enum": [0, 1, 2, 3], "default": 2},
                 "staged": {
                     "type": "boolean",
                     "default": False,

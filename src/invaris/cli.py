@@ -540,19 +540,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--phase",
-        choices=["iterate", "final"],
+        choices=["iterate", "final", "spec"],
         default=None,
         help=(
-            "two-phase workflow shortcut: iterate runs Gate 0+1 (max_gate=1) for fast edit loops; "
-            "final runs Gate 0+1+2 (max_gate=2) before finishing"
+            "workflow shortcut: iterate runs Gate 0+1 (max_gate=1) for fast edit loops; "
+            "final runs Gate 0+1+2 (max_gate=2) before finishing; spec adds the opt-in "
+            "implementation-blind Gate 3 (max_gate=3, requires [gate3] enabled = true)"
         ),
     )
     p.add_argument(
         "--max-gate",
         type=int,
-        choices=[0, 1, 2],
+        choices=[0, 1, 2, 3],
         default=None,
-        help="highest verification gate to run (default: 2 unless --phase is set)",
+        help=(
+            "highest verification gate to run (default: 2 unless --phase is set; "
+            "3 requires [gate3] enabled = true)"
+        ),
     )
     p.add_argument("--json", action="store_true", help="emit compact structured JSON verdict")
     p.add_argument("--no-cache", action="store_true", help="bypass SQLite edit-loop cache")

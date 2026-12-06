@@ -11,8 +11,10 @@ from invaris.contract import CONTRACT_REL_PATH
 from invaris.evidence.store import EvidenceDB
 from invaris.gate1.selection import Gate1Result
 from invaris.gate2.planning import Gate2Result
+from invaris.gate3 import Gate3Result
 from invaris.snapshot import Snapshot
 from invaris.verdict import (
+    FAIL,
     INCONCLUSIVE,
     PASS,
     CheckOutcome,
@@ -26,7 +28,9 @@ MAX_INLINE_SURVIVING_MUTANTS = 25
 PHASE_TO_MAX_GATE: dict[str, int] = {
     "iterate": 1,
     "final": 2,
+    "spec": 3,
 }
+VALID_MAX_GATES: tuple[int, ...] = (0, 1, 2, 3)
 VALID_PHASES: tuple[str, ...] = tuple(PHASE_TO_MAX_GATE)
 
 
@@ -39,8 +43,12 @@ def resolve_max_gate(max_gate: int | None = None, phase: str | None = None) -> i
         phase_gate = PHASE_TO_MAX_GATE[phase]
 
     if max_gate is not None:
-        if isinstance(max_gate, bool) or not isinstance(max_gate, int) or max_gate not in (0, 1, 2):
-            raise ValueError("`max_gate` must be 0, 1, or 2")
+        if (
+            isinstance(max_gate, bool)
+            or not isinstance(max_gate, int)
+            or max_gate not in VALID_MAX_GATES
+        ):
+            raise ValueError("`max_gate` must be 0, 1, 2, or 3")
         if phase_gate is not None and phase_gate != max_gate:
             raise ValueError(
                 f"conflicting `phase={phase!r}` (max_gate={phase_gate}) and `max_gate={max_gate}`"
@@ -189,6 +197,7 @@ def assemble_and_persist_verdict(
     gaps: list[str],
     g1_result: Gate1Result | None,
     g2_result: Gate2Result | None,
+    g3_result: Gate3Result | None = None,
     head_static_cache_hits: int,
     raw_bytes_suppressed: int,
     raw_tokens_suppressed: int,
@@ -247,7 +256,8 @@ def assemble_and_persist_verdict(
         elapsed_ms,
         sum(o.tool_elapsed_ms for o in gate0_outcomes)
         + (g1_result.tool_elapsed_ms if g1_result is not None else 0)
-        + (g2_result.tool_elapsed_ms if g2_result is not None else 0),
+        + (g2_result.tool_elapsed_ms if g2_result is not None else 0)
+        + (g3_result.tool_elapsed_ms if g3_result is not None else 0),
     )
     invaris_overhead_ms = max(0, elapsed_ms - tool_elapsed_ms)
 
@@ -280,6 +290,12 @@ def assemble_and_persist_verdict(
             "Gate 2 final mutation verification has not run yet. "
             "When code and tests are ready, run `invaris verify --phase final --json` "
             "(or `--max-gate 2`)."
+        )
+    elif verdict == FAIL and any(f.get("kind") == "spec_violation" for f in inline_findings):
+        payload["next_step"] = (
+            "Gate 3 spec case(s) failed against the pinned spec. Fix the production code to "
+            "satisfy the requirement, then re-run `invaris verify --phase spec --json` "
+            "(or `--max-gate 3`). Do not edit the spec."
         )
     elif verdict != PASS and any(f.get("kind") == "surviving_mutant" for f in inline_findings):
         payload["next_step"] = (

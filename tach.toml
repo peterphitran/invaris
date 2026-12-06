@@ -201,7 +201,7 @@ depends_on = [
 ]
 
 # ---------------------------------------------------------------------------
-# Layer 4: Gate 0, Gate 1, and Gate 2 internals and facades (no cross-gate leaks)
+# Layer 4: Gate 0, Gate 1, Gate 2, and Gate 3 internals and facades (no cross-gate leaks)
 # ---------------------------------------------------------------------------
 
 [[modules]]
@@ -409,6 +409,48 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.gate3"
+depends_on = ["invaris.gate3.runner"]
+
+[[modules]]
+path = "invaris.gate3.spec"
+depends_on = [
+    "invaris.contract",
+    "invaris.primitives",
+    "invaris.snapshot",
+]
+
+[[modules]]
+path = "invaris.gate3.envelope"
+depends_on = [
+    "invaris.contract",
+    "invaris.gate3.spec",
+    "invaris.primitives",
+    "invaris.snapshot",
+]
+
+[[modules]]
+path = "invaris.gate3.verifiers"
+depends_on = [
+    "invaris.gate3.envelope",
+    "invaris.gate3.spec",
+    "invaris.primitives",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.gate3.runner"
+depends_on = [
+    "invaris.contract",
+    "invaris.gate3.envelope",
+    "invaris.gate3.spec",
+    "invaris.gate3.verifiers",
+    "invaris.primitives",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.mutator"
 depends_on = [
     "invaris.adapters.base",
@@ -432,6 +474,7 @@ depends_on = [
     "invaris.evidence.store",
     "invaris.gate1.selection",
     "invaris.gate2.planning",
+    "invaris.gate3",
     "invaris.snapshot",
     "invaris.verdict",
 ]
@@ -445,6 +488,7 @@ depends_on = [
     "invaris.evidence.schema",
     "invaris.evidence.store",
     "invaris.gate0",
+    "invaris.gate3",
     "invaris.head_baseline",
     "invaris.import_graph",
     "invaris.mutator",
