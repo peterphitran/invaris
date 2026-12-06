@@ -101,3 +101,78 @@ jobs:
           ]
           print("Zero-dep wheel + MCP handshake OK:", lines[0]["result"]["serverInfo"])
           '
+
+  gate3-bwrap:
+    name: Gate 3 Linux bwrap
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Install Python 3.11 and dev environment
+        run: |
+          uv python install 3.11
+          uv venv --python 3.11 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Probe Linux bwrap and AppArmor userns state
+        run: |
+          echo "kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unavailable)"
+          .venv/bin/python -c '
+          import os
+          import sys
+          from invaris.gate3.verifiers import find_sandbox, probe_bwrap
+
+          sb = find_sandbox(os.environ.get("PATH"))
+          assert sb is not None and sb[0] == "bwrap", f"expected bwrap on PATH, got {sb!r}"
+          err = probe_bwrap(sb[1])
+          if err is None:
+              print("bwrap preflight OK (live userns + --unshare-net supported)")
+          else:
+              print("bwrap preflight blocked by host policy:", err)
+              lower = err.lower()
+              assert "apparmor" in lower or "userns" in lower or "rtm_newaddr" in lower, (
+                  f"unexpected non-AppArmor bwrap failure: {err}"
+              )
+          '
+
+      - name: Run Gate 3 Linux bwrap tests (no silent skips)
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/pytest -v -rs tests/test_v1_5_gate3_blind_spec.py -k "sandbox or bwrap"
+          .venv/bin/python -c '
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              [
+                  ".venv/bin/pytest",
+                  "-q",
+                  "tests/test_v1_5_gate3_blind_spec.py",
+                  "-k",
+                  "sandbox or bwrap",
+              ],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          sys.stdout.write(proc.stdout)
+          sys.stderr.write(proc.stderr)
+          assert proc.returncode == 0, f"pytest failed with {proc.returncode}"
+          assert "skipped" not in proc.stdout.lower(), (
+              f"Gate 3 bwrap tests must not silently skip on Ubuntu: {proc.stdout}"
+          )
+          '

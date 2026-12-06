@@ -301,7 +301,11 @@ def _result(
     )
     gaps: list[str] = []
     if cfg.provider == "command" and evaluation is not None and isolation == ISOLATION_NONE:
-        gaps.append("gate3_isolation: command verifier ran without an OS sandbox")
+        warn = evaluation.candidate.isolation_warning
+        if warn:
+            gaps.append(f"gate3_isolation: {warn}; command verifier ran without an OS sandbox")
+        else:
+            gaps.append("gate3_isolation: command verifier ran without an OS sandbox")
     return Gate3Result(
         outcomes=[outcome],
         verdict=verdict,

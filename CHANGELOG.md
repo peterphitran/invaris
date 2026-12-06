@@ -5,7 +5,7 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.0] - 2026-12-05
+## [Unreleased]
 
 ### Added
 
@@ -16,6 +16,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Two stdlib-only providers: `declarative` (deterministic expectations, no `eval`) and `command` (external verifier over JSON on stdin and stdout, empty temp working directory, `PATH`-only environment, optional `sandbox-exec` or `bwrap` isolation, `require_sandbox` to fail closed without one).
   - `probe_base = true` re-runs the cases on `git archive` of `base_sha` and reports `spec_unverified` when no case separates base from candidate.
   - New finding kinds: `spec_violation` (`FAIL`) and `spec_unverified` (`INCONCLUSIVE`).
+
+## [1.4.0] - 2026-12-05
+
+### Added
+
 - **Arbitrary `--base <ref>` with merge-base pinning.**
   - `invaris verify --base <ref>` (alias of `--base-ref`), `verify_patch(base_ref=...)`, and the MCP `verify_patch` `base_ref` input now pin any non-`HEAD` ref to `git merge-base <ref> HEAD`. A multi-commit PR branch is verified from its fork point (committed branch changes plus uncommitted edits) and is not polluted by commits that landed on the base branch afterward.
   - When no merge-base exists (unrelated histories, truncated shallow history, or unborn `HEAD`), the ref's own commit is used. An unresolvable ref, or one starting with `-`, fails closed as `INCONCLUSIVE` with a `snapshot_error` finding.

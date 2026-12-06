@@ -39,6 +39,7 @@ class VerifierOutcome:
     isolation: str
     verdicts: tuple[CaseVerdict, ...] = ()
     failure: GateInconclusive | None = None
+    isolation_warning: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,10 +165,32 @@ def find_sandbox(path: str | None) -> tuple[str, str] | None:
     return (name, found) if found else None
 
 
+_BWRAP_DIRECT_MARKERS = (
+    "setting up uid map",
+    "creating new namespace failed",
+    "no permissions to create new namespace",
+    "unpriv_bwrap",
+    "apparmor",
+)
+_BWRAP_PERM_MARKERS = ("permission denied", "operation not permitted")
+BWRAP_PREFLIGHT_TIMEOUT_S = 5.0
+
+
+def _minimal_roots(protected_roots: Sequence[Path]) -> list[str]:
+    """Resolve and drop paths already covered by an ancestor root."""
+    resolved = sorted({p.resolve() for p in protected_roots}, key=lambda p: (len(p.parts), str(p)))
+    minimal: list[Path] = []
+    for path in resolved:
+        if any(path.is_relative_to(parent) for parent in minimal):
+            continue
+        minimal.append(path)
+    return [str(p) for p in minimal]
+
+
 def _sandbox_wrapper(
     kind: str, binary: str, work: Path, protected_roots: Sequence[Path]
 ) -> list[str]:
-    roots = sorted({str(p.resolve()) for p in protected_roots})
+    roots = _minimal_roots(protected_roots)
     work_real = str(work.resolve())
     if kind == "sandbox-exec":
         denies = "".join(f'(deny file-read* (subpath "{r}"))' for r in roots)
@@ -193,7 +216,88 @@ def _sandbox_wrapper(
         "--die-with-parent",
         "--chdir",
         work_real,
+        "--",
     ]
+
+
+def diagnose_bwrap_failure(stderr: str) -> str | None:
+    """Return an actionable diagnostic when `bwrap` stderr shows AppArmor/userns/netns denial."""
+    text = stderr.strip()
+    if not text:
+        return None
+    lower = text.lower()
+    excerpt = text.splitlines()[0].strip()[:70]
+    if "rtm_newaddr" in lower or ("loopback" in lower and "bwrap" in lower):
+        return (
+            f"bwrap --unshare-net loopback setup failed (RTM_NEWADDR blocked by AppArmor/userns: "
+            f"{excerpt}). Enable unpriv_bwrap AppArmor profile or set require_sandbox = false"
+        )
+    if any(m in lower for m in _BWRAP_DIRECT_MARKERS) or (
+        "bwrap" in lower and any(m in lower for m in _BWRAP_PERM_MARKERS)
+    ):
+        return (
+            f"bwrap blocked by Linux AppArmor/userns restrictions ({excerpt}). On Ubuntu "
+            "24.04/26.04 enable unpriv_bwrap AppArmor profile, allow userns, or set "
+            "require_sandbox = false"
+        )
+    return None
+
+
+def _probe_true_cmd(lookup_path: str | None) -> list[str]:
+    search = os.pathsep.join(p for p in (lookup_path, *MINIMAL_PATH) if p)
+    for name in ("true", "sh"):
+        found = shutil.which(name, path=search)
+        if found is not None:
+            return [found] if name == "true" else [found, "-c", ":"]
+    return ["/bin/true"]
+
+
+def probe_bwrap(
+    binary: str,
+    *,
+    work_dir: Path | None = None,
+    lookup_path: str | None = None,
+    timeout_s: float = BWRAP_PREFLIGHT_TIMEOUT_S,
+) -> str | None:
+    """Preflight-check `bwrap` with Gate 3's mount and `--unshare-net` flags.
+
+    Returns None when `bwrap` succeeds, or an actionable diagnostic string on failure.
+    """
+    if work_dir is None:
+        with tempfile.TemporaryDirectory(prefix="invaris-g3-bwrap-probe-") as scratch:
+            return probe_bwrap(
+                binary,
+                work_dir=Path(scratch),
+                lookup_path=lookup_path,
+                timeout_s=timeout_s,
+            )
+    wrap = _sandbox_wrapper("bwrap", binary, work_dir, ())
+    cmd = _probe_true_cmd(lookup_path)
+    env = {"PATH": os.pathsep.join(MINIMAL_PATH)}
+    res = run_bounded(
+        cmd,
+        cwd=work_dir,
+        env=env,
+        stdin_text="",
+        timeout_s=min(timeout_s, BWRAP_PREFLIGHT_TIMEOUT_S),
+        max_bytes=4096,
+        wrap=wrap,
+    )
+    if res.error:
+        return f"bwrap sandbox preflight failed to start: {res.error}"
+    if res.timed_out:
+        return "bwrap sandbox preflight timed out"
+    if res.returncode == 0:
+        return None
+    diag = diagnose_bwrap_failure(res.stderr)
+    if diag is not None:
+        return diag
+    excerpt = res.stderr.strip().splitlines()[0].strip()[:70] if res.stderr.strip() else ""
+    detail = f" ({excerpt})" if excerpt else ""
+    return (
+        f"bwrap sandbox preflight exited with {res.returncode}{detail}; check Linux "
+        "AppArmor/userns configuration or set require_sandbox = false"
+    )
 
 
 class CommandVerifier:
@@ -232,13 +336,32 @@ class CommandVerifier:
                 GateInconclusive("verifier_missing", f"verifier binary not found: {self._argv[0]}"),
             )
         isolation = sandbox[0] if sandbox is not None else ISOLATION_NONE
+        isolation_warning = ""
         with tempfile.TemporaryDirectory(prefix="invaris-g3-verifier-") as work:
             work_dir = Path(work)
-            wrap = (
-                _sandbox_wrapper(sandbox[0], sandbox[1], work_dir, self._protected_roots)
-                if sandbox is not None
-                else []
-            )
+            wrap: list[str] = []
+            if sandbox is not None:
+                if sandbox[0] == "bwrap":
+                    bwrap_err = probe_bwrap(
+                        sandbox[1],
+                        work_dir=work_dir,
+                        lookup_path=self._lookup_path,
+                        timeout_s=timeout_s,
+                    )
+                    if bwrap_err is not None:
+                        if self._require_sandbox:
+                            return self._failed(
+                                ISOLATION_NONE,
+                                GateInconclusive("sandbox_unavailable", bwrap_err),
+                            )
+                        isolation = ISOLATION_NONE
+                        isolation_warning = bwrap_err
+                    else:
+                        wrap = _sandbox_wrapper(
+                            sandbox[0], sandbox[1], work_dir, self._protected_roots
+                        )
+                else:
+                    wrap = _sandbox_wrapper(sandbox[0], sandbox[1], work_dir, self._protected_roots)
             env = {"PATH": os.pathsep.join([str(Path(exe).parent), *MINIMAL_PATH])}
             res = run_bounded(
                 [exe, *self._argv[1:]],
@@ -257,6 +380,12 @@ class CommandVerifier:
                 GateInconclusive("verifier_timeout", f"verifier exceeded {timeout_s:g}s"),
             )
         if res.returncode != 0:
+            if isolation == "bwrap":
+                bwrap_diag = diagnose_bwrap_failure(res.stderr)
+                if bwrap_diag is not None:
+                    return self._failed(
+                        isolation, GateInconclusive("sandbox_unavailable", bwrap_diag)
+                    )
             return self._failed(
                 isolation,
                 GateInconclusive("verifier_crashed", f"verifier exited with {res.returncode}"),
@@ -265,7 +394,7 @@ class CommandVerifier:
             verdicts = parse_verifier_output(res.stdout)
         except GateInconclusive as exc:
             return self._failed(isolation, exc)
-        return VerifierOutcome(self.name, isolation, verdicts)
+        return VerifierOutcome(self.name, isolation, verdicts, isolation_warning=isolation_warning)
 
     def _failed(self, isolation: str, failure: GateInconclusive) -> VerifierOutcome:
         return VerifierOutcome(self.name, isolation, failure=failure)

@@ -37,8 +37,11 @@ from invaris.gate3.verifiers import (
     CaseStatus,
     CaseVerdict,
     VerifierOutcome,
+    _sandbox_wrapper,
     aggregate_gate3,
+    diagnose_bwrap_failure,
     find_sandbox,
+    probe_bwrap,
 )
 from invaris.mcp_server import TOOLS
 from invaris.primitives import GateInconclusive
@@ -641,10 +644,138 @@ def test_require_sandbox_without_a_sandbox_binary_is_inconclusive(tmp_path: Path
 def test_os_sandbox_blocks_the_command_verifier_from_reading_the_repo(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path / "work")
     _write_candidate(repo, PRICING_FIXED, TESTS_FIXED)
+    sandbox = find_sandbox(os.environ.get("PATH"))
+    assert sandbox is not None
+    bwrap_blocked = sandbox[0] == "bwrap" and probe_bwrap(sandbox[1]) is not None
     result = _gate3(repo, **_command_overrides(tmp_path, repo, "probe-repo", require_sandbox=True))
+    if bwrap_blocked:
+        assert result.verdict == INCONCLUSIVE, result.report
+        assert _finding_kinds(result) == [("spec_unverified", "sandbox_unavailable")]
+        summary = str(result.report.get("summary", "")).lower()
+        assert "apparmor" in summary or "userns" in summary or "rtm_newaddr" in summary
+        relaxed = _gate3(
+            repo, **_command_overrides(tmp_path, repo, "probe-repo", require_sandbox=False)
+        )
+        assert relaxed.verdict == PASS, relaxed.report
+        assert relaxed.isolation == "none"
+        assert any("bwrap" in g for g in relaxed.gaps)
+        return
     assert result.verdict == PASS, result.report
     assert result.isolation in {"sandbox-exec", "bwrap"}
     assert {c["detail"] for c in _cases(result)} == {"repo_readable=False"}
+
+
+def test_bwrap_wrapper_flags_keep_unshare_net_and_deduplicate_nested_roots(tmp_path: Path) -> None:
+    git_root = tmp_path / "repo"
+    sub_pkg = git_root / "packages" / "sub"
+    work = tmp_path / "work"
+    sub_pkg.mkdir(parents=True)
+    work.mkdir()
+
+    argv = _sandbox_wrapper("bwrap", "/usr/bin/bwrap", work, (sub_pkg, git_root))
+    assert argv[0] == "/usr/bin/bwrap"
+    assert "--ro-bind" in argv
+    assert "--dev" in argv
+    assert "--unshare-net" in argv
+    assert "--die-with-parent" in argv
+    assert argv[-1] == "--"
+    tmpfs_targets = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--tmpfs"]
+    assert tmpfs_targets == [str(git_root.resolve())]
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected_tokens"),
+    [
+        (
+            "bwrap: setting up uid map: Permission denied\n",
+            ("apparmor", "userns", "unpriv_bwrap"),
+        ),
+        (
+            "bwrap: Creating new namespace failed: Permission denied\n",
+            ("apparmor", "userns", "unpriv_bwrap"),
+        ),
+        (
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n",
+            ("rtm_newaddr", "apparmor", "userns", "unshare-net"),
+        ),
+        (
+            "apparmor denied unpriv_bwrap userns creation\n",
+            ("apparmor", "userns", "unpriv_bwrap"),
+        ),
+    ],
+)
+def test_diagnose_bwrap_failure_identifies_apparmor_userns_and_loopback(
+    stderr: str, expected_tokens: tuple[str, ...]
+) -> None:
+    diag = diagnose_bwrap_failure(stderr)
+    assert diag is not None
+    lower = diag.lower()
+    for tok in expected_tokens:
+        assert tok in lower
+    assert len(diag) <= 240
+
+
+def test_diagnose_bwrap_failure_ignores_unrelated_verifier_errors() -> None:
+    assert diagnose_bwrap_failure("") is None
+    assert diagnose_bwrap_failure("ValueError: verifier script bug\n") is None
+    assert (
+        diagnose_bwrap_failure("PermissionError: [Errno 13] Permission denied: '/etc/shadow'")
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("bwrap_stderr", "expected_token"),
+    [
+        ("bwrap: setting up uid map: Permission denied", "apparmor"),
+        ("bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted", "rtm_newaddr"),
+    ],
+)
+def test_bwrap_apparmor_failure_surfaces_actionable_inconclusive_and_relaxed_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bwrap_stderr: str,
+    expected_token: str,
+) -> None:
+    repo = _make_repo(tmp_path / "work")
+    _write_candidate(repo, PRICING_FIXED, TESTS_FIXED)
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_bwrap = fake_bin / "bwrap"
+    fake_bwrap.write_text(
+        f"#!/bin/sh\necho {bwrap_stderr!r} >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake_bwrap.chmod(0o755)
+    monkeypatch.setattr(
+        "invaris.gate3.verifiers.find_sandbox", lambda _path: ("bwrap", str(fake_bwrap))
+    )
+
+    strict = _gate3(repo, **_command_overrides(tmp_path, repo, "check", require_sandbox=True))
+    assert strict.verdict == INCONCLUSIVE, strict.report
+    assert _finding_kinds(strict) == [("spec_unverified", "sandbox_unavailable")]
+    summary = str(strict.report.get("summary", "")).lower()
+    assert expected_token in summary
+    assert "apparmor" in summary and "userns" in summary
+
+    relaxed = _gate3(repo, **_command_overrides(tmp_path, repo, "check", require_sandbox=False))
+    assert relaxed.verdict == PASS, relaxed.report
+    assert relaxed.isolation == "none"
+    assert any(
+        g.startswith("gate3_isolation:") and expected_token in g.lower() for g in relaxed.gaps
+    )
+
+
+def test_ci_workflow_wires_bubblewrap_gate3_job() -> None:
+    ci_yml = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    ).read_text(encoding="utf-8")
+    assert "gate3-bwrap:" in ci_yml
+    assert "bubblewrap" in ci_yml
+    assert "probe_bwrap" in ci_yml
+    assert "tests/test_v1_5_gate3_blind_spec.py" in ci_yml
+    assert "skipped" in ci_yml
 
 
 def test_unexpected_exception_is_contained_as_inconclusive(
