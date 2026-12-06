@@ -279,6 +279,8 @@ Read the protocol in [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and the 
 
 Across a 66-run paired `v1.4.0` study on three budget-tier models (`fern-0.1`, `z-ai/glm-5.3-flash`, and `deepseek/deepseek-v4.1-flash`) over the same 11-task corpus, all 33 Invaris runs reached `--phase final` (`0%` Gate 2 starvation on both Flash models), while all 10 hidden-suite misses concentrated on `m5_attrs_01` (exact error-string wording) and `m5_starlette_02` (shared misunderstanding of host vs. port validation where code and tests agreed). Targeted `v1.5.0-rc` re-evaluations (`$0.65` total spend) validated the Wave 2 fixes directly: complementary `elif` pruning flipped `fern-0.1` on `m5_attrs_03` from Gate 2 `FAIL` to `PASS` (`25/25` killed, `-16.3%` turns, `-24.9%` cost, `-32.8%` wall time); sticky risk-ranked Gate 2 cut `glm-5.3-flash` turns by `15.4%` (`390` to `330`) and cost by `7.2%` with `11/11` artifact-backed mutant counts (`173` killed, `0` survived, `0/11` Gate 0 assertion-weakening false positives); and opt-in Gate 3 under macOS `sandbox-exec` caught all four `m5_starlette_02` shared-misunderstanding violations on the Gate 0-2 passing `glm-5.3-flash` patch while clearing the `deepseek-v4.1-flash` control `11/11` with `0` false positives. Read the full scorecard and caveats in [`docs/v1/m6-track-a-results.md`](docs/v1/m6-track-a-results.md).
 
+In the 44-run Milestone 6 Track B 2x2 study (`claude-haiku-5-5` executor + `claude-opus-5-5` advisor across the same 11 tasks at `v1.5.0`), `Haiku + Invaris` delivered `9/11` pass, `0` regressions, and `200/0` Gate 2 kills at `$0.244` (`11.8x` cheaper than `Haiku + Opus advisor` at `$2.881`, `6.5x` cheaper than unguarded `Sonnet 5.5` at `$1.595`), while combining Invaris with the advisor cut advisor calls by `53.8%` (`13` to `6`), total cost by `49.5%` (`$2.881` to `$1.456`, `0.913x` Sonnet), and tracked ignores from `+3` to `0`. Read the full 4-arm scorecard, forensics, and caveats in [`docs/v1/m6-track-b-results.md`](docs/v1/m6-track-b-results.md).
+
 ## Documentation
 
 Read these repository documents for architecture details, release history, and benchmark scripts:
@@ -287,7 +289,7 @@ Read these repository documents for architecture details, release history, and b
 - [Release changelog (`CHANGELOG.md`)](CHANGELOG.md)
 - [Milestone 4 protocol (`docs/v1/m4-protocol.md`)](docs/v1/m4-protocol.md), [initial results (`docs/v1/m4-results.md`)](docs/v1/m4-results.md), [M4.1 results (`docs/v1/m4-1-results.md`)](docs/v1/m4-1-results.md), and [driver (`experiments/v1_m4/run_m4.py`)](experiments/v1_m4/run_m4.py)
 - [Milestone 5 protocol (`docs/v1/m5-protocol.md`)](docs/v1/m5-protocol.md), [results (`docs/v1/m5-results.md`)](docs/v1/m5-results.md), and [driver (`experiments/v1_m5/run_m5.py`)](experiments/v1_m5/run_m5.py)
-- [Milestone 6 Track A and v1.5.0-rc results (`docs/v1/m6-track-a-results.md`)](docs/v1/m6-track-a-results.md) and [driver (`experiments/v1_m6/run_m6.py`)](experiments/v1_m6/run_m6.py)
+- [Milestone 6 Track A and v1.5.0-rc results (`docs/v1/m6-track-a-results.md`)](docs/v1/m6-track-a-results.md), [Track B advisor results (`docs/v1/m6-track-b-results.md`)](docs/v1/m6-track-b-results.md), and [driver (`experiments/v1_m6/run_m6.py`)](experiments/v1_m6/run_m6.py)
 
 ## License
 

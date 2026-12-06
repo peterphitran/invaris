@@ -133,6 +133,6 @@ Two exact operational observations are reported transparently:
 
 ---
 
-## 3. Next Evaluation (Track B)
+## 3. Track B Evaluation (Claude Code Advisor Benchmark)
 
-Milestone 6 Track B (a 2x2 paired benchmark evaluating Claude Code's `--advisor` pattern with and without Invaris across the same 11-task corpus) is queued next once the local `claude` CLI is authenticated.
+Milestone 6 Track B (a 4-arm 2x2 paired benchmark evaluating `claude-haiku-5-5` with and without Invaris and the `claude-opus-5-5` advisor across the same 11-task corpus, 44 runs at `v1.5.0` / `5d34810`) is complete. See [`docs/v1/m6-track-b-results.md`](m6-track-b-results.md) for the full scorecard, paired win/loss matrix, `m5_starlette_03` `f_01` and `m5_attrs_03` forensics, and Pareto frontier analysis.
