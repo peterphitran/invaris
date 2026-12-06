@@ -1,0 +1,231 @@
+"""Tool configuration, node_modules resolution, and runner command construction for TypeScript."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Final, Literal
+
+from invaris.contract import Contract, resolve_repo_tool
+from invaris.snapshot import list_repo_files
+
+RunnerKind = Literal["vitest", "jest"]
+LintKind = Literal["biome", "eslint"]
+
+RUNNER_KINDS: Final[tuple[RunnerKind, ...]] = ("vitest", "jest")
+LANGUAGE_KEY: Final = "typescript"
+DEFAULT_TYPECHECK: Final = ("tsc", "--noEmit", "--pretty", "false")
+BIOME_CONFIGS: Final = ("biome.json", "biome.jsonc")
+ESLINT_CONFIGS: Final = (
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.mjs",
+    ".eslintrc.json",
+    ".eslintrc.yaml",
+    ".eslintrc.yml",
+)
+TSCONFIG: Final = "tsconfig.json"
+TS_SOURCE_SUFFIXES: Final = (".ts", ".tsx", ".mts", ".cts")
+NODE_MODULES: Final = "node_modules"
+
+
+@dataclass(frozen=True)
+class TestCommand:
+    __test__ = False
+
+    kind: RunnerKind | None
+    argv: tuple[str, ...]
+    origin: str
+
+
+@dataclass(frozen=True)
+class LintCommand:
+    kind: LintKind | None
+    argv: tuple[str, ...]
+    origin: str
+
+
+def configured_command(contract: Contract, key: str) -> tuple[str, ...] | None:
+    raw = contract.language_tools.get(LANGUAGE_KEY, {}).get(key)
+    if isinstance(raw, str):
+        return tuple(shlex.split(raw)) or None
+    if isinstance(raw, list):
+        return tuple(str(part) for part in raw) or None
+    return None
+
+
+def run_environment(env: Mapping[str, str] | None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged.setdefault("CI", "true")
+    return merged
+
+
+def resolve_node_tool(
+    name: str,
+    repo_roots: Sequence[Path],
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    for root in repo_roots:
+        candidate = root / NODE_MODULES / ".bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return resolve_repo_tool(name, repo_roots[0] if repo_roots else None, env=env)
+
+
+def resolve_argv(
+    argv: Sequence[str],
+    repo_roots: Sequence[Path],
+    env: Mapping[str, str] | None = None,
+) -> list[str] | None:
+    if not argv:
+        return None
+    head = argv[0]
+    if os.sep in head:
+        path = Path(head) if os.path.isabs(head) else repo_roots[0] / head
+        return [str(path), *argv[1:]] if path.is_file() else None
+    resolved = resolve_node_tool(head, repo_roots, env)
+    return None if resolved is None else [resolved, *argv[1:]]
+
+
+def _tool_name(token: str) -> str:
+    name = PurePosixPath(token.replace("\\", "/")).name.lower()
+    for suffix in (".cmd", ".exe", ".js", ".mjs", ".cjs"):
+        name = name.removesuffix(suffix)
+    return name
+
+
+def runner_kind(argv: Sequence[str]) -> RunnerKind | None:
+    for token in argv:
+        name = _tool_name(token)
+        if name == "vitest":
+            return "vitest"
+        if name == "jest":
+            return "jest"
+    return None
+
+
+def lint_kind(argv: Sequence[str]) -> LintKind | None:
+    for token in argv:
+        name = _tool_name(token)
+        if name == "biome":
+            return "biome"
+        if name == "eslint":
+            return "eslint"
+    return None
+
+
+def read_package_json(repo_root: Path) -> dict[str, object]:
+    try:
+        data = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _declared_dependencies(package: Mapping[str, object]) -> set[str]:
+    names: set[str] = set()
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        deps = package.get(section)
+        if isinstance(deps, dict):
+            names.update(str(k) for k in deps)
+    return names
+
+
+def detect_test_command(repo_roots: Sequence[Path], contract: Contract) -> TestCommand:
+    configured = configured_command(contract, "test")
+    if configured is not None:
+        return TestCommand(runner_kind(configured), configured, "configured")
+    package = read_package_json(repo_roots[0])
+    declared = _declared_dependencies(package)
+    for kind in RUNNER_KINDS:
+        if kind in declared:
+            return TestCommand(kind, (kind,), "package.json")
+    for kind in RUNNER_KINDS:
+        if (repo_roots[0] / NODE_MODULES / ".bin" / kind).is_file():
+            return TestCommand(kind, (kind,), "node_modules")
+    scripts = package.get("scripts")
+    script = scripts.get("test", "") if isinstance(scripts, dict) else ""
+    kind_from_script = runner_kind(shlex.split(script)) if isinstance(script, str) else None
+    if kind_from_script is not None:
+        return TestCommand(kind_from_script, (kind_from_script,), "package.json scripts")
+    return TestCommand(None, (), "undetected")
+
+
+def _has_eslint_config(repo_root: Path) -> bool:
+    if any((repo_root / name).is_file() for name in ESLINT_CONFIGS):
+        return True
+    return "eslintConfig" in read_package_json(repo_root)
+
+
+def detect_lint_command(repo_root: Path, contract: Contract) -> LintCommand | None:
+    configured = configured_command(contract, "lint")
+    if configured is not None:
+        return LintCommand(lint_kind(configured), configured, "configured")
+    if any((repo_root / name).is_file() for name in BIOME_CONFIGS):
+        return LintCommand("biome", ("biome", "check", "--colors=off"), "biome config")
+    if _has_eslint_config(repo_root):
+        return LintCommand("eslint", ("eslint", "--format", "json"), "eslint config")
+    return None
+
+
+def typecheck_command(contract: Contract) -> tuple[tuple[str, ...], bool]:
+    configured = configured_command(contract, "typecheck")
+    return (configured, True) if configured is not None else (DEFAULT_TYPECHECK, False)
+
+
+def build_test_argv(
+    command: Sequence[str],
+    kind: RunnerKind,
+    targets: Sequence[str],
+    results_file: Path,
+    coverage_dir: Path | None,
+) -> list[str]:
+    argv = list(command)
+    if kind == "vitest":
+        if "run" not in argv:
+            position = next(i for i, tok in enumerate(argv) if _tool_name(tok) == "vitest")
+            argv.insert(position + 1, "run")
+        argv += ["--reporter=json", f"--outputFile={results_file}"]
+        if coverage_dir is not None:
+            argv += [
+                "--coverage",
+                "--coverage.reporter=json",
+                f"--coverage.reportsDirectory={coverage_dir}",
+            ]
+        argv += list(targets)
+        return argv
+    argv += ["--ci", "--json", f"--outputFile={results_file}"]
+    if coverage_dir is not None:
+        argv += ["--coverage", "--coverageReporters=json", f"--coverageDirectory={coverage_dir}"]
+    argv += ["--runTestsByPath", *targets]
+    return argv
+
+
+def link_node_modules(source_root: Path, target_root: Path) -> list[Path]:
+    linked: list[Path] = []
+    directories = {""}
+    for rel in list_repo_files(source_root):
+        pure = PurePosixPath(rel)
+        if pure.name == "package.json":
+            directories.add("" if str(pure.parent) == "." else str(pure.parent))
+    for directory in sorted(directories):
+        source = source_root / directory / NODE_MODULES
+        destination = target_root / directory / NODE_MODULES
+        if not source.is_dir() or destination.exists() or destination.is_symlink():
+            continue
+        if not destination.parent.is_dir():
+            continue
+        destination.symlink_to(source.resolve(), target_is_directory=True)
+        linked.append(destination)
+    return linked

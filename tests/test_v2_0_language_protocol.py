@@ -8,7 +8,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -65,6 +66,7 @@ from invaris.languages.registry import (
     override_adapters,
     register_adapter,
 )
+from invaris.languages.typescript_adapter import TYPESCRIPT_ADAPTER
 from invaris.snapshot import FileChange, Snapshot
 from invaris.verdict import (
     CHECK_FAIL,
@@ -76,6 +78,16 @@ from invaris.verdict import (
     PASS,
     CheckOutcome,
 )
+
+
+@contextmanager
+def unregistered_language(language: LanguageId) -> Iterator[None]:
+    saved = LANGUAGE_REGISTRY.pop(language)
+    try:
+        yield
+    finally:
+        LANGUAGE_REGISTRY[language] = saved
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_ROOT = REPO_ROOT / "src" / "invaris"
@@ -384,16 +396,17 @@ def test_resolve_active_languages(tmp_path: Path) -> None:
     assert resolve_active_languages(("auto",), tmp_path, []) == ("python",)
 
 
-def test_registry_has_python_and_override_restores() -> None:
+def test_registry_has_builtin_adapters_and_override_restores() -> None:
     assert get_adapter("python") is PYTHON_ADAPTER
-    assert get_adapter("typescript") is None
-    assert [a.language_id for a in list_adapters()] == ["python"]
+    assert get_adapter("typescript") is TYPESCRIPT_ADAPTER
+    assert get_adapter("rust") is None
+    assert [a.language_id for a in list_adapters()] == ["python", "typescript"]
     fake = FakeAdapter()
     with override_adapters(fake):
         assert get_adapter("typescript") is fake
         assert [a.language_id for a in list_adapters()] == ["python", "typescript"]
-    assert get_adapter("typescript") is None
-    assert set(LANGUAGE_REGISTRY) == {"python"}
+    assert get_adapter("typescript") is TYPESCRIPT_ADAPTER
+    assert set(LANGUAGE_REGISTRY) == {"python", "typescript"}
     register_adapter(PYTHON_ADAPTER)
     assert get_adapter("python") is PYTHON_ADAPTER
 
@@ -1056,7 +1069,8 @@ def test_funnel_fail_closed_boundary_for_missing_toolchain_exception_and_unregis
     assert crashed["verdict"] == INCONCLUSIVE
     assert any("OSError" in f["summary"] for f in crashed["findings"])
 
-    unregistered = verify_patch(repo, max_gate=2)
+    with unregistered_language("typescript"):
+        unregistered = verify_patch(repo, max_gate=2)
     assert unregistered["verdict"] == INCONCLUSIVE
     assert any(f["rule"] == "adapter_unregistered" for f in unregistered["findings"])
 

@@ -18,6 +18,7 @@ from invaris.languages.protocol import (
     CoverageReport,
     GenericMutant,
     LanguageAdapter,
+    MirrorPreparer,
     MutantOutcome,
     MutationBackend,
 )
@@ -133,6 +134,8 @@ def execute_mutants(
         for index in range(workers):
             mirror = scratch / f"mirror{index}"
             copy_repo_to_mirror(root, mirror)
+            if isinstance(backend, MirrorPreparer):
+                backend.prepare_mirror(root, mirror)
             mirrors.put(mirror)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [

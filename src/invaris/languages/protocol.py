@@ -138,6 +138,11 @@ class MutationBackend(Protocol):
 
 
 @runtime_checkable
+class MirrorPreparer(Protocol):
+    def prepare_mirror(self, source_root: Path, mirror_root: Path) -> None: ...
+
+
+@runtime_checkable
 class LanguageAdapter(Protocol):
     @property
     def language_id(self) -> LanguageId: ...

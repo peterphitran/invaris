@@ -23,7 +23,9 @@ def production_changes(
     return [
         c
         for c in owned_changes(adapter, snapshot)
-        if c.working_content is not None and not is_test_path(adapter, contract, c.path)
+        if c.working_content is not None
+        and not is_test_path(adapter, contract, c.path)
+        and not matches_any_glob(c.path, adapter.integrity_globs)
     ]
 
 

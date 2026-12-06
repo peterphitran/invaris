@@ -1,0 +1,309 @@
+"""Istanbul and V8 coverage parsers plus Jest/Vitest result parsing."""
+
+from __future__ import annotations
+
+import bisect
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+from urllib.parse import unquote, urlparse
+
+from invaris.languages.protocol import CoverageReport
+from invaris.languages.ts_lexer import executable_lines, line_starts, scan, utf16_converter
+from invaris.paths import to_repo_rel_posix
+from invaris.verdict import Finding
+
+MAX_FAILURE_FINDINGS: Final = 25
+_IGNORED_SEGMENT: Final = "node_modules"
+_VITEST_TOTALS_RE: Final = re.compile(r"^\s*Tests\s+(?P<body>.+)$", re.MULTILINE)
+_JEST_TOTALS_RE: Final = re.compile(r"^\s*Tests:\s+(?P<body>.+)$", re.MULTILINE)
+_COUNT_RE: Final = re.compile(r"(?P<n>\d+)\s+(?P<label>failed|passed|skipped|todo|total)")
+_PARENTHESISED_TOTAL_RE: Final = re.compile(r"\((?P<n>\d+)\)\s*$")
+
+
+class CoverageFormatError(ValueError):
+    pass
+
+
+def _load_object(payload: str, what: str) -> Mapping[str, object]:
+    try:
+        data = json.loads(payload)
+    except ValueError as exc:
+        raise CoverageFormatError(f"{what} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CoverageFormatError(f"{what} must be a JSON object")
+    return data
+
+
+def _line_of_location(location: object) -> int | None:
+    if not isinstance(location, Mapping):
+        return None
+    start = location.get("start")
+    if not isinstance(start, Mapping):
+        return None
+    line = start.get("line")
+    return line if isinstance(line, int) and line > 0 else None
+
+
+def _counts(raw: object) -> dict[str, list[int]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, list[int]] = {}
+    for key, value in raw.items():
+        if isinstance(value, list):
+            out[str(key)] = [int(v) if isinstance(v, (int, float)) else 0 for v in value]
+        elif isinstance(value, (int, float)):
+            out[str(key)] = [int(value)]
+    return out
+
+
+def parse_istanbul_coverage_json(payload: str, repo_root: Path) -> CoverageReport:
+    files = _load_object(payload, "Istanbul coverage")
+    covered: dict[str, set[int]] = {}
+    executable: dict[str, set[int]] = {}
+    arcs: dict[str, set[tuple[int, int]]] = {}
+    for raw_path, entry in files.items():
+        if not isinstance(entry, Mapping):
+            continue
+        rel = to_repo_rel_posix(str(entry.get("path") or raw_path), repo_root)
+        if not rel or rel.startswith("/") or rel.startswith("../"):
+            continue
+        statement_map = entry.get("statementMap")
+        hits = _counts(entry.get("s"))
+        lines_hit: dict[int, int] = {}
+        if isinstance(statement_map, Mapping):
+            for sid, location in statement_map.items():
+                line = _line_of_location(location)
+                if line is None:
+                    continue
+                count = hits.get(str(sid), [0])[0]
+                lines_hit[line] = max(lines_hit.get(line, 0), count)
+        covered[rel] = {line for line, count in lines_hit.items() if count > 0}
+        executable[rel] = set(lines_hit)
+        taken: set[tuple[int, int]] = set()
+        branch_map = entry.get("branchMap")
+        branch_hits = _counts(entry.get("b"))
+        if isinstance(branch_map, Mapping):
+            for bid, branch in branch_map.items():
+                if not isinstance(branch, Mapping):
+                    continue
+                decision_line = branch.get("line")
+                locations = branch.get("locations")
+                if not isinstance(locations, list):
+                    continue
+                counts = branch_hits.get(str(bid), [])
+                for position, location in enumerate(locations):
+                    arm_line = _line_of_location(location)
+                    origin = decision_line if isinstance(decision_line, int) else arm_line
+                    if (
+                        origin is not None
+                        and arm_line is not None
+                        and position < len(counts)
+                        and counts[position] > 0
+                    ):
+                        taken.add((origin, arm_line))
+        arcs[rel] = taken
+    return CoverageReport(covered, executable, arcs, {})
+
+
+@dataclass(frozen=True)
+class _Range:
+    start: int
+    end: int
+    count: int
+
+
+def _path_from_url(url: str) -> Path | None:
+    if url.startswith("file:"):
+        parsed = urlparse(url)
+        return Path(unquote(parsed.path))
+    if url.startswith("/"):
+        return Path(url)
+    return None
+
+
+def _innermost_count(ranges: list[_Range], offset: int) -> int:
+    best: _Range | None = None
+    for candidate in ranges:
+        if candidate.start <= offset < candidate.end and (
+            best is None or candidate.end - candidate.start <= best.end - best.start
+        ):
+            best = candidate
+    return best.count if best is not None else 0
+
+
+def parse_v8_coverage_json(payload: str, repo_root: Path) -> CoverageReport:
+    document = _load_object(payload, "V8 coverage")
+    results = document.get("result")
+    if not isinstance(results, list):
+        raise CoverageFormatError("V8 coverage is missing the `result` array")
+    root = repo_root.resolve()
+    covered: dict[str, set[int]] = {}
+    executable: dict[str, set[int]] = {}
+    arcs: dict[str, set[tuple[int, int]]] = {}
+    for script in results:
+        if not isinstance(script, Mapping):
+            continue
+        path = _path_from_url(str(script.get("url", "")))
+        if path is None:
+            continue
+        rel = to_repo_rel_posix(str(path), root)
+        if not rel or rel.startswith(("/", "../")) or _IGNORED_SEGMENT in rel.split("/"):
+            continue
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        ranges: list[_Range] = []
+        block_arcs: set[tuple[int, int]] = set()
+        to_utf16 = utf16_converter(source)
+        starts = [to_utf16(s) for s in line_starts(source)]
+        for function in script.get("functions") or ():
+            if not isinstance(function, Mapping):
+                continue
+            for position, raw in enumerate(function.get("ranges") or ()):
+                if not isinstance(raw, Mapping):
+                    continue
+                start, end, count = raw.get("startOffset"), raw.get("endOffset"), raw.get("count")
+                if not (isinstance(start, int) and isinstance(end, int) and isinstance(count, int)):
+                    continue
+                ranges.append(_Range(start, end, count))
+                if position > 0 and count > 0:
+                    block_arcs.add(
+                        (
+                            bisect.bisect_right(starts, start),
+                            bisect.bisect_right(starts, max(start, end - 1)),
+                        )
+                    )
+        code_lines = executable_lines(source, scan(source))
+        line_hits = {
+            line: _innermost_count(ranges, to_utf16(offset)) for line, offset in code_lines.items()
+        }
+        executable[rel] = set(line_hits)
+        covered[rel] = {line for line, count in line_hits.items() if count > 0}
+        arcs[rel] = block_arcs
+    return CoverageReport(covered, executable, arcs, {})
+
+
+@dataclass(frozen=True)
+class TestResults:
+    __test__ = False
+
+    total: int
+    passed: int
+    failed: int
+    suite_errors: int
+    findings: list[Finding] = field(default_factory=list)
+    failing_files: list[str] = field(default_factory=list)
+    failing_tests: list[str] = field(default_factory=list)
+
+    @property
+    def any_failure(self) -> bool:
+        return self.failed > 0 or self.suite_errors > 0
+
+
+def _first_line(messages: object) -> str:
+    if isinstance(messages, list) and messages:
+        text = str(messages[0])
+    elif isinstance(messages, str):
+        text = messages
+    else:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _test_failure(rel: str, name: str, detail: str, kind: str, rule: str) -> Finding:
+    label = f"{name}: {detail}" if detail else name
+    return Finding(
+        gate=1,
+        kind="collection_error" if kind == "suite" else "test_failure",
+        attribution="patch_introduced",
+        location=rel,
+        rule=rule,
+        summary=label[:240],
+        file_path=rel,
+        sample_tests=[f"{rel}::{name}"] if kind != "suite" else [],
+    )
+
+
+def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
+    data = _load_object(payload, "test results")
+    suites = data.get("testResults")
+    if not isinstance(suites, list):
+        raise CoverageFormatError("test results are missing `testResults`")
+    findings: list[Finding] = []
+    failing_files: list[str] = []
+    failing_tests: list[str] = []
+    total = passed = failed = suite_errors = 0
+    for suite in suites:
+        if not isinstance(suite, Mapping):
+            continue
+        rel = to_repo_rel_posix(
+            str(suite.get("name") or suite.get("testFilePath") or ""), repo_root
+        )
+        assertions = [a for a in suite.get("assertionResults") or () if isinstance(a, Mapping)]
+        suite_failed = False
+        for assertion in assertions:
+            status = str(assertion.get("status", ""))
+            if status in ("pending", "skipped", "todo", "disabled"):
+                continue
+            total += 1
+            name = str(assertion.get("fullName") or assertion.get("title") or "test")
+            if status == "passed":
+                passed += 1
+                continue
+            failed += 1
+            suite_failed = True
+            failing_tests.append(f"{rel}::{name}")
+            if len(findings) < MAX_FAILURE_FINDINGS:
+                findings.append(
+                    _test_failure(
+                        rel,
+                        name,
+                        _first_line(assertion.get("failureMessages")),
+                        "test",
+                        "test_failure",
+                    )
+                )
+        if str(suite.get("status", "")) == "failed" and not suite_failed:
+            suite_errors += 1
+            suite_failed = True
+            if len(findings) < MAX_FAILURE_FINDINGS:
+                findings.append(
+                    _test_failure(
+                        rel,
+                        "test suite failed to run",
+                        _first_line(suite.get("message")),
+                        "suite",
+                        "collection_error",
+                    )
+                )
+        if suite_failed and rel not in failing_files:
+            failing_files.append(rel)
+    return TestResults(total, passed, failed, suite_errors, findings, failing_files, failing_tests)
+
+
+def parse_test_summary_text(output: str) -> TestResults | None:
+    for pattern in (_JEST_TOTALS_RE, _VITEST_TOTALS_RE):
+        match = pattern.search(output)
+        if match is None:
+            continue
+        body = match.group("body")
+        counts = {m.group("label"): int(m.group("n")) for m in _COUNT_RE.finditer(body)}
+        if not counts:
+            continue
+        passed = counts.get("passed", 0)
+        failed = counts.get("failed", 0)
+        total = counts.get("total")
+        if total is None:
+            paren = _PARENTHESISED_TOTAL_RE.search(body.strip())
+            total = int(paren.group("n")) if paren else passed + failed
+        return TestResults(total, passed, failed, 0)
+    return None

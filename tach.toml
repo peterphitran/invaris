@@ -548,6 +548,47 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.languages.ts_lexer"
+depends_on = []
+
+[[modules]]
+path = "invaris.languages.ts_mutator"
+depends_on = ["invaris.languages.protocol", "invaris.languages.ts_lexer"]
+
+[[modules]]
+path = "invaris.languages.ts_tools"
+depends_on = ["invaris.contract", "invaris.snapshot"]
+
+[[modules]]
+path = "invaris.languages.ts_diagnostics"
+depends_on = ["invaris.languages.ts_tools", "invaris.paths", "invaris.verdict"]
+
+[[modules]]
+path = "invaris.languages.ts_coverage"
+depends_on = [
+    "invaris.languages.protocol",
+    "invaris.languages.ts_lexer",
+    "invaris.paths",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.languages.typescript_adapter"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.contract",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.toolchain",
+    "invaris.languages.ts_coverage",
+    "invaris.languages.ts_diagnostics",
+    "invaris.languages.ts_mutator",
+    "invaris.languages.ts_tools",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.mutator"
 depends_on = [
     "invaris.adapters.base",
@@ -582,6 +623,7 @@ depends_on = [
     "invaris.languages.ids",
     "invaris.languages.protocol",
     "invaris.languages.python_adapter",
+    "invaris.languages.typescript_adapter",
 ]
 
 [[modules]]
