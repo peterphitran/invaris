@@ -1,0 +1,132 @@
+name: Invaris verify
+description: Run the Invaris deterministic verification funnel against a pull request base and publish the structured verdict.
+
+inputs:
+  base-ref:
+    description: >-
+      Git ref to verify against. Non-HEAD refs are pinned to their merge-base with HEAD.
+      Defaults to origin/<base branch> on pull_request events and HEAD otherwise.
+    required: false
+    default: ""
+  phase:
+    description: Two-phase shortcut, iterate (Gate 0 and 1) or final (Gate 0, 1, and 2).
+    required: false
+    default: final
+  max-gate:
+    description: Highest gate to run (0, 1, or 2). When set, it replaces phase.
+    required: false
+    default: ""
+  python-version:
+    description: Python version used to run invaris and the project's tools.
+    required: false
+    default: "3.12"
+  working-directory:
+    description: Repository root to verify, relative to the workspace.
+    required: false
+    default: "."
+  install-command:
+    description: Optional command run in working-directory to install the project and its tools (ruff, mypy, pytest).
+    required: false
+    default: ""
+  invaris-source:
+    description: Path or pip requirement for invaris. Defaults to this action's own checkout.
+    required: false
+    default: ""
+  allow-protected-edits:
+    description: Permit edits to the contract's protected_paths (explicit human override).
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: PASS, FAIL, or INCONCLUSIVE.
+    value: ${{ steps.verify.outputs.verdict }}
+  stopped-at-gate:
+    description: Gate at which the funnel stopped.
+    value: ${{ steps.verify.outputs.stopped-at-gate }}
+  run-id:
+    description: Invaris run id for evidence queries.
+    value: ${{ steps.verify.outputs.run-id }}
+  base-sha:
+    description: Commit the verification was pinned to (the merge-base for non-HEAD refs).
+    value: ${{ steps.verify.outputs.base-sha }}
+  finding-count:
+    description: Number of inline findings in the verdict.
+    value: ${{ steps.verify.outputs.finding-count }}
+  exit-code:
+    description: Exit code of invaris verify (0 PASS, 1 FAIL, 2 INCONCLUSIVE or usage error).
+    value: ${{ steps.verify.outputs.exit-code }}
+  verdict-json:
+    description: Path to the structured JSON verdict file.
+    value: ${{ steps.verify.outputs.verdict-json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install invaris
+      shell: bash
+      env:
+        INVARIS_SOURCE: ${{ inputs.invaris-source }}
+      run: |
+        python -m pip install --quiet --disable-pip-version-check "${INVARIS_SOURCE:-$GITHUB_ACTION_PATH}"
+
+    - name: Install project tools
+      if: ${{ inputs.install-command != '' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+      run: bash -euo pipefail -c "$INSTALL_COMMAND"
+
+    - name: Run invaris verify
+      id: verify
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_PHASE: ${{ inputs.phase }}
+        INPUT_MAX_GATE: ${{ inputs.max-gate }}
+        INPUT_ALLOW_PROTECTED: ${{ inputs.allow-protected-edits }}
+      run: |
+        base_ref="$INPUT_BASE_REF"
+        if [ -z "$base_ref" ]; then
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            base_ref="origin/${GITHUB_BASE_REF}"
+          else
+            base_ref="HEAD"
+          fi
+        fi
+        if [ "$base_ref" != "HEAD" ] && ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+          git fetch --no-tags origin "+refs/heads/${base_ref#origin/}:refs/remotes/origin/${base_ref#origin/}" || true
+        fi
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          echo "::warning::shallow checkout detected; use fetch-depth: 0 so the merge-base with ${base_ref} can be computed"
+        fi
+
+        args=(verify --base "$base_ref" --json)
+        if [ -n "$INPUT_MAX_GATE" ]; then
+          args+=(--max-gate "$INPUT_MAX_GATE")
+          phase_label="max-gate ${INPUT_MAX_GATE}"
+        else
+          args+=(--phase "$INPUT_PHASE")
+          phase_label="$INPUT_PHASE"
+        fi
+        if [ "$INPUT_ALLOW_PROTECTED" = "true" ]; then
+          args+=(--allow-protected-edits)
+        fi
+
+        verdict_file="${RUNNER_TEMP}/invaris-verdict.json"
+        set +e
+        invaris "${args[@]}" > "$verdict_file"
+        rc=$?
+        set -e
+
+        python "$GITHUB_ACTION_PATH/action/render_summary.py" "$verdict_file" \
+          --exit-code "$rc" --base-ref "$base_ref" --phase "$phase_label" \
+          --summary-file "$GITHUB_STEP_SUMMARY" --output-file "$GITHUB_OUTPUT"
+        exit "$rc"

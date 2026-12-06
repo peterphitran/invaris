@@ -103,8 +103,8 @@ def _is_unborn_head(repo_root: Path) -> bool:
     return sym.returncode == 0 and bool(sym.stdout.strip())
 
 
-def _read_git_blob(repo_root: Path, base_ref: str, rel_path: str) -> tuple[str | None, str | None]:
-    res = _git(repo_root, "show", f"{base_ref}:{rel_path}", text=False)
+def _read_git_blob(repo_root: Path, rev: str, rel_path: str) -> tuple[str | None, str | None]:
+    res = _git(repo_root, "show", f"{rev}:{rel_path}", text=False)
     if res.returncode != 0:
         return None, None
     raw: bytes = res.stdout
@@ -154,14 +154,59 @@ def _parse_name_status_z(stdout: bytes) -> dict[str, str]:
     return status_by_path
 
 
+def _resolve_base_commit(root: Path, base_ref: str) -> str:
+    """Resolve `base_ref` to the commit the working tree is diffed against.
+
+    `HEAD` pins to itself. Any other ref pins to its merge-base with `HEAD`; when no
+    merge-base exists (unrelated or truncated history, or unborn `HEAD`) the ref's own commit
+    is used. An unresolvable ref fails closed.
+    """
+    rev = _git(
+        root, "rev-parse", "--show-toplevel", "--verify", f"{base_ref}^{{commit}}", text=True
+    )
+    if rev.returncode != 0:
+        err = rev.stderr.strip()
+        if "not a git repository" in err.lower():
+            raise SnapshotError(f"{root} is not inside a Git repository: {err}")
+        raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
+    rev_lines = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
+    if len(rev_lines) < 2:
+        raise SnapshotError(
+            f"cannot resolve base_ref {base_ref!r}: unexpected git rev-parse output"
+        )
+    resolved = rev_lines[-1]
+    if base_ref == "HEAD":
+        return resolved
+    head = _git(root, "rev-parse", "--verify", "HEAD^{commit}", text=True)
+    head_sha = head.stdout.strip()
+    if head.returncode != 0 or not head_sha:
+        return resolved
+    merge_base = _git(root, "merge-base", resolved, head_sha, text=True)
+    fork_point = merge_base.stdout.strip().splitlines()[0] if merge_base.stdout.strip() else ""
+    if merge_base.returncode != 0 or not fork_point:
+        return resolved
+    return fork_point
+
+
 def capture_snapshot(
     repo_root: Path,
     base_ref: str = "HEAD",
     *,
     staged: bool = False,
 ) -> Snapshot:
-    """Pin `base_sha` and SHA-256 hashes of modified files (working tree or staged index)."""
+    """Pin `base_sha` and SHA-256 hashes of modified files (working tree or staged index).
+
+    A non-`HEAD` `base_ref` is pinned to `git merge-base <base_ref> HEAD` so a branch is
+    verified against its fork point rather than the moved tip of the base branch.
+    """
     root = repo_root.resolve()
+    if base_ref.startswith("-"):
+        raise SnapshotError(f"invalid base_ref {base_ref!r}: must not start with '-'")
+    if staged and base_ref != "HEAD":
+        raise SnapshotError(
+            "--staged cannot be combined with a non-HEAD --base ref; "
+            "staged verification compares the index against HEAD"
+        )
     unborn_head = False
     if staged:
         top = _git(root, "rev-parse", "--show-toplevel", text=True)
@@ -188,22 +233,9 @@ def capture_snapshot(
             )
         status_by_path = _parse_name_status_z(diff_ns.stdout)
     else:
-        rev = _git(
-            root, "rev-parse", "--show-toplevel", "--verify", f"{base_ref}^{{commit}}", text=True
-        )
-        if rev.returncode != 0:
-            err = rev.stderr.strip()
-            if "not a git repository" in err.lower():
-                raise SnapshotError(f"{root} is not inside a Git repository: {err}")
-            raise SnapshotError(f"cannot resolve base_ref {base_ref!r}: {err}")
-        rev_lines = [ln.strip() for ln in rev.stdout.splitlines() if ln.strip()]
-        if len(rev_lines) < 2:
-            raise SnapshotError(
-                f"cannot resolve base_ref {base_ref!r}: unexpected git rev-parse output"
-            )
-        base_sha = rev_lines[-1]
+        base_sha = _resolve_base_commit(root, base_ref)
 
-        diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_ref, text=False)
+        diff_ns = _git(root, "diff", "--name-status", "-z", "--no-renames", base_sha, text=False)
         if diff_ns.returncode != 0:
             raise SnapshotError(
                 f"git diff failed: {diff_ns.stderr.decode('utf-8', 'replace').strip()}"
@@ -231,7 +263,7 @@ def capture_snapshot(
         if unborn_head or st in ("?", "A"):
             base_text, base_h = None, None
         else:
-            base_text, base_h = _read_git_blob(root, base_ref, rel)
+            base_text, base_h = _read_git_blob(root, base_sha, rel)
         if st == "D":
             work_text, work_h = None, None
         elif staged:

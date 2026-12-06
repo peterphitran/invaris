@@ -42,7 +42,15 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "repo_root": {"type": "string", "description": "Repository root path."},
-                "base_ref": {"type": "string", "default": "HEAD"},
+                "base_ref": {
+                    "type": "string",
+                    "default": "HEAD",
+                    "description": (
+                        "Git ref to verify against. Non-HEAD refs are pinned to their merge-base "
+                        "with HEAD so a branch is diffed from its fork point. Cannot be combined "
+                        "with staged=true."
+                    ),
+                },
                 "scope": {"type": "string", "enum": ["patch", "files"], "default": "patch"},
                 "target_paths": {
                     "type": "array",
@@ -233,7 +241,9 @@ def _call_verify_patch(args: dict[str, Any]) -> dict[str, Any]:
     repo_root = args.get("repo_root")
     if not isinstance(repo_root, str) or not repo_root.strip():
         return _tool_err("verify_patch requires non-empty string `repo_root`")
-    base_ref = str(args.get("base_ref") or "HEAD")
+    base_ref = args.get("base_ref") or "HEAD"
+    if not isinstance(base_ref, str):
+        return _tool_err("`base_ref` must be a string")
     phase = args.get("phase")
     raw_max_gate = args["max_gate"] if "max_gate" in args else None
     try:

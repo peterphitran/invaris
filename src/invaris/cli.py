@@ -464,7 +464,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("verify", help="run the fail-fast deterministic verification funnel")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
-    p.add_argument("--base-ref", default="HEAD", help="Git ref to diff against (default: HEAD)")
+    p.add_argument(
+        "--base",
+        "--base-ref",
+        dest="base_ref",
+        default="HEAD",
+        help=(
+            "Git ref to verify against (default: HEAD); any other ref is pinned to its "
+            "merge-base with HEAD, so a PR branch is diffed from its fork point"
+        ),
+    )
     p.add_argument(
         "--phase",
         choices=["iterate", "final"],
@@ -496,7 +505,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--staged",
         action="store_true",
-        help="verify staged Git index changes instead of working tree (pre-commit mode)",
+        help=(
+            "verify staged Git index changes instead of working tree (pre-commit mode); "
+            "cannot be combined with a non-HEAD --base"
+        ),
     )
     p.set_defaults(func=_cmd_verify)
 

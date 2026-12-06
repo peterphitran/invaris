@@ -538,7 +538,7 @@ def run_gate0(
                                 gate0_pre_existing.append((mf, out.artifact_path))
                             if not kept_h:
                                 out.status = CHECK_PASS
-                                out.reason = f"clean on patch ({moved_count} pre-existing at HEAD)"
+                                out.reason = f"clean on patch ({moved_count} pre-existing at base)"
 
                 outcomes.append(out)
         finally:

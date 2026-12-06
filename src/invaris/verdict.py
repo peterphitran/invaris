@@ -209,10 +209,10 @@ def format_tautological_gap(
     total = len(target_nodeids)
     sample = list(target_nodeids[:max_samples])
     extra = f", +{total - len(sample)} more" if total > len(sample) else ""
-    short_sha = base_sha[:12] if base_sha else "HEAD"
+    short_sha = base_sha[:12] if base_sha else "base"
     return (
         f"{KIND_TAUTOLOGICAL_NEW_TESTS}: 0/{total} new/modified test(s) failed on untouched "
-        f"HEAD ({short_sha}) [{', '.join(sample)}{extra}]. "
+        f"base ({short_sha}) [{', '.join(sample)}{extra}]. "
         "Add an assertion that fails without the production change."
     )
 
@@ -229,10 +229,10 @@ def make_tautological_finding(
     sample = list(target_nodeids[:max_samples])
     first_nid = sample[0] if sample else ""
     first_file = first_nid.split("::", 1)[0] if first_nid else ""
-    short_sha = base_sha[:12] if base_sha else "HEAD"
+    short_sha = base_sha[:12] if base_sha else "base"
     mode_bit = f" via {selection_mode}" if selection_mode else ""
     summary = (
-        f"0/{total} new/modified test(s) failed on untouched HEAD ({short_sha}){mode_bit}; "
+        f"0/{total} new/modified test(s) failed on untouched base ({short_sha}){mode_bit}; "
         "none discriminate the production change."
     )
     minimal_cmd = f"pytest -x -q {shlex.quote(first_nid)}" if first_nid else "pytest -x -q"

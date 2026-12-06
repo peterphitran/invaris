@@ -5,6 +5,19 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Arbitrary `--base <ref>` with merge-base pinning.**
+  - `invaris verify --base <ref>` (alias of `--base-ref`), `verify_patch(base_ref=...)`, and the MCP `verify_patch` `base_ref` input now pin any non-`HEAD` ref to `git merge-base <ref> HEAD`. A multi-commit PR branch is verified from its fork point (committed branch changes plus uncommitted edits) and is not polluted by commits that landed on the base branch afterward.
+  - When no merge-base exists (unrelated histories, truncated shallow history, or unborn `HEAD`), the ref's own commit is used. An unresolvable ref, or one starting with `-`, fails closed as `INCONCLUSIVE` with a `snapshot_error` finding.
+  - `--staged` combined with a non-`HEAD` base fails closed with `INCONCLUSIVE`, because staged verification compares the index against `HEAD`.
+  - `snapshot.base_sha`, `base_content` blobs, the working-tree diff, Gate 0 static baseline subtraction, the Gate 1 base probe and failure attribution, and all cache keys use the pinned base commit. Base-probe messages now say "base" instead of "HEAD".
+  - Gate 0 contract onboarding still checks actual `HEAD`, so edits to an already-committed `.invaris/contract.toml` stay blocked under any `--base`.
+- **Reusable GitHub Action.** `action.yml` installs Python and Invaris, runs `invaris verify --base <ref> --phase <phase> --json` (with `max-gate`, `python-version`, `working-directory`, `install-command`, and `allow-protected-edits` inputs), writes the verdict to the job summary, emits `::error` annotations for findings, and exposes `verdict`, `stopped-at-gate`, `run-id`, `base-sha`, `finding-count`, `exit-code`, and `verdict-json` outputs. An example workflow lives at `docs/v1/ci-github-actions.yml`.
+- `tests/test_v1_4_base_ref.py` covering merge-base scoping, Gate 0 tamper across commits, Gate 1 base probe, Gate 2 diff scope, `--staged --base` and invalid-ref failures, MCP `base_ref`, and `action.yml` structure.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

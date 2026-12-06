@@ -194,10 +194,10 @@ def _classify_probe_run(
                 return _inc("base_probe_head_import_error", unrelated_err)
         exc_t = str(matched.get("exc_type") or "Error")
         if run_res.returncode == PytestExitCode.INTERRUPTED:
-            reason = f"collection/import failure on HEAD ({exc_t}, rc=2)"
+            reason = f"collection/import failure on base ({exc_t}, rc=2)"
         else:
             fnid = str(matched.get("nodeid") or target_nodeids[0])
-            reason = f"failed on HEAD: {fnid} ({exc_t})"
+            reason = f"failed on base: {fnid} ({exc_t})"
         if db is not None:
             db.store_base_probe_cache(
                 base_sha,
@@ -239,10 +239,10 @@ def _classify_probe_run(
             return _inc(
                 "base_probe_skipped_on_base",
                 f"base probe exited 0 with 0 passed target tests "
-                f"({skipped_cnt} skipped/xfailed on HEAD)",
+                f"({skipped_cnt} skipped/xfailed on base)",
             )
         reason = (
-            f"0/{len(target_nodeids)} new/modified test(s) failed on untouched HEAD "
+            f"0/{len(target_nodeids)} new/modified test(s) failed on untouched base "
             f"({base_sha[:12]})"
         )
         if db is not None:

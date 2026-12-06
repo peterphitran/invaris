@@ -41,7 +41,12 @@ invaris verify --phase final --json
 
 # Pre-commit check against staged Git index changes only (ignores unstaged edits)
 invaris verify --staged --max-gate 0
+
+# Pull request check from the branch fork point (merge-base with origin/main)
+invaris verify --base origin/main --phase final --json
 ```
+
+In GitHub Actions, check out with `fetch-depth: 0` and use the composite action in this repository (`action.yml`); `docs/v1/ci-github-actions.yml` is a ready-to-copy workflow. The action writes the verdict to the job summary and exposes `verdict`, `base-sha`, and `run-id` outputs.
 
 Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to do next. `invaris verify --phase final --json` returns a structured verdict like this example:
 
@@ -71,7 +76,7 @@ Use these follow-up commands when you need detail beyond the compact verdict:
 
 ## How the three gates work
 
-Every `invaris verify` call diffs your working tree against `--base-ref`, which defaults to `HEAD`. Pass `--staged` (or `staged: true` in MCP `verify_patch`) to verify only the staged Git index in an isolated temporary worktree without reading unstaged edits or modifying your checkout; `invaris sync` wires `.git/hooks/pre-commit` to run `invaris verify --staged --max-gate 0`, supports unborn `HEAD` repositories, and fails closed if the index has unmerged conflicts. When a check's inputs (source files, imported modules, and tool config) have not changed, Invaris reuses the cached result from `.invaris/evidence.db`. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` instead of `PASS` and does not cache that outcome.
+Every `invaris verify` call diffs your working tree against `--base` (alias `--base-ref`), which defaults to `HEAD`. Any other ref, such as `--base origin/main`, is pinned to `git merge-base <ref> HEAD`, so a feature branch is verified from its fork point (committed branch changes plus uncommitted edits) without pulling in commits that landed on the base branch afterward; an unresolvable ref returns `INCONCLUSIVE`, and `--staged` cannot be combined with a non-`HEAD` base. Pass `--staged` (or `staged: true` in MCP `verify_patch`) to verify only the staged Git index in an isolated temporary worktree without reading unstaged edits or modifying your checkout; `invaris sync` wires `.git/hooks/pre-commit` to run `invaris verify --staged --max-gate 0`, supports unborn `HEAD` repositories, and fails closed if the index has unmerged conflicts. When a check's inputs (source files, imported modules, and tool config) have not changed, Invaris reuses the cached result from `.invaris/evidence.db`. If a tool crashes, times out, or is missing, Invaris returns `INCONCLUSIVE` instead of `PASS` and does not cache that outcome.
 
 ### Gate 0: static checks and anti-tamper
 
