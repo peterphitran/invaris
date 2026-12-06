@@ -399,14 +399,14 @@ def test_resolve_active_languages(tmp_path: Path) -> None:
 def test_registry_has_builtin_adapters_and_override_restores() -> None:
     assert get_adapter("python") is PYTHON_ADAPTER
     assert get_adapter("typescript") is TYPESCRIPT_ADAPTER
-    assert get_adapter("rust") is None
-    assert [a.language_id for a in list_adapters()] == ["python", "typescript"]
+    assert get_adapter("rust") is not None
+    assert [a.language_id for a in list_adapters()] == ["python", "typescript", "rust"]
     fake = FakeAdapter()
     with override_adapters(fake):
         assert get_adapter("typescript") is fake
-        assert [a.language_id for a in list_adapters()] == ["python", "typescript"]
+        assert [a.language_id for a in list_adapters()] == ["python", "typescript", "rust"]
     assert get_adapter("typescript") is TYPESCRIPT_ADAPTER
-    assert set(LANGUAGE_REGISTRY) == {"python", "typescript"}
+    assert set(LANGUAGE_REGISTRY) == {"python", "typescript", "rust"}
     register_adapter(PYTHON_ADAPTER)
     assert get_adapter("python") is PYTHON_ADAPTER
 

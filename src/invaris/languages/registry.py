@@ -8,11 +8,13 @@ from contextlib import contextmanager
 from invaris.languages.ids import SUPPORTED_LANGUAGES, LanguageId
 from invaris.languages.protocol import LanguageAdapter
 from invaris.languages.python_adapter import PYTHON_ADAPTER
+from invaris.languages.rust_adapter import RUST_ADAPTER
 from invaris.languages.typescript_adapter import TYPESCRIPT_ADAPTER
 
 LANGUAGE_REGISTRY: dict[LanguageId, LanguageAdapter] = {
     PYTHON_ADAPTER.language_id: PYTHON_ADAPTER,
     TYPESCRIPT_ADAPTER.language_id: TYPESCRIPT_ADAPTER,
+    RUST_ADAPTER.language_id: RUST_ADAPTER,
 }
 
 

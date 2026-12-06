@@ -589,6 +589,47 @@ depends_on = [
 ]
 
 [[modules]]
+path = "invaris.languages.rust_lexer"
+depends_on = []
+
+[[modules]]
+path = "invaris.languages.rust_mutator"
+depends_on = [
+    "invaris.languages.protocol",
+    "invaris.languages.rust_lexer",
+]
+
+[[modules]]
+path = "invaris.languages.rust_parsers"
+depends_on = [
+    "invaris.languages.protocol",
+    "invaris.paths",
+    "invaris.verdict",
+]
+
+[[modules]]
+path = "invaris.languages.rust_cargo"
+depends_on = [
+    "invaris.contract",
+    "invaris.languages.rust_lexer",
+]
+
+[[modules]]
+path = "invaris.languages.rust_adapter"
+depends_on = [
+    "invaris.adapters.base",
+    "invaris.contract",
+    "invaris.languages.ids",
+    "invaris.languages.protocol",
+    "invaris.languages.rust_cargo",
+    "invaris.languages.rust_mutator",
+    "invaris.languages.rust_parsers",
+    "invaris.languages.toolchain",
+    "invaris.snapshot",
+    "invaris.verdict",
+]
+
+[[modules]]
 path = "invaris.mutator"
 depends_on = [
     "invaris.adapters.base",
@@ -623,6 +664,7 @@ depends_on = [
     "invaris.languages.ids",
     "invaris.languages.protocol",
     "invaris.languages.python_adapter",
+    "invaris.languages.rust_adapter",
     "invaris.languages.typescript_adapter",
 ]
 
