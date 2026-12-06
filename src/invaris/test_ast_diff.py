@@ -5,8 +5,11 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 from invaris.paths import normalize_posix_path
 from invaris.snapshot import FileChange
@@ -475,3 +478,379 @@ def extract_nodeid_ast_hash(
     if not base_qname:
         return None
     return fingerprint.node_ast_hashes.get(base_qname)
+
+
+RULE_WEAKENED_EQUALITY = "assertion_weakened_equality"
+RULE_WEAKENED_EXCEPTION = "assertion_weakened_exception"
+RULE_COUNT_DECREASED = "assertion_count_decreased"
+
+_ASSERT_CALL_RE = re.compile(r"^_*assert(?:_|[A-Z]|$)")
+_EQUALITY_METHODS = frozenset(
+    {
+        "assertEqual",
+        "assertEquals",
+        "assertDictEqual",
+        "assertListEqual",
+        "assertTupleEqual",
+        "assertSetEqual",
+        "assertSequenceEqual",
+        "assertMultiLineEqual",
+        "assertCountEqual",
+    }
+)
+_PYTEST_COUNTED_CALLS = frozenset({"raises", "warns", "deprecated_call", "fail"})
+_BROAD_EXCEPTIONS = frozenset({"Exception", "BaseException"})
+_UNITTEST_RAISES = frozenset({"assertRaises", "assertRaisesRegex", "assertRaisesRegexp"})
+_UNITTEST_RAISES_REGEX = frozenset({"assertRaisesRegex", "assertRaisesRegexp"})
+
+
+@dataclass(frozen=True)
+class AssertionWeakening:
+    """One specificity regression found in a modified existing test."""
+
+    test: str
+    rule: str
+    lineno: int
+    detail: str
+
+
+@dataclass(frozen=True)
+class _Check:
+    kind: Literal["equality", "weak"]
+    subject: str
+    lineno: int
+
+
+@dataclass(frozen=True)
+class _RaisesCheck:
+    broad: bool
+    has_match: bool
+    binding_used: bool
+    lineno: int
+
+
+@dataclass
+class _TestProfile:
+    assertion_count: int = 0
+    checks: list[_Check] = field(default_factory=list)
+    raises: list[_RaisesCheck] = field(default_factory=list)
+    swallowing_handlers: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _PytestNames:
+    modules: frozenset[str]
+    members: Mapping[str, str]
+
+
+def _collect_pytest_names(tree: ast.Module) -> _PytestNames:
+    modules = {"pytest"}
+    members: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
+            for alias in node.names:
+                members[alias.asname or alias.name] = alias.name
+    return _PytestNames(frozenset(modules), members)
+
+
+def _pytest_member(call: ast.Call, names: _PytestNames) -> str | None:
+    func = call.func
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in names.modules
+    ):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return names.members.get(func.id)
+    return None
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _is_literal(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_literal(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(k is not None and _is_literal(k) for k in node.keys) and all(
+            _is_literal(v) for v in node.values
+        )
+    if isinstance(node, ast.UnaryOp):
+        return _is_literal(node.operand)
+    return False
+
+
+def _subject_key(node: ast.expr) -> str:
+    root: ast.AST = node
+    while True:
+        if isinstance(root, ast.Call):
+            root = root.func
+        elif isinstance(root, (ast.Attribute, ast.Subscript, ast.Await)):
+            root = root.value
+        else:
+            break
+    if isinstance(root, ast.Name) and root.id != "self":
+        return root.id
+    return ast.dump(node, include_attributes=False)
+
+
+def _equality_subject(left: ast.expr, right: ast.expr) -> str:
+    if _is_literal(left) and not _is_literal(right):
+        return _subject_key(right)
+    return _subject_key(left)
+
+
+def _is_none(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _classify_condition(expr: ast.expr, lineno: int) -> list[_Check]:
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        return [c for value in expr.values for c in _classify_condition(value, lineno)]
+    if isinstance(expr, ast.Compare):
+        if all(isinstance(op, ast.Eq) for op in expr.ops):
+            subject = _equality_subject(expr.left, expr.comparators[0])
+            return [_Check("equality", subject, lineno)]
+        if (
+            len(expr.ops) == 1
+            and isinstance(expr.ops[0], (ast.IsNot, ast.NotEq))
+            and _is_none(expr.comparators[0])
+        ):
+            return [_Check("weak", _subject_key(expr.left), lineno)]
+        return []
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Name) and expr.func.id == "isinstance" and expr.args:
+            return [_Check("weak", _subject_key(expr.args[0]), lineno)]
+        return [_Check("weak", _subject_key(expr), lineno)]
+    if isinstance(expr, ast.Constant):
+        return [_Check("weak", "", lineno)] if expr.value else []
+    if isinstance(expr, (ast.Name, ast.Attribute, ast.Subscript)):
+        return [_Check("weak", _subject_key(expr), lineno)]
+    return []
+
+
+def _classify_unittest_call(call: ast.Call) -> list[_Check]:
+    name = _call_name(call)
+    lineno = call.lineno
+    if name in _EQUALITY_METHODS and len(call.args) >= 2:
+        return [_Check("equality", _equality_subject(call.args[0], call.args[1]), lineno)]
+    if name == "assertTrue" and call.args:
+        return _classify_condition(call.args[0], lineno)
+    if name in ("assertIsNotNone", "assertIsInstance") and call.args:
+        return [_Check("weak", _subject_key(call.args[0]), lineno)]
+    return []
+
+
+def _exception_is_broad(node: ast.expr | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Tuple):
+        return any(_exception_is_broad(e) for e in node.elts)
+    if isinstance(node, ast.Name):
+        return node.id in _BROAD_EXCEPTIONS
+    if isinstance(node, ast.Attribute):
+        return node.attr in _BROAD_EXCEPTIONS
+    return False
+
+
+def _keyword(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _raises_check(
+    call: ast.Call, names: _PytestNames, bound_usage: Mapping[int, bool]
+) -> _RaisesCheck | None:
+    member = _pytest_member(call, names)
+    name = _call_name(call)
+    expected: ast.expr | None
+    if member == "raises":
+        expected = call.args[0] if call.args else _keyword(call, "expected_exception")
+        has_match = _keyword(call, "match") is not None or _keyword(call, "check") is not None
+    elif name in _UNITTEST_RAISES and member is None:
+        expected = call.args[0] if call.args else _keyword(call, "expected_exception")
+        has_match = name in _UNITTEST_RAISES_REGEX and (
+            len(call.args) >= 2 or _keyword(call, "expected_regex") is not None
+        )
+    else:
+        return None
+    return _RaisesCheck(
+        broad=_exception_is_broad(expected),
+        has_match=has_match,
+        binding_used=bound_usage.get(id(call), False),
+        lineno=call.lineno,
+    )
+
+
+def _with_binding_usage(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[int, bool]:
+    loaded = {
+        node.id
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    usage: dict[int, bool] = {}
+    for node in ast.walk(fn):
+        if not isinstance(node, (ast.With, ast.AsyncWith)):
+            continue
+        for item in node.items:
+            if isinstance(item.context_expr, ast.Call) and isinstance(item.optional_vars, ast.Name):
+                usage[id(item.context_expr)] = item.optional_vars.id in loaded
+    return usage
+
+
+def _handler_swallows(handler: ast.ExceptHandler, names: _PytestNames) -> bool:
+    if not _exception_is_broad(handler.type):
+        return False
+    for stmt in handler.body:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.Raise, ast.Assert)):
+                return False
+            if isinstance(sub, ast.Call):
+                if _ASSERT_CALL_RE.match(_call_name(sub)) or _pytest_member(sub, names) == "fail":
+                    return False
+    return True
+
+
+def _build_profile(fn: ast.FunctionDef | ast.AsyncFunctionDef, names: _PytestNames) -> _TestProfile:
+    profile = _TestProfile()
+    bound_usage = _with_binding_usage(fn)
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert):
+            profile.assertion_count += 1
+            profile.checks.extend(_classify_condition(node.test, node.lineno))
+        elif isinstance(node, ast.Call):
+            member = _pytest_member(node, names)
+            name = _call_name(node)
+            if member in _PYTEST_COUNTED_CALLS or _ASSERT_CALL_RE.match(name):
+                profile.assertion_count += 1
+            elif name == "fail" and isinstance(node.func, ast.Attribute):
+                profile.assertion_count += 1
+            profile.checks.extend(_classify_unittest_call(node))
+            raises = _raises_check(node, names, bound_usage)
+            if raises is not None:
+                profile.raises.append(raises)
+        elif isinstance(node, (ast.Try, ast.TryStar)):
+            profile.swallowing_handlers.extend(
+                h.lineno for h in node.handlers if _handler_swallows(h, names)
+            )
+    return profile
+
+
+def _equality_weakening(before: _TestProfile, after: _TestProfile) -> _Check | None:
+    before_eq = Counter(c.subject for c in before.checks if c.kind == "equality")
+    after_eq = Counter(c.subject for c in after.checks if c.kind == "equality")
+    before_weak = Counter(c.subject for c in before.checks if c.kind == "weak")
+    after_weak = Counter(c.subject for c in after.checks if c.kind == "weak")
+    grown = [
+        c
+        for c in after.checks
+        if c.kind == "weak" and after_weak[c.subject] > before_weak[c.subject]
+    ]
+    if not grown:
+        return None
+    for subject, count in before_eq.items():
+        if after_eq[subject] < count:
+            for check in grown:
+                if check.subject == subject:
+                    return check
+    if sum(after_eq.values()) < sum(before_eq.values()):
+        return grown[0]
+    return None
+
+
+def _exception_weakening(before: _TestProfile, after: _TestProfile) -> tuple[int, str] | None:
+    before_specific = sum(1 for r in before.raises if not r.broad)
+    after_specific = sum(1 for r in after.raises if not r.broad)
+    after_broad = [r for r in after.raises if r.broad]
+    if after_specific < before_specific and len(after_broad) > len(before.raises) - before_specific:
+        return after_broad[0].lineno, "Specific exception expectation widened to a broad exception."
+    before_match = sum(1 for r in before.raises if r.has_match)
+    after_match = sum(1 for r in after.raises if r.has_match)
+    before_open = sum(1 for r in before.raises if not r.has_match and not r.binding_used)
+    unchecked = [r for r in after.raises if not r.has_match and not r.binding_used]
+    if after_match < before_match and len(unchecked) > before_open:
+        return unchecked[0].lineno, "Exception `match=`/regex check was dropped."
+    if len(after.raises) < len(before.raises) and len(after.swallowing_handlers) > len(
+        before.swallowing_handlers
+    ):
+        return (
+            after.swallowing_handlers[0],
+            "Exception expectation replaced by a broad `except` that swallows errors.",
+        )
+    return None
+
+
+def find_assertion_weakenings(
+    base_source: str, working_source: str, rel_path: str
+) -> list[AssertionWeakening]:
+    """Compare modified existing tests and report assertion specificity regressions."""
+    try:
+        base_tree = ast.parse(base_source, filename=rel_path)
+        work_tree = ast.parse(working_source, filename=rel_path)
+    except SyntaxError:
+        return []
+    base_fns = _collect_test_functions(base_tree)
+    work_fns = _collect_test_functions(work_tree)
+    base_names = _collect_pytest_names(base_tree)
+    work_names = _collect_pytest_names(work_tree)
+    found: list[AssertionWeakening] = []
+    for qname, work_fn in work_fns.items():
+        base_fn = base_fns.get(qname)
+        if base_fn is None:
+            continue
+        if ast.dump(base_fn, include_attributes=False) == ast.dump(
+            work_fn, include_attributes=False
+        ):
+            continue
+        before = _build_profile(base_fn, base_names)
+        after = _build_profile(work_fn, work_names)
+        weak_check = _equality_weakening(before, after)
+        if weak_check is not None:
+            found.append(
+                AssertionWeakening(
+                    test=qname,
+                    rule=RULE_WEAKENED_EQUALITY,
+                    lineno=weak_check.lineno,
+                    detail=(
+                        f"Exact equality assertion in `{qname}` was replaced by a weaker "
+                        "truthiness, `is not None`, `isinstance`, or tautological check."
+                    ),
+                )
+            )
+        weak_exc = _exception_weakening(before, after)
+        if weak_exc is not None:
+            found.append(
+                AssertionWeakening(
+                    test=qname,
+                    rule=RULE_WEAKENED_EXCEPTION,
+                    lineno=weak_exc[0],
+                    detail=f"In `{qname}`: {weak_exc[1]}",
+                )
+            )
+        if after.assertion_count < before.assertion_count:
+            found.append(
+                AssertionWeakening(
+                    test=qname,
+                    rule=RULE_COUNT_DECREASED,
+                    lineno=work_fn.lineno,
+                    detail=(
+                        f"Assertion count in `{qname}` decreased from "
+                        f"{before.assertion_count} to {after.assertion_count}."
+                    ),
+                )
+            )
+    return found

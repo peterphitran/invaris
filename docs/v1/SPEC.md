@@ -109,6 +109,8 @@ protected_paths = [".invaris/**", "tach.toml", "pyproject.toml"]
 protected_test_globs = ["tests/**/*.py"]
 forbid_new_skips = true
 forbid_assertion_reduction = true
+block_assertion_weakening = true
+assertion_weakening_allowlist = []
 forbid_inline_suppressions = ["# noqa", "# type: ignore", "# tach-ignore"]
 
 [tools]

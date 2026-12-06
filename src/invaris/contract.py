@@ -113,6 +113,8 @@ class IntegrityConfig:
     protected_test_globs: tuple[str, ...] = ("tests/**/*.py",)
     forbid_new_skips: bool = True
     forbid_assertion_reduction: bool = True
+    block_assertion_weakening: bool = True
+    assertion_weakening_allowlist: tuple[str, ...] = ()
     forbid_inline_suppressions: tuple[str, ...] = (
         "# noqa",
         "# type: ignore",
@@ -201,6 +203,14 @@ class Contract:
             (
                 "forbid_assertion_reduction = "
                 f"{'true' if self.integrity.forbid_assertion_reduction else 'false'}"
+            ),
+            (
+                "block_assertion_weakening = "
+                f"{'true' if self.integrity.block_assertion_weakening else 'false'}"
+            ),
+            (
+                "assertion_weakening_allowlist = "
+                f"{_arr(self.integrity.assertion_weakening_allowlist)}"
             ),
             f"forbid_inline_suppressions = {_arr(self.integrity.forbid_inline_suppressions)}",
             "",
@@ -362,6 +372,8 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         protected_test_globs=_str_list(integ, "protected_test_globs", ("tests/**/*.py",)),
         forbid_new_skips=_bool(integ, "forbid_new_skips", True),
         forbid_assertion_reduction=_bool(integ, "forbid_assertion_reduction", True),
+        block_assertion_weakening=_bool(integ, "block_assertion_weakening", True),
+        assertion_weakening_allowlist=_str_list(integ, "assertion_weakening_allowlist", ()),
         forbid_inline_suppressions=_str_list(
             integ, "forbid_inline_suppressions", ("# noqa", "# type: ignore", "# tach-ignore")
         ),

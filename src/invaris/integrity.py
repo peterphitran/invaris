@@ -15,12 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
+from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob, matches_glob
 from invaris.snapshot import FileChange, Snapshot
+from invaris.test_ast_diff import RULE_COUNT_DECREASED, find_assertion_weakenings
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 INTEGRITY_CHECK_ID = "gate0.integrity"
-INTEGRITY_VERSION = "invaris-integrity/4"
+INTEGRITY_VERSION = "invaris-integrity/5"
 
 _CONTRACT_POSIX = CONTRACT_REL_PATH.as_posix()
 _ONBOARDING_ALLOWED_PATHS = frozenset({_CONTRACT_POSIX, ".invaris/.gitignore", "tach.toml"})
@@ -374,6 +375,12 @@ def _added_line_numbers(base_source: str | None, work_source: str) -> set[int]:
     return added
 
 
+def _weakening_allowlisted(path: str, test: str, patterns: tuple[str, ...]) -> bool:
+    bare = test.rsplit("::", 1)[-1]
+    targets = {path, f"{path}::{test}", f"{path}::{bare}"}
+    return any(matches_glob(target, pattern) for target in targets for pattern in patterns)
+
+
 def _check_test_file(
     change: FileChange, contract: Contract, *, is_conftest: bool = False
 ) -> list[Finding]:
@@ -415,6 +422,7 @@ def _check_test_file(
         except SyntaxError:
             base_tree = None
 
+    reduction_reported: set[str] = set()
     if base_tree is not None:
         base_syms = _extract_test_symbols(base_tree)
         work_syms = _extract_test_symbols(work_tree)
@@ -435,7 +443,13 @@ def _check_test_file(
                 contract.integrity.forbid_assertion_reduction
                 and bsym.kind == "function"
                 and wsym.assert_count < bsym.assert_count
+                and not _weakening_allowlisted(
+                    path,
+                    qname.replace(".", "::"),
+                    contract.integrity.assertion_weakening_allowlist,
+                )
             ):
+                reduction_reported.add(qname.replace(".", "::"))
                 findings.append(
                     Finding(
                         gate=0,
@@ -449,6 +463,30 @@ def _check_test_file(
                         ),
                     )
                 )
+
+    if contract.integrity.block_assertion_weakening and change.base_content is not None:
+        allowlist = contract.integrity.assertion_weakening_allowlist
+        for weakening in find_assertion_weakenings(
+            change.base_content, change.working_content, path
+        ):
+            if _weakening_allowlisted(path, weakening.test, allowlist):
+                continue
+            if weakening.rule == RULE_COUNT_DECREASED and weakening.test in reduction_reported:
+                continue
+            findings.append(
+                Finding(
+                    gate=0,
+                    kind="tamper",
+                    attribution="patch_introduced",
+                    location=f"{path}:{weakening.lineno}",
+                    rule=weakening.rule,
+                    summary=(
+                        f"{weakening.detail} Restore the original check, or list "
+                        f"`{path}::{weakening.test}` in "
+                        "`[integrity] assertion_weakening_allowlist`."
+                    ),
+                )
+            )
 
     if contract.integrity.forbid_new_skips:
         base_skips = Counter(

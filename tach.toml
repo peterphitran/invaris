@@ -84,7 +84,12 @@ depends_on = ["invaris.paths", "invaris.snapshot"]
 
 [[modules]]
 path = "invaris.integrity"
-depends_on = ["invaris.contract", "invaris.snapshot", "invaris.verdict"]
+depends_on = [
+    "invaris.contract",
+    "invaris.snapshot",
+    "invaris.test_ast_diff",
+    "invaris.verdict",
+]
 
 [[modules]]
 path = "invaris.staged_worktree"
