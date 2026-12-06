@@ -14,6 +14,74 @@ _SQLITE_TIMEOUT_S = 10.0
 _SQLITE_BUSY_TIMEOUT_MS = 10_000
 
 
+def _parse_coverage_context(raw_context: str) -> tuple[str | None, str]:
+    """Classify and normalize a coverage.py context string into `(nodeid, phase)`.
+
+    Phases:
+    - `"empty"`: empty / whitespace-only context (import-time execution)
+    - `"cached"`: internal Invaris merged-cache sentinel (`__invaris_cached__`)
+    - `"setup"` / `"teardown"`: pytest-cov fixture lifecycle contexts (`|setup`, `|teardown`)
+    - `"run"`: active test execution context (with trailing `|run` stripped)
+    """
+    ctx = raw_context.strip()
+    if not ctx:
+        return None, "empty"
+    if ctx == "__invaris_cached__":
+        return None, "cached"
+
+    phase = "run"
+    if ctx.endswith("|setup"):
+        ctx = ctx[:-6].strip()
+        phase = "setup"
+    elif ctx.endswith("|teardown"):
+        ctx = ctx[:-9].strip()
+        phase = "teardown"
+    elif ctx.endswith("|run"):
+        ctx = ctx[:-4].strip()
+
+    if not ctx:
+        return None, "empty"
+
+    if "::" in ctx:
+        file_part, rest = ctx.split("::", 1)
+        norm_file = normalize_posix_path(file_part)
+        if not norm_file:
+            return None, "empty"
+        return f"{norm_file}::{rest}", phase
+    norm = normalize_posix_path(ctx)
+    return (norm or None), (phase if norm else "empty")
+
+
+def normalize_coverage_context(raw_context: str) -> str | None:
+    """Return a clean test node ID for active run contexts, else `None`.
+
+    Ignores empty, cached-sentinel, `|setup`, and `|teardown` contexts and strips trailing
+    `|run` suffixes emitted by `pytest-cov --cov-context=test`.
+    """
+    nodeid, phase = _parse_coverage_context(raw_context)
+    if phase != "run":
+        return None
+    return nodeid
+
+
+def invert_impact_map(
+    impact_map: Mapping[str, Mapping[str, Sequence[int]]],
+) -> dict[tuple[str, int], list[str]]:
+    """Invert `{test_node_id: {rel_path: [lines...]}}` to `{(rel_path, line_no): [nodeids...]}`."""
+    by_line: dict[tuple[str, int], set[str]] = {}
+    for nodeid, files_map in impact_map.items():
+        if not nodeid:
+            continue
+        for rel_path, lines in files_map.items():
+            if not rel_path:
+                continue
+            for ln in lines:
+                line_no = int(ln)
+                if line_no > 0:
+                    by_line.setdefault((rel_path, line_no), set()).add(nodeid)
+    return {key: sorted(nodes) for key, nodes in sorted(by_line.items())}
+
+
 def _decode_numbits(numbits: bytes) -> list[int]:
     lines: list[int] = []
     for byte_idx, byte_val in enumerate(numbits):
@@ -66,7 +134,8 @@ def extract_typed_coverage_from_sqlite(
         if "context" not in tables or "file" not in tables:
             return {}, {}, {}, False
         contexts = {
-            int(cid): str(ctx) for cid, ctx in conn.execute("SELECT id, context FROM context")
+            int(cid): _parse_coverage_context(str(ctx))
+            for cid, ctx in conn.execute("SELECT id, context FROM context")
         }
         files = {
             int(fid): to_repo_rel_posix(str(fpath), root)
@@ -78,45 +147,55 @@ def extract_typed_coverage_from_sqlite(
                 "SELECT file_id, context_id, fromno, tono FROM arc"
             ):
                 saw_arc = True
-                ctx = contexts.get(cid)
+                parsed_ctx = contexts.get(cid)
                 rel = files.get(fid)
-                if ctx is None or not rel or ctx == "__invaris_cached__":
+                if parsed_ctx is None or not rel:
+                    continue
+                nodeid, phase = parsed_ctx
+                if phase == "cached":
                     continue
                 pair = (int(fromno), int(tono))
-                if ctx == "":
+                if phase == "empty":
                     import_arcs.setdefault(rel, set()).add(pair)
                     if pair[0] > 0:
                         import_lines.setdefault(rel, set()).add(pair[0])
                     if pair[1] > 0:
                         import_lines.setdefault(rel, set()).add(pair[1])
-                else:
-                    tfile = normalize_posix_path(ctx.split("::", 1)[0])
+                elif nodeid is not None:
+                    tfile = normalize_posix_path(nodeid.split("::", 1)[0])
                     tf_arcs.setdefault(tfile, {}).setdefault(rel, set()).add(pair)
-                    imp_s = impact_lines.setdefault(ctx, {}).setdefault(rel, set())
                     tf_s = tf_lines.setdefault(tfile, {}).setdefault(rel, set())
                     if pair[0] > 0:
-                        imp_s.add(pair[0])
                         tf_s.add(pair[0])
                     if pair[1] > 0:
-                        imp_s.add(pair[1])
                         tf_s.add(pair[1])
+                    if phase == "run":
+                        imp_s = impact_lines.setdefault(nodeid, {}).setdefault(rel, set())
+                        if pair[0] > 0:
+                            imp_s.add(pair[0])
+                        if pair[1] > 0:
+                            imp_s.add(pair[1])
         if not saw_arc and "line_bits" in tables:
             for fid, cid, numbits in conn.execute(
                 "SELECT file_id, context_id, numbits FROM line_bits"
             ):
-                ctx = contexts.get(cid)
+                parsed_ctx = contexts.get(cid)
                 rel = files.get(fid)
-                if ctx is None or not rel or not numbits or ctx == "__invaris_cached__":
+                if parsed_ctx is None or not rel or not numbits:
+                    continue
+                nodeid, phase = parsed_ctx
+                if phase == "cached":
                     continue
                 decoded = _decode_numbits(bytes(numbits))
                 if not decoded:
                     continue
-                if ctx == "":
+                if phase == "empty":
                     import_lines.setdefault(rel, set()).update(decoded)
-                else:
-                    tfile = normalize_posix_path(ctx.split("::", 1)[0])
-                    impact_lines.setdefault(ctx, {}).setdefault(rel, set()).update(decoded)
+                elif nodeid is not None:
+                    tfile = normalize_posix_path(nodeid.split("::", 1)[0])
                     tf_lines.setdefault(tfile, {}).setdefault(rel, set()).update(decoded)
+                    if phase == "run":
+                        impact_lines.setdefault(nodeid, {}).setdefault(rel, set()).update(decoded)
     except sqlite3.Error:
         return {}, {}, {}, False
     finally:
@@ -192,6 +271,67 @@ def extract_impact_mapping_from_sqlite(
         cov_data_file, repo_root
     )
     return impact_map
+
+
+def extract_covering_tests_from_sqlite(
+    cov_data_file: Path,
+    repo_root: Path,
+) -> dict[tuple[str, int], list[str]]:
+    """Map `(repo_rel_path, line_no)` to sorted covering test node IDs from `.coverage` SQLite.
+
+    Supports both branch-coverage (`arc`) and line-coverage (`line_bits`) tables, ignores empty,
+    cached-sentinel, `|setup`, and `|teardown` contexts, and strips `|run` suffixes.
+    """
+    if not cov_data_file.is_file():
+        return {}
+    root = repo_root.resolve()
+    by_line: dict[tuple[str, int], set[str]] = {}
+    try:
+        ro_uri = f"{cov_data_file.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=_SQLITE_TIMEOUT_S)
+    except (OSError, sqlite3.Error):
+        return {}
+    try:
+        conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "context" not in tables or "file" not in tables:
+            return {}
+        contexts = {
+            int(cid): normalize_coverage_context(str(ctx))
+            for cid, ctx in conn.execute("SELECT id, context FROM context")
+        }
+        files = {
+            int(fid): to_repo_rel_posix(str(fpath), root)
+            for fid, fpath in conn.execute("SELECT id, path FROM file")
+        }
+        if "arc" in tables:
+            for fid, cid, fromno, tono in conn.execute(
+                "SELECT file_id, context_id, fromno, tono FROM arc"
+            ):
+                nodeid = contexts.get(cid)
+                rel = files.get(fid)
+                if not nodeid or not rel:
+                    continue
+                if fromno > 0:
+                    by_line.setdefault((rel, int(fromno)), set()).add(nodeid)
+                if tono > 0:
+                    by_line.setdefault((rel, int(tono)), set()).add(nodeid)
+        if "line_bits" in tables:
+            for fid, cid, numbits in conn.execute(
+                "SELECT file_id, context_id, numbits FROM line_bits"
+            ):
+                nodeid = contexts.get(cid)
+                rel = files.get(fid)
+                if not nodeid or not rel or not numbits:
+                    continue
+                for ln in _decode_numbits(bytes(numbits)):
+                    if ln > 0:
+                        by_line.setdefault((rel, ln), set()).add(nodeid)
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    return {key: sorted(nodes) for key, nodes in sorted(by_line.items()) if nodes}
 
 
 def merge_coverage_into_sqlite(

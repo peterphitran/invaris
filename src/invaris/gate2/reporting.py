@@ -14,7 +14,14 @@ from invaris.ast_mutator import MutantSpec
 from invaris.contract import Contract
 from invaris.evidence.store import EvidenceDB
 from invaris.gate2.execution import merged_wall_ms
-from invaris.gate2.planning import MUTATOR_VERSION, RANKED_BY, Gate2Result
+from invaris.gate2.planning import (
+    MAX_SAMPLE_TESTS,
+    MUTATOR_VERSION,
+    RANKED_BY,
+    Gate2Result,
+    rank_tests_by_affinity,
+    select_sample_tests,
+)
 from invaris.primitives import Deadline, GateInconclusive
 from invaris.verdict import (
     CHECK_FAIL,
@@ -71,11 +78,18 @@ def mutant_record_sort_key(rec: MutantArtifactRecord) -> tuple[str, int, str, st
     )
 
 
-def mutant_finding(rec: MutantArtifactRecord, test_cmd: Sequence[str] | None) -> Finding:
+def mutant_finding(
+    rec: MutantArtifactRecord,
+    test_cmd: Sequence[str] | None,
+    *,
+    pre_ranked: bool = False,
+) -> Finding:
     base = list(test_cmd) if test_cmd else ["pytest", "-q"]
     tests = list(rec.impacted_tests)
-    if tests:
-        base.append(tests[0])
+    ordered = tests if pre_ranked else rank_tests_by_affinity(rec.file_path, tests)
+    samples = select_sample_tests(ordered, limit=MAX_SAMPLE_TESTS)
+    if samples:
+        base.append(samples[0])
     min_cmd = " ".join(shlex.quote(x) for x in base)
     line_no = rec.line_no if rec.line_no is not None else 1
     return Finding(
@@ -92,7 +106,7 @@ def mutant_finding(rec: MutantArtifactRecord, test_cmd: Sequence[str] | None) ->
         line_no=line_no,
         root_cause_hash=rec.root_cause_hash,
         affected_tests=len(tests),
-        sample_tests=tests[:1],
+        sample_tests=samples,
         minimal_cmd=min_cmd,
     )
 
@@ -193,7 +207,7 @@ def finalize_gate2_result(
         all_mutant_records.append(rec)
         if rec.status == "survived":
             if blocking:
-                blocking_findings.append(mutant_finding(rec, contract.tools.test))
+                blocking_findings.append(mutant_finding(rec, contract.tools.test, pre_ranked=True))
             else:
                 gaps.append(
                     f"advisory surviving mutant at {rec.file_path}:{rec.line_no}: "

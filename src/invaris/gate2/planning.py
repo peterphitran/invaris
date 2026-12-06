@@ -40,7 +40,11 @@ RANKED_BY = "sticky_risk"
 STICKY_PRIORITY_PINNED = 1
 STICKY_LOOKBACK_RUNS = 5
 STICKY_SCAN_RUNS = 25
+MAX_SAMPLE_TESTS = 3
 _NON_STICKY_STATUSES = frozenset({"killed"})
+_GENERIC_SRC_DIRS = frozenset({"", ".", "src", "lib", "python"})
+_GENERIC_TEST_DIRS = frozenset({"", ".", "tests", "test", "unit", "integration"})
+_GENERIC_TEST_TOKENS = frozenset({"test", "tests"})
 
 GATE2_PYTEST_BASE_FLAGS = (
     "-x",
@@ -131,6 +135,8 @@ class FileMutationPlan:
     active_test_files: frozenset[str]
     from_ast_fallback: bool
     mutants: list[MutantSpec]
+    line_covering_tests: Mapping[int, tuple[str, ...]] = field(default_factory=dict)
+    file_covering_tests: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -331,6 +337,143 @@ def select_eligible_changes(
     return eligible
 
 
+def base_test_function_id(nodeid: str) -> str:
+    """Strip parametrized `[...]` suffixes so variants of one test share a base key."""
+    return nodeid.split("[", 1)[0]
+
+
+def select_sample_tests(
+    candidates: Sequence[str],
+    *,
+    limit: int = MAX_SAMPLE_TESTS,
+) -> list[str]:
+    """Select up to `limit` concise node IDs, deduplicating parametrized test functions first."""
+    if limit <= 0:
+        return []
+    seen_bases: set[str] = set()
+    chosen: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        base = base_test_function_id(raw)
+        if base in seen_bases:
+            continue
+        seen_bases.add(base)
+        chosen.append(raw)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
+def test_affinity_key(
+    source_rel_path: str,
+    test_nodeid: str,
+    *,
+    file_covering_tests: frozenset[str] = frozenset(),
+) -> tuple[int, int, str]:
+    """Return sort key ranking tests by module/stem/path affinity to `source_rel_path`."""
+    src_p = Path(normalize_posix_path(source_rel_path))
+    raw_stem = src_p.stem.lower()
+    src_stem = (
+        src_p.parent.name.lower() if raw_stem == "__init__" and src_p.parent.name else raw_stem
+    )
+    src_dirs = {
+        part.lower() for part in src_p.parent.parts if part.lower() not in _GENERIC_SRC_DIRS
+    }
+    src_tokens = {tok for tok in src_stem.split("_") if len(tok) >= 2}
+
+    test_file, _, test_qual = test_nodeid.partition("::")
+    test_p = Path(normalize_posix_path(test_file))
+    test_stem = test_p.stem.lower()
+    clean_test_stem = test_stem
+    if clean_test_stem.startswith("test_"):
+        clean_test_stem = clean_test_stem[5:]
+    elif clean_test_stem.endswith("_test"):
+        clean_test_stem = clean_test_stem[:-5]
+    test_dirs = {
+        part.lower() for part in test_p.parent.parts if part.lower() not in _GENERIC_TEST_DIRS
+    }
+    test_tokens = {
+        tok
+        for tok in clean_test_stem.split("_")
+        if len(tok) >= 2 and tok not in _GENERIC_TEST_TOKENS
+    }
+    test_func = test_qual.split("[", 1)[0].lower()
+
+    score = 0
+    if src_stem and clean_test_stem == src_stem:
+        score += 100
+    elif (
+        len(src_stem) >= 3
+        and len(clean_test_stem) >= 3
+        and clean_test_stem.rstrip("s") == src_stem.rstrip("s")
+    ):
+        score += 85
+    elif len(src_stem) >= 3 and src_stem in clean_test_stem:
+        score += 60
+
+    shared_dirs = len(src_dirs & test_dirs)
+    score += min(50, shared_dirs * 25)
+    if len(src_stem) >= 3 and src_stem in test_dirs:
+        score += 15
+
+    token_overlap = len((src_tokens | src_dirs) & test_tokens)
+    score += min(45, token_overlap * 15)
+
+    if len(src_stem) >= 3 and src_stem in test_func:
+        score += 10
+    if test_nodeid in file_covering_tests:
+        score += 40
+
+    extra_dirs = len(test_dirs - src_dirs)
+    return (-score, extra_dirs, test_nodeid)
+
+
+def rank_tests_by_affinity(
+    source_rel_path: str,
+    candidates: Sequence[str],
+    *,
+    file_covering_tests: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Deduplicate and rank `candidates` deterministically by affinity to `source_rel_path`."""
+    unique = {c for c in candidates if c}
+    return sorted(
+        unique,
+        key=lambda nid: test_affinity_key(
+            source_rel_path,
+            nid,
+            file_covering_tests=file_covering_tests,
+        ),
+    )
+
+
+def active_test_files_for_nodes(nodes: Sequence[str]) -> frozenset[str]:
+    """Return normalized unique test file paths referenced by `nodes`."""
+    return frozenset(normalize_posix_path(n.split("::", 1)[0]) for n in nodes if n)
+
+
+def resolve_mutant_tests(
+    file_path: str,
+    line_no: int,
+    line_covering_tests: Mapping[int, Sequence[str]],
+    fallback_nodes: Sequence[str],
+    *,
+    file_covering_tests: frozenset[str] = frozenset(),
+) -> tuple[list[str], bool]:
+    """Resolve `(ordered_tests, exact_line_narrowed)` via Tier 1 line coverage or Tier 2."""
+    exact = line_covering_tests.get(line_no)
+    if exact:
+        return rank_tests_by_affinity(file_path, exact), True
+    return (
+        rank_tests_by_affinity(
+            file_path,
+            fallback_nodes,
+            file_covering_tests=file_covering_tests,
+        ),
+        False,
+    )
+
+
 def plan_file_mutations(
     eligible: Sequence[tuple[FileChange, str, bool]],
     contract: Contract,
@@ -338,7 +481,21 @@ def plan_file_mutations(
     repo_file_set: set[str],
     importers_of: Mapping[str, set[str]],
     uncovered_by_file: Mapping[str, set[int]],
+    *,
+    line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
 ) -> list[FileMutationPlan]:
+    fresh_by_file: dict[str, dict[int, set[str]]] = {}
+    if line_covering_tests:
+        for (raw_rel, raw_ln), nodes in line_covering_tests.items():
+            norm_rel = normalize_posix_path(raw_rel)
+            line_no = int(raw_ln)
+            if not norm_rel or line_no <= 0:
+                continue
+            bucket = fresh_by_file.setdefault(norm_rel, {}).setdefault(line_no, set())
+            for nid in nodes:
+                if nid and normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set:
+                    bucket.add(nid)
+
     plan: list[FileMutationPlan] = []
     for ch, tier, blocking in eligible:
         changed_l = changed_line_numbers(ch)
@@ -354,7 +511,29 @@ def plan_file_mutations(
                 and matches_any_glob(f, contract.integrity.protected_test_globs)
             )
             from_ast_fallback = True
-        uncov = uncovered_by_file.get(ch.path, set()) if impacted_nodes else set()
+        impacted_set = set(impacted_nodes)
+
+        merged_line_cov: dict[int, set[str]] = {}
+        db_line_cov = db.covering_tests_for_file(ch.path)
+        for ln, nodes in db_line_cov.items():
+            valid = [
+                nid
+                for nid in nodes
+                if normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set
+                and (from_ast_fallback or not impacted_set or nid in impacted_set)
+            ]
+            if valid:
+                merged_line_cov.setdefault(ln, set()).update(valid)
+        for ln, fresh_nodes in fresh_by_file.get(ch.path, {}).items():
+            if fresh_nodes:
+                merged_line_cov.setdefault(ln, set()).update(fresh_nodes)
+
+        per_line_tuples = {
+            ln: tuple(sorted(nodes)) for ln, nodes in sorted(merged_line_cov.items()) if nodes
+        }
+        file_cov = frozenset(nid for nodes in per_line_tuples.values() for nid in nodes)
+
+        uncov = uncovered_by_file.get(ch.path, set()) if (impacted_nodes or file_cov) else set()
         muts = generate_mutants(ch.working_content or "", ch.path, changed_l, uncovered_lines=uncov)
         if not muts:
             continue
@@ -372,6 +551,8 @@ def plan_file_mutations(
                 active_test_files=active_test_files,
                 from_ast_fallback=from_ast_fallback,
                 mutants=muts,
+                line_covering_tests=per_line_tuples,
+                file_covering_tests=file_cov,
             )
         )
     return plan

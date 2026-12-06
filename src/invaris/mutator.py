@@ -49,6 +49,7 @@ def run_gate2(
     import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
     known_counts_by_file: Mapping[str, int] | None = None,
     pytest_version: str = "",
+    line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
 ) -> Gate2Result:
     """Execute Gate 2 via `invaris.gate2.runner`, preserving module monkeypatch hooks."""
     return _run_gate2(
@@ -63,5 +64,6 @@ def run_gate2(
         import_graph=import_graph,
         known_counts_by_file=known_counts_by_file,
         pytest_version=pytest_version,
+        line_covering_tests=line_covering_tests,
         run_cmd=run_command,
     )

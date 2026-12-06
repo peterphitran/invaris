@@ -227,6 +227,28 @@ def _matches_selector(
     return False
 
 
+def _repo_rel_nodeid(item: Any) -> str | None:
+    """Return `item`'s nodeid rebased to `INVARIS_REPO_ROOT` when pytest shifts rootdir."""
+    repo_root = os.environ.get("INVARIS_REPO_ROOT", "")
+    if not repo_root:
+        return None
+    raw = str(item.nodeid).replace("\\", "/")
+    if "::" not in raw:
+        return None
+    item_path = getattr(item, "path", None) or getattr(item, "fspath", None)
+    if not item_path:
+        return None
+    try:
+        root = Path(repo_root).resolve()
+        p = Path(str(item_path))
+        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+        rel_file = resolved.relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+    _, rest = raw.split("::", 1)
+    return f"{rel_file}::{rest}"
+
+
 def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
     targets_file = os.environ.get("INVARIS_NODEIDS_FILE", "")
     if targets_file:
@@ -235,7 +257,12 @@ def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
             selected: list[Any] = []
             deselected: list[Any] = []
             for item in items:
-                if _matches_selector(str(item.nodeid), whole_files, exact_nodeids, bare_prefixes):
+                raw_nid = str(item.nodeid)
+                repo_nid = _repo_rel_nodeid(item)
+                if _matches_selector(raw_nid, whole_files, exact_nodeids, bare_prefixes) or (
+                    repo_nid is not None
+                    and _matches_selector(repo_nid, whole_files, exact_nodeids, bare_prefixes)
+                ):
                     selected.append(item)
                 else:
                     deselected.append(item)

@@ -216,6 +216,9 @@ class MutantCacheHelper:
         self,
         item: FileMutationPlan,
         mutant_fp: str,
+        *,
+        active_nodes: Sequence[str] | None = None,
+        active_test_files: frozenset[str] | None = None,
     ) -> tuple[str, str, str | None] | None:
         entry = self._db.lookup_mutant_cache(
             prod_rel_path=item.change.path,
@@ -228,11 +231,13 @@ class MutantCacheHelper:
             return None
         killer_file = str(entry["killing_test_file"])
         killer_nodeid = entry["killing_nodeid"]
+        nodes_to_check = item.impacted_nodes if active_nodes is None else active_nodes
+        files_to_check = item.active_test_files if active_test_files is None else active_test_files
         if not is_killing_test_active(
             killer_file,
             killer_nodeid,
-            item.impacted_nodes,
-            item.active_test_files,
+            nodes_to_check,
+            files_to_check,
         ):
             return None
 
@@ -323,7 +328,7 @@ def execute_mutant_pool(
             w_mirror = tmp_parent / f"worker_{worker_idx}" / "repo"
             copy_repo_to_mirror(root, w_mirror, repo_files=repo_file_list)
 
-        env_by_file: dict[int, dict[str, str]] = {}
+        env_by_key: dict[tuple[int, Path | None], dict[str, str]] = {}
         while True:
             with state_lock:
                 rem = deadline.remaining_s()
@@ -336,7 +341,8 @@ def execute_mutant_pool(
                 work = work_items[next_idx]
                 next_idx += 1
 
-            w_env = env_by_file.get(work.file_idx)
+            env_key = (work.file_idx, work.nodeids_file)
+            w_env = env_by_key.get(env_key)
             if w_env is None:
                 w_env = build_pytest_env(
                     w_mirror,
@@ -347,7 +353,7 @@ def execute_mutant_pool(
                     candidate_root=candidate_root,
                     worktree_root=w_mirror if candidate_root is not None else None,
                 )
-                env_by_file[work.file_idx] = w_env
+                env_by_key[env_key] = w_env
 
             target_file = w_mirror / work.file_path
             step_timeout = min(per_mutant_timeout, max(0.2, rem))

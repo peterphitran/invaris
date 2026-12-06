@@ -327,6 +327,36 @@ class EvidenceRunsMixin:
         ).fetchall()
         return {str(r[0]) for r in rows}
 
+    def covering_tests_for_file(self, rel_file: str) -> dict[int, list[str]]:
+        """Return `{line_no: sorted_test_node_ids}` from `test_impact_map` for `rel_file`."""
+        if not rel_file:
+            return {}
+        if self.read_only and "test_impact_map" not in existing_tables(self._conn):
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT test_node_id, covered_lines_json
+            FROM test_impact_map
+            WHERE covered_file = ?
+            """,
+            (rel_file,),
+        ).fetchall()
+        by_line: dict[int, set[str]] = {}
+        for row in rows:
+            node_id = str(row["test_node_id"] or "")
+            if not node_id:
+                continue
+            try:
+                raw_lines = json.loads(row["covered_lines_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw_lines, list):
+                continue
+            for item in raw_lines:
+                if isinstance(item, int) and not isinstance(item, bool) and item > 0:
+                    by_line.setdefault(item, set()).add(node_id)
+        return {ln: sorted(nodes) for ln, nodes in sorted(by_line.items()) if nodes}
+
     def get_stats(self) -> dict:
         tables = existing_tables(self._conn)
         if "runs" not in tables:

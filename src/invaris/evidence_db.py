@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from invaris.coverage_sqlite import (
     extract_coverage_from_sqlite,
+    extract_covering_tests_from_sqlite,
     extract_impact_mapping_from_sqlite,
     merge_coverage_into_sqlite,
+    normalize_coverage_context,
 )
 from invaris.evidence.runs import empty_stats
 from invaris.evidence.schema import (
@@ -35,8 +37,10 @@ __all__ = [
     "StaticCheckCacheEntry",
     "empty_stats",
     "extract_coverage_from_sqlite",
+    "extract_covering_tests_from_sqlite",
     "extract_impact_mapping_from_sqlite",
     "load_repo_stats",
     "merge_coverage_into_sqlite",
+    "normalize_coverage_context",
     "query_evidence",
 ]

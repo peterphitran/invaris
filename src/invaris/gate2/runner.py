@@ -22,6 +22,7 @@ from invaris.gate2.planning import (
     FileMutationPlan,
     Gate2Result,
     MutantWorkItem,
+    active_test_files_for_nodes,
     build_mirror_pytest_cmd,
     copy_repo_to_mirror,
     load_sticky_survivors,
@@ -29,6 +30,7 @@ from invaris.gate2.planning import (
     mutant_fingerprint,
     plan_file_mutations,
     pytest_flags_hash,
+    resolve_mutant_tests,
     select_eligible_changes,
     select_ranked_mutants,
 )
@@ -53,6 +55,7 @@ def run_gate2(
     import_graph: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
     known_counts_by_file: Mapping[str, int] | None = None,
     pytest_version: str = "",
+    line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
     run_cmd: Callable[..., CommandResult] = run_command,
 ) -> Gate2Result:
     """Run diff-scoped AST mutation on eligible changed hunks in an isolated working-tree copy."""
@@ -154,6 +157,7 @@ def run_gate2(
         repo_file_set,
         importers_of,
         uncovered_by_file,
+        line_covering_tests=line_covering_tests,
     )
     if not plan:
         reason = (
@@ -201,10 +205,12 @@ def run_gate2(
 
     selected_count_by_file: dict[int, int] = {i: 0 for i in range(len(plan))}
     cached_count_by_file: dict[int, int] = {i: 0 for i in range(len(plan))}
-    scheduled_raw: list[tuple[int, FileMutationPlan, MutantSpec, str]] = []
+    scheduled_raw: list[
+        tuple[int, FileMutationPlan, MutantSpec, str, list[str], frozenset[str], bool]
+    ] = []
 
     for item in plan:
-        if not item.impacted_nodes:
+        if not item.impacted_nodes and not item.file_covering_tests:
             gaps.append(f"no_impacted_tests_for_{item.tier}_risk:{item.change.path}")
 
     for ranked in selection.selected:
@@ -212,13 +218,30 @@ def run_gate2(
         item = plan[file_idx]
         m = ranked.mutant
         selected_count_by_file[file_idx] += 1
-        if not item.impacted_nodes:
+        mutant_nodes, narrowed = resolve_mutant_tests(
+            m.file_path,
+            m.line_no,
+            item.line_covering_tests,
+            item.impacted_nodes,
+            file_covering_tests=item.file_covering_tests,
+        )
+        if not mutant_nodes:
             untested_survived += 1
             survived += 1
             all_records_with_blocking.append((mutant_record(m, "survived", []), item.blocking))
             continue
+        mutant_active_files = active_test_files_for_nodes(mutant_nodes)
         m_fp = mutant_fingerprint(m)
-        hit = None if no_cache else cache_helper.lookup_hit(item, m_fp)
+        hit = (
+            None
+            if no_cache
+            else cache_helper.lookup_hit(
+                item,
+                m_fp,
+                active_nodes=mutant_nodes,
+                active_test_files=mutant_active_files,
+            )
+        )
         if hit is not None:
             tier, killer_file, killer_nodeid = hit
             killed += 1
@@ -232,7 +255,7 @@ def run_gate2(
             rec = mutant_record(
                 m,
                 "killed",
-                item.impacted_nodes,
+                mutant_nodes,
                 cached=True,
                 cache_tier=tier,
                 killing_test_file=killer_file,
@@ -240,7 +263,9 @@ def run_gate2(
             )
             all_records_with_blocking.append((rec, item.blocking))
         else:
-            scheduled_raw.append((file_idx, item, m, m_fp))
+            scheduled_raw.append(
+                (file_idx, item, m, m_fp, mutant_nodes, mutant_active_files, narrowed)
+            )
 
     cached_files = sum(
         1
@@ -255,13 +280,15 @@ def run_gate2(
         try:
             copy_repo_to_mirror(root, mirror_0, repo_files=repo_file_list)
 
-            active_file_indices = {fi for fi, _item, _m, _fp in scheduled_raw}
+            active_file_indices = {fi for fi, *_rest in scheduled_raw}
             active_plans = [plan[fi] for fi in sorted(active_file_indices)]
             all_impacted = sorted(
-                {n for item in active_plans if item.impacted_nodes for n in item.impacted_nodes}
+                {n for _fi, _item, _m, _fp, m_nodes, _af, _nar in scheduled_raw for n in m_nodes}
             )
             all_from_ast = all(
-                item.from_ast_fallback for item in active_plans if item.impacted_nodes
+                (not nar and item.from_ast_fallback)
+                for _fi, item, _m, _fp, m_nodes, _af, nar in scheduled_raw
+                if m_nodes
             )
             baseline_s = 1.0
             if all_impacted:
@@ -329,19 +356,31 @@ def run_gate2(
                     if contract.gate2.per_mutant_timeout_s is not None
                     else max(5.0, 3.0 * baseline_s)
                 )
-                plan_by_file: dict[int, tuple[list[str], Path | None]] = {}
+                plan_by_key: dict[
+                    tuple[int, tuple[str, ...], bool], tuple[list[str], Path | None]
+                ] = {}
                 orig_bytes_by_path: dict[str, bytes] = {}
                 work_items: list[MutantWorkItem] = []
-                for file_idx, item, m, m_fp in scheduled_raw:
-                    if file_idx not in plan_by_file:
+                for (
+                    file_idx,
+                    item,
+                    m,
+                    m_fp,
+                    mutant_nodes,
+                    mutant_active_files,
+                    narrowed,
+                ) in scheduled_raw:
+                    use_ast = False if narrowed else item.from_ast_fallback
+                    plan_key = (file_idx, tuple(mutant_nodes), use_ast)
+                    if plan_key not in plan_by_key:
                         m_plan = build_pytest_target_plan(
-                            item.impacted_nodes,
+                            mutant_nodes,
                             tmp_parent,
                             known_counts_by_file=known_counts_by_file,
-                            from_file_level_ast=item.from_ast_fallback,
-                            tag=f"gate2_f{file_idx}",
+                            from_file_level_ast=use_ast,
+                            tag=f"gate2_f{file_idx}_{len(plan_by_key)}",
                         )
-                        plan_by_file[file_idx] = (
+                        plan_by_key[plan_key] = (
                             build_mirror_pytest_cmd(python_exe, m_plan),
                             m_plan.nodeids_file,
                         )
@@ -349,15 +388,15 @@ def run_gate2(
                         orig_bytes_by_path[item.change.path] = (
                             mirror_0 / item.change.path
                         ).read_bytes()
-                    m_cmd, nodeids_file = plan_by_file[file_idx]
+                    m_cmd, nodeids_file = plan_by_key[plan_key]
                     work_items.append(
                         MutantWorkItem(
                             file_idx=file_idx,
                             file_path=item.change.path,
                             prod_file_hash=item.prod_file_hash,
                             blocking=item.blocking,
-                            impacted_nodes=item.impacted_nodes,
-                            active_test_files=item.active_test_files,
+                            impacted_nodes=mutant_nodes,
+                            active_test_files=mutant_active_files,
                             mutant=m,
                             mutant_fingerprint=m_fp,
                             cmd=m_cmd,

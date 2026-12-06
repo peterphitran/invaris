@@ -349,6 +349,9 @@ def verify_patch(
                         g1_result.collected_counts_by_file if g1_result is not None else None
                     ),
                     pytest_version=(g1_result.pytest_version if g1_result is not None else ""),
+                    line_covering_tests=(
+                        g1_result.covering_tests_by_line if g1_result is not None else None
+                    ),
                 )
                 if g2_result.skipped:
                     gates["gate2_diff_mutation"] = g2_result.summary_line(PASS)

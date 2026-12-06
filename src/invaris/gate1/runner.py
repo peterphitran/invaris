@@ -292,6 +292,7 @@ def run_gate1(
             ran_by_file: dict[str, list[str]] = {}
             fail_by_file: dict[str, list[dict[str, Any]]] = {}
             fresh_cov_payload_by_file: dict[str, dict[str, FileCoverage]] = {}
+            covering_tests_by_line: dict[tuple[str, int], list[str]] = {}
 
             if nodes_to_run:
                 run_out = execute_pytest_with_coverage(
@@ -326,6 +327,7 @@ def run_gate1(
                 ran_by_file = run_out.ran_by_file
                 fail_by_file = run_out.fail_by_file
                 fresh_cov_payload_by_file = run_out.fresh_cov_payload_by_file
+                covering_tests_by_line = run_out.covering_tests_by_line
 
                 if run_out.returncode in (0, 1):
                     n_ran_total = max(1, ran_tests)
@@ -527,6 +529,7 @@ def run_gate1(
                 pytest_version=pytest_ver_only,
                 python_exe=python_exe,
                 tool_version=tool_ver,
+                covering_tests_by_line=covering_tests_by_line,
             )
     except GateInconclusive as exc:
         return inconclusive_gate1(

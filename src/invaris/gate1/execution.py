@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,7 @@ from invaris.artifacts import (
 from invaris.contract import Contract
 from invaris.coverage_sqlite import (
     extract_typed_coverage_from_sqlite,
+    invert_impact_map,
     merge_coverage_into_sqlite,
 )
 from invaris.dedup import TestFailure, deduplicate_failures
@@ -58,6 +59,7 @@ class PytestRunOutput:
     fresh_cov_payload_by_file: dict[str, dict[str, FileCoverage]]
     returncode: int | None
     tool_elapsed_ms: int
+    covering_tests_by_line: dict[tuple[str, int], list[str]] = field(default_factory=dict)
 
 
 def probe_gate1_tools(
@@ -325,10 +327,13 @@ def execute_pytest_with_coverage(
 
     cov_files_norm: dict[str, FileCoverage] = {}
     fresh_cov_payload_by_file: dict[str, dict[str, FileCoverage]] = {}
+    covering_tests_by_line: dict[tuple[str, int], list[str]] = {}
     if cov_data_file.is_file():
         impact_map, fresh_raw_tf_cov, fresh_import_cov, sqlite_ok = (
             extract_typed_coverage_from_sqlite(cov_data_file, root)
         )
+        if sqlite_ok and impact_map:
+            covering_tests_by_line = invert_impact_map(impact_map)
         if cached_union_for_changed:
             merge_coverage_into_sqlite(cov_data_file, root, cached_union_for_changed)
 
@@ -399,6 +404,7 @@ def execute_pytest_with_coverage(
         fresh_cov_payload_by_file=fresh_cov_payload_by_file,
         returncode=run_res.returncode,
         tool_elapsed_ms=tool_ms,
+        covering_tests_by_line=covering_tests_by_line,
     )
 
 
