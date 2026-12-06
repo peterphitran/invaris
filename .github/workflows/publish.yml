@@ -1,0 +1,138 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package index to publish to"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+        default: testpypi
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install Python 3.11
+        run: uv python install 3.11
+
+      - name: Check tag matches package version
+        if: github.ref_type == 'tag'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as fh:
+              version = tomllib.load(fh)["project"]["version"]
+          tag = os.environ["TAG_NAME"]
+          assert tag == f"v{version}", f"tag {tag} does not match pyproject version {version}"
+          PY
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist
+          uv build --python 3.11
+
+      - name: Isolated zero-dependency install smoke test
+        run: |
+          rm -rf /tmp/invaris-smoke-venv
+          uv venv --python 3.11 /tmp/invaris-smoke-venv
+          uv pip install --python /tmp/invaris-smoke-venv/bin/python --no-deps dist/invaris-*.whl
+          /tmp/invaris-smoke-venv/bin/invaris --version
+          /tmp/invaris-smoke-venv/bin/invaris verify --help > /dev/null
+          /tmp/invaris-smoke-venv/bin/python - <<'PY'
+          import importlib.metadata as m
+          import json
+          import subprocess
+
+          reqs = [r for r in (m.requires("invaris") or []) if "extra ==" not in r]
+          assert reqs == [], f"unexpected runtime deps: {reqs}"
+
+          rpc = (
+              json.dumps(
+                  {
+                      "jsonrpc": "2.0",
+                      "id": 1,
+                      "method": "initialize",
+                      "params": {"protocolVersion": "2025-06-18"},
+                  }
+              )
+              + "\n"
+              + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+              + "\n"
+          )
+          proc = subprocess.run(
+              ["/tmp/invaris-smoke-venv/bin/invaris", "mcp"],
+              input=rpc,
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+          assert len(lines) == 2, lines
+          assert lines[0]["result"]["serverInfo"]["name"] == "invaris"
+          assert [t["name"] for t in lines[1]["result"]["tools"]] == [
+              "verify_patch",
+              "query_evidence",
+              "get_roi_stats",
+          ]
+          print("Zero-dep wheel + MCP handshake OK:", lines[0]["result"]["serverInfo"])
+          PY
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'pypi' }}
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Publish to TestPyPI
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+        run: uv publish --trusted-publishing always --publish-url https://test.pypi.org/legacy/ dist/*
+
+      - name: Publish to PyPI
+        if: github.event_name != 'workflow_dispatch' || inputs.target == 'pypi'
+        run: uv publish --trusted-publishing always dist/*

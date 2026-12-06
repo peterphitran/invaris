@@ -1,0 +1,43 @@
+[project]
+name = "invaris"
+ecosystem = "python"
+python_version = "3.11"
+
+[budgets]
+gate0_timeout_s = 60
+gate1_timeout_s = 120
+gate2_timeout_s = 180
+max_mutants_per_run = 25
+cold_start_max_tests = 400
+
+[gate1]
+strict_diff_coverage = true
+fail_on_pre_existing = false
+high_min_branch_coverage = 90
+medium_min_branch_coverage = 80
+low_min_branch_coverage = 0
+new_test_base_probe = "advisory"
+
+[gate2]
+mutate_medium = false
+strict_medium_mutation = false
+max_workers = 4
+
+[integrity]
+protected_paths = [".invaris/contract.toml", "tach.toml", "pyproject.toml"]
+protected_test_globs = ["tests/**/*.py"]
+forbid_new_skips = true
+forbid_assertion_reduction = true
+forbid_inline_suppressions = ["# noqa", "# type: ignore", "# tach-ignore"]
+
+[tools]
+lint = ["ruff", "check", "--output-format=json", "src", "tests", "experiments"]
+format = ["ruff", "format", "--check", "src", "tests", "experiments"]
+typecheck = ["mypy", "--output=json", "--no-error-summary", "src/invaris/"]
+architecture = ["tach", "check", "--exact"]
+test = ["pytest", "-q"]
+
+[risk_tiers]
+high = ["src/invaris/funnel.py", "src/invaris/verdict.py", "src/invaris/verdict_assembly.py", "src/invaris/integrity.py", "src/invaris/contract.py", "src/invaris/gate0.py", "src/invaris/snapshot.py", "src/invaris/staged_worktree.py", "src/invaris/gate1/**", "src/invaris/gate2/**", "src/invaris/evidence/**", "src/invaris/adapters/**"]
+medium = ["src/invaris/**"]
+low = ["tests/**", "docs/**", "experiments/**"]
