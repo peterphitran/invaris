@@ -159,6 +159,8 @@ class MutantArtifactRecord:
     cache_tier: str | None = None
     killing_test_file: str | None = None
     killing_nodeid: str | None = None
+    risk_score: int = 0
+    risk_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         rec: dict[str, Any] = {
@@ -183,6 +185,9 @@ class MutantArtifactRecord:
             rec["killing_test_file"] = self.killing_test_file
         if self.killing_nodeid:
             rec["killing_nodeid"] = self.killing_nodeid
+        if self.risk_score:
+            rec["risk_score"] = self.risk_score
+            rec["risk_reasons"] = list(self.risk_reasons)
         return rec
 
     @classmethod
@@ -194,6 +199,8 @@ class MutantArtifactRecord:
         raw_tier = data.get("cache_tier")
         raw_kf = data.get("killing_test_file")
         raw_kn = data.get("killing_nodeid")
+        raw_risk = data.get("risk_score")
+        raw_reasons = data.get("risk_reasons") or ()
         return cls(
             mutant_id=str(data.get("mutant_id") or ""),
             root_cause_hash=str(data.get("root_cause_hash") or ""),
@@ -210,6 +217,12 @@ class MutantArtifactRecord:
             cache_tier=str(raw_tier) if raw_tier else None,
             killing_test_file=str(raw_kf) if raw_kf else None,
             killing_nodeid=str(raw_kn) if raw_kn else None,
+            risk_score=raw_risk
+            if isinstance(raw_risk, int) and not isinstance(raw_risk, bool)
+            else 0,
+            risk_reasons=(
+                tuple(str(r) for r in raw_reasons) if isinstance(raw_reasons, (list, tuple)) else ()
+            ),
         )
 
 

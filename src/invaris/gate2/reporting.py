@@ -14,7 +14,7 @@ from invaris.ast_mutator import MutantSpec
 from invaris.contract import Contract
 from invaris.evidence.store import EvidenceDB
 from invaris.gate2.execution import merged_wall_ms
-from invaris.gate2.planning import MUTATOR_VERSION, Gate2Result
+from invaris.gate2.planning import MUTATOR_VERSION, RANKED_BY, Gate2Result
 from invaris.primitives import Deadline, GateInconclusive
 from invaris.verdict import (
     CHECK_FAIL,
@@ -55,6 +55,8 @@ def mutant_record(
         cache_tier=cache_tier if cached else None,
         killing_test_file=killing_test_file or None,
         killing_nodeid=killing_nodeid or None,
+        risk_score=m.risk_score,
+        risk_reasons=m.risk_reasons,
     )
 
 
@@ -167,6 +169,7 @@ def finalize_gate2_result(
     max_muts: int,
     total_candidates: int,
     selected_total: int,
+    sticky_survivors_pinned: int,
     evaluated_so_far: int,
     killed: int,
     survived: int,
@@ -201,7 +204,9 @@ def finalize_gate2_result(
         t_cap = contract.budgets.gate2_timeout_s
         gaps.append(
             f"mutation_budget_reached: evaluated {evaluated_so_far}/{total_candidates} "
-            f"mutants (max_mutants_per_run={max_muts}, timeout={t_cap}s)."
+            f"mutants (max_mutants_per_run={max_muts}, timeout={t_cap}s, "
+            f"selected={selected_total}/{total_candidates}, ranked_by={RANKED_BY}, "
+            f"sticky_survivors_pinned={sticky_survivors_pinned})."
         )
     if advisory_errors > 0:
         gaps.append(
@@ -316,4 +321,8 @@ def finalize_gate2_result(
         elapsed_ms=elapsed_ms,
         tool_elapsed_ms=tool_ms_total,
         mutants_artifact_path=mut_art,
+        ranked_by=RANKED_BY,
+        total_candidates=total_candidates,
+        selected_count=selected_total,
+        sticky_survivors_pinned=sticky_survivors_pinned,
     )

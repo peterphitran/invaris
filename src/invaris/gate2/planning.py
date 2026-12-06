@@ -12,8 +12,11 @@ from pathlib import Path
 
 from invaris.artifacts import (
     GATE1_DIFF_COVERAGE_ARTIFACT,
+    GATE2_MUTANTS_ARTIFACT,
     ArtifactError,
+    MutantArtifactRecord,
     read_gate1_diff_coverage,
+    read_gate2_mutants,
 )
 from invaris.ast_mutator import MutantSpec, generate_mutants
 from invaris.contract import Contract, matches_any_glob
@@ -32,6 +35,12 @@ from invaris.snapshot import (
 from invaris.verdict import CheckOutcome
 
 MUTATOR_VERSION = "invaris-mutator/1"
+
+RANKED_BY = "sticky_risk"
+STICKY_PRIORITY_PINNED = 1
+STICKY_LOOKBACK_RUNS = 5
+STICKY_SCAN_RUNS = 25
+_NON_STICKY_STATUSES = frozenset({"killed"})
 
 GATE2_PYTEST_BASE_FLAGS = (
     "-x",
@@ -83,6 +92,10 @@ class Gate2Result:
     elapsed_ms: int = 0
     tool_elapsed_ms: int = 0
     mutants_artifact_path: str = ""
+    ranked_by: str = ""
+    total_candidates: int = 0
+    selected_count: int = 0
+    sticky_survivors_pinned: int = 0
 
     def summary_line(self, gate_verdict: str) -> str:
         if self.skipped:
@@ -93,6 +106,11 @@ class Gate2Result:
             f"survived: {self.survived}",
             f"timeout: {self.timeouts}",
         ]
+        if self.total_candidates > self.selected_count:
+            parts.append(f"selected: {self.selected_count}/{self.total_candidates}")
+            parts.append(f"ranked_by: {self.ranked_by}")
+        if self.sticky_survivors_pinned:
+            parts.append(f"sticky_pinned: {self.sticky_survivors_pinned}")
         if self.unevaluated:
             parts.append(f"unevaluated: {self.unevaluated}")
         if self.mutants_cached:
@@ -357,3 +375,158 @@ def plan_file_mutations(
             )
         )
     return plan
+
+
+_MutantIdentity = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class RankedMutant:
+    file_idx: int
+    mutant: MutantSpec
+    sticky_priority: int
+
+
+@dataclass(frozen=True)
+class MutantSelection:
+    selected: list[RankedMutant]
+    total_candidates: int
+    sticky_survivors_pinned: int
+    ranked_by: str = RANKED_BY
+
+
+def mutant_identity(file_path: str, operator: str, original: str, mutated: str) -> _MutantIdentity:
+    return (file_path, operator, original, mutated)
+
+
+def mutant_rank_key(
+    sticky_priority: int, m: MutantSpec
+) -> tuple[int, int, str, int, int, str, str]:
+    return (
+        -sticky_priority,
+        -m.risk_score,
+        m.file_path,
+        m.line_no,
+        m.col_offset,
+        m.operator,
+        m.mutant_id,
+    )
+
+
+def _match_nearest_lines(previous: Sequence[int], current: Sequence[int]) -> list[tuple[int, int]]:
+    """Pair previous and current line numbers one-to-one, closest lines first."""
+    pairs = sorted(
+        (abs(prev_ln - cur_ln), prev_idx, cur_idx)
+        for prev_idx, prev_ln in enumerate(previous)
+        for cur_idx, cur_ln in enumerate(current)
+    )
+    used_prev: set[int] = set()
+    used_cur: set[int] = set()
+    matched: list[tuple[int, int]] = []
+    for _dist, prev_idx, cur_idx in pairs:
+        if prev_idx in used_prev or cur_idx in used_cur:
+            continue
+        used_prev.add(prev_idx)
+        used_cur.add(cur_idx)
+        matched.append((prev_idx, cur_idx))
+    return matched
+
+
+def resolve_unkilled_history(
+    runs_oldest_first: Sequence[Sequence[MutantArtifactRecord]],
+) -> dict[_MutantIdentity, list[int]]:
+    """Return line numbers of mutants whose newest recorded status is not `killed`.
+
+    Mutants are followed across runs by `(file, operator, snippets)` and paired by nearest line, so
+    a survivor stays the same survivor when edits shift it and a later kill clears it.
+    """
+    tracked: dict[_MutantIdentity, list[tuple[int, str]]] = {}
+    for records in runs_oldest_first:
+        by_identity: dict[_MutantIdentity, list[MutantArtifactRecord]] = {}
+        for rec in records:
+            if rec.line_no is None:
+                continue
+            ident = mutant_identity(
+                rec.file_path, rec.operator, rec.original_snippet, rec.mutated_snippet
+            )
+            by_identity.setdefault(ident, []).append(rec)
+        for ident, recs in by_identity.items():
+            known = tracked.setdefault(ident, [])
+            matched = _match_nearest_lines(
+                [ln for ln, _status in known], [r.line_no or 0 for r in recs]
+            )
+            matched_cur = {cur_idx for _prev, cur_idx in matched}
+            for prev_idx, cur_idx in matched:
+                known[prev_idx] = (recs[cur_idx].line_no or 0, recs[cur_idx].status)
+            known.extend(
+                (rec.line_no or 0, rec.status)
+                for cur_idx, rec in enumerate(recs)
+                if cur_idx not in matched_cur
+            )
+    return {
+        ident: sorted(ln for ln, status in known if status not in _NON_STICKY_STATUSES)
+        for ident, known in tracked.items()
+        if any(status not in _NON_STICKY_STATUSES for _ln, status in known)
+    }
+
+
+def load_sticky_survivors(
+    db: EvidenceDB,
+    base_sha: str,
+    *,
+    exclude_run_id: str = "",
+) -> dict[_MutantIdentity, list[int]]:
+    """Return non-killed mutants from recent Gate 2 runs on `base_sha` as sticky survivors."""
+    run_ids = db.recent_run_ids_for_base(
+        base_sha, limit=STICKY_SCAN_RUNS, exclude_run_id=exclude_run_id
+    )
+    newest_first: list[list[MutantArtifactRecord]] = []
+    for run_id in run_ids:
+        if len(newest_first) >= STICKY_LOOKBACK_RUNS:
+            break
+        path = db.runs_dir / run_id / GATE2_MUTANTS_ARTIFACT
+        if not path.is_file():
+            continue
+        try:
+            newest_first.append(read_gate2_mutants(path))
+        except ArtifactError:
+            continue
+    return resolve_unkilled_history(list(reversed(newest_first)))
+
+
+def select_ranked_mutants(
+    plan: Sequence[FileMutationPlan],
+    sticky: Mapping[_MutantIdentity, Sequence[int]],
+    max_mutants: int,
+) -> MutantSelection:
+    """Pick up to `max_mutants` by `(-sticky, -risk, path, line, col, operator, id)`."""
+    candidates = [(file_idx, m) for file_idx, item in enumerate(plan) for m in item.mutants]
+    pinned: set[str] = set()
+    if sticky:
+        by_identity: dict[_MutantIdentity, list[MutantSpec]] = {}
+        for _file_idx, m in candidates:
+            ident = mutant_identity(m.file_path, m.operator, m.original_snippet, m.mutated_snippet)
+            by_identity.setdefault(ident, []).append(m)
+        for ident, lines in sticky.items():
+            current = by_identity.get(ident)
+            if not current:
+                continue
+            for _prev_idx, cur_idx in _match_nearest_lines(lines, [m.line_no for m in current]):
+                pinned.add(current[cur_idx].mutant_id)
+    ranked = sorted(
+        (
+            RankedMutant(
+                file_idx,
+                m,
+                STICKY_PRIORITY_PINNED if m.mutant_id in pinned else 0,
+            )
+            for file_idx, m in candidates
+        ),
+        key=lambda r: mutant_rank_key(r.sticky_priority, r.mutant),
+    )
+    selected = ranked[: max(0, max_mutants)]
+    return MutantSelection(
+        selected=selected,
+        total_candidates=len(candidates),
+        sticky_survivors_pinned=sum(1 for r in selected if r.sticky_priority),
+    )

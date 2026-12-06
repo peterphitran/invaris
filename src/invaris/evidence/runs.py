@@ -147,6 +147,28 @@ class EvidenceRunsMixin:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def recent_run_ids_for_base(
+        self,
+        base_sha: str,
+        *,
+        limit: int,
+        exclude_run_id: str = "",
+    ) -> list[str]:
+        """Return up to `limit` run ids recorded against `base_sha`, newest first."""
+        if limit <= 0 or "runs" not in existing_tables(self._conn):
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT run_id
+            FROM runs
+            WHERE base_sha = ? AND run_id != ?
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT ?
+            """,
+            (base_sha, exclude_run_id, limit),
+        ).fetchall()
+        return [str(row["run_id"]) for row in rows]
+
     def record_follow_up(
         self,
         *,

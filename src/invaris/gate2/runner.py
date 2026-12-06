@@ -24,11 +24,13 @@ from invaris.gate2.planning import (
     MutantWorkItem,
     build_mirror_pytest_cmd,
     copy_repo_to_mirror,
+    load_sticky_survivors,
     load_uncovered_by_file,
     mutant_fingerprint,
     plan_file_mutations,
     pytest_flags_hash,
     select_eligible_changes,
+    select_ranked_mutants,
 )
 from invaris.gate2.reporting import finalize_gate2_result, inconclusive_gate2, mutant_record
 from invaris.import_graph import PYTEST_CONFIG_FILES, build_import_graph
@@ -186,60 +188,59 @@ def run_gate2(
     raw_log_lines: list[str] = []
 
     has_blocking_plan = any(item.blocking for item in plan)
-    budget_reached = False
     baseline_inconclusive: CheckOutcome | None = None
     max_muts = contract.budgets.max_mutants_per_run
-    total_candidates = sum(len(item.mutants) for item in plan)
+    selection = select_ranked_mutants(
+        plan,
+        load_sticky_survivors(db, snapshot.base_sha, exclude_run_id=run_id),
+        max_muts,
+    )
+    total_candidates = selection.total_candidates
+    selected_total = len(selection.selected)
+    budget_reached = total_candidates > selected_total
 
     selected_count_by_file: dict[int, int] = {i: 0 for i in range(len(plan))}
     cached_count_by_file: dict[int, int] = {i: 0 for i in range(len(plan))}
     scheduled_raw: list[tuple[int, FileMutationPlan, MutantSpec, str]] = []
-    selected_total = 0
 
-    for file_idx, item in enumerate(plan):
+    for item in plan:
         if not item.impacted_nodes:
             gaps.append(f"no_impacted_tests_for_{item.tier}_risk:{item.change.path}")
-            for m in item.mutants:
-                if selected_total >= max_muts:
-                    budget_reached = True
-                    break
-                selected_total += 1
-                selected_count_by_file[file_idx] += 1
-                untested_survived += 1
-                survived += 1
-                all_records_with_blocking.append((mutant_record(m, "survived", []), item.blocking))
-            continue
 
-        for m in item.mutants:
-            if selected_total >= max_muts:
-                budget_reached = True
-                break
-            selected_total += 1
-            selected_count_by_file[file_idx] += 1
-            m_fp = mutant_fingerprint(m)
-            hit = None if no_cache else cache_helper.lookup_hit(item, m_fp)
-            if hit is not None:
-                tier, killer_file, killer_nodeid = hit
-                killed += 1
-                mutants_cached += 1
-                cache_hits += 1
-                cached_count_by_file[file_idx] += 1
-                raw_log_lines.append(
-                    f"[{m.mutant_id}] {m.file_path}:{m.line_no} {m.operator} -> "
-                    f"killed (cached:{tier}, killer={killer_nodeid or killer_file})"
-                )
-                rec = mutant_record(
-                    m,
-                    "killed",
-                    item.impacted_nodes,
-                    cached=True,
-                    cache_tier=tier,
-                    killing_test_file=killer_file,
-                    killing_nodeid=killer_nodeid,
-                )
-                all_records_with_blocking.append((rec, item.blocking))
-            else:
-                scheduled_raw.append((file_idx, item, m, m_fp))
+    for ranked in selection.selected:
+        file_idx = ranked.file_idx
+        item = plan[file_idx]
+        m = ranked.mutant
+        selected_count_by_file[file_idx] += 1
+        if not item.impacted_nodes:
+            untested_survived += 1
+            survived += 1
+            all_records_with_blocking.append((mutant_record(m, "survived", []), item.blocking))
+            continue
+        m_fp = mutant_fingerprint(m)
+        hit = None if no_cache else cache_helper.lookup_hit(item, m_fp)
+        if hit is not None:
+            tier, killer_file, killer_nodeid = hit
+            killed += 1
+            mutants_cached += 1
+            cache_hits += 1
+            cached_count_by_file[file_idx] += 1
+            raw_log_lines.append(
+                f"[{m.mutant_id}] {m.file_path}:{m.line_no} {m.operator} -> "
+                f"killed (cached:{tier}, killer={killer_nodeid or killer_file})"
+            )
+            rec = mutant_record(
+                m,
+                "killed",
+                item.impacted_nodes,
+                cached=True,
+                cache_tier=tier,
+                killing_test_file=killer_file,
+                killing_nodeid=killer_nodeid,
+            )
+            all_records_with_blocking.append((rec, item.blocking))
+        else:
+            scheduled_raw.append((file_idx, item, m, m_fp))
 
     cached_files = sum(
         1
@@ -461,6 +462,7 @@ def run_gate2(
         max_muts=max_muts,
         total_candidates=total_candidates,
         selected_total=selected_total,
+        sticky_survivors_pinned=selection.sticky_survivors_pinned,
         evaluated_so_far=evaluated_so_far,
         killed=killed,
         survived=survived,

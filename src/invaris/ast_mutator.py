@@ -6,7 +6,7 @@ import ast
 import difflib
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _CMP_SWAPS: list[tuple[type[ast.cmpop], str, str, str]] = [
     (ast.Lt, "<", "<=", "boundary_lt_to_le"),
@@ -36,6 +36,9 @@ class MutantSpec:
     mutated_snippet: str
     mutated_source: str
     unified_diff: str
+    col_offset: int = 0
+    risk_score: int = 0
+    risk_reasons: tuple[str, ...] = ()
 
 
 def _line_byte_offsets(raw: bytes) -> list[int]:
@@ -181,6 +184,7 @@ def _make_mutant(
     mid = hashlib.sha256(
         f"{rel_path}:{line_no}:{operator}:{orig_snippet}->{mut_snippet}".encode()
     ).hexdigest()[:12]
+    col_offset = start - (raw.rfind(b"\n", 0, start) + 1)
     return MutantSpec(
         mutant_id=f"m_{mid}",
         file_path=rel_path,
@@ -191,6 +195,7 @@ def _make_mutant(
         mutated_snippet=mut_snippet.strip()[:120],
         mutated_source=mut_src,
         unified_diff=diff,
+        col_offset=col_offset,
     )
 
 
@@ -266,6 +271,202 @@ def _is_node_targeted(
     return not (ln in uncov and not (node_lines - uncov))
 
 
+RISK_TIER_HIGH = 100
+RISK_TIER_MEDIUM = 50
+RISK_TIER_LOW = 10
+_GUARD_CLAUSE_BONUS = 3
+
+_OPERATOR_WEIGHT: dict[str, int] = {
+    "boundary_eq_to_ne": 9,
+    "boundary_ne_to_eq": 9,
+    "boundary_lt_to_le": 8,
+    "boundary_le_to_lt": 8,
+    "boundary_gt_to_ge": 8,
+    "boundary_ge_to_gt": 8,
+    "bool_and_to_or": 7,
+    "bool_or_to_and": 7,
+    "bool_drop_not": 6,
+    "return_none": 5,
+    "if_cond_false": 4,
+    "if_cond_true": 4,
+    "arith_add_to_sub": 3,
+    "arith_sub_to_add": 3,
+    "arith_mul_to_div": 3,
+    "arith_div_to_mul": 3,
+    "bool_true_to_false": 1,
+    "bool_false_to_true": 1,
+}
+
+_REPR_METHODS = frozenset({"__repr__", "__str__", "__format__", "__rich_repr__"})
+_LOG_METHODS = frozenset(
+    {"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "fatal"}
+)
+_TERMINAL_STMTS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
+
+
+@dataclass(frozen=True)
+class _RiskContext:
+    in_condition: bool = False
+    in_guard_clause: bool = False
+    in_branch: bool = False
+    in_handler: bool = False
+    in_raise: bool = False
+    in_return: bool = False
+    direct_return: bool = False
+    in_function: bool = False
+    in_logging: bool = False
+    in_formatting: bool = False
+    in_repr_method: bool = False
+
+
+def _parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    return {
+        id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+    }
+
+
+def _terminal_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _is_logging_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id == "print"
+    if isinstance(func, ast.Attribute) and func.attr in _LOG_METHODS:
+        owner = _terminal_name(func.value).lower()
+        return "log" in owner or owner == "warnings"
+    return False
+
+
+def _is_str_format_call(call: ast.Call) -> bool:
+    func = call.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "format"
+        and isinstance(func.value, ast.Constant)
+        and isinstance(func.value.value, str)
+    )
+
+
+def _is_guard_clause(node: ast.If) -> bool:
+    return bool(node.body) and isinstance(node.body[-1], _TERMINAL_STMTS)
+
+
+def _risk_context(node: ast.AST, parents: dict[int, ast.AST]) -> _RiskContext:
+    parent = parents.get(id(node))
+    direct_return = isinstance(node, ast.Return) or isinstance(parent, ast.Return)
+    flags: dict[str, bool] = {
+        "in_return": isinstance(node, ast.Return),
+        "direct_return": direct_return,
+    }
+    child: ast.AST = node
+    while parent is not None:
+        if isinstance(parent, (ast.If, ast.While, ast.IfExp)):
+            if child is parent.test:
+                flags["in_condition"] = True
+                if isinstance(parent, ast.If) and _is_guard_clause(parent):
+                    flags["in_guard_clause"] = True
+            else:
+                flags["in_branch"] = True
+        elif isinstance(parent, ast.Assert):
+            if child is parent.test:
+                flags["in_condition"] = True
+                flags["in_guard_clause"] = True
+        elif isinstance(parent, ast.match_case):
+            flags["in_condition" if child is parent.guard else "in_branch"] = True
+        elif isinstance(parent, (ast.For, ast.AsyncFor)):
+            if child is not parent.iter:
+                flags["in_branch"] = True
+        elif isinstance(parent, (ast.Try, ast.TryStar)):
+            flags["in_branch"] = True
+        elif isinstance(parent, ast.ExceptHandler):
+            flags["in_handler"] = True
+        elif isinstance(parent, ast.Raise):
+            flags["in_raise"] = True
+        elif isinstance(parent, ast.Return):
+            flags["in_return"] = True
+        elif isinstance(parent, ast.Call):
+            if _is_logging_call(parent):
+                flags["in_logging"] = True
+            elif _is_str_format_call(parent):
+                flags["in_formatting"] = True
+        elif isinstance(parent, ast.JoinedStr):
+            flags["in_formatting"] = True
+        elif isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            flags["in_function"] = True
+            flags["in_repr_method"] = parent.name in _REPR_METHODS
+            break
+        elif isinstance(parent, ast.Lambda):
+            flags["in_function"] = True
+            break
+        elif isinstance(parent, ast.ClassDef):
+            break
+        child, parent = parent, parents.get(id(parent))
+    return _RiskContext(**flags)
+
+
+def _risk_tier(node: ast.AST, operator: str, ctx: _RiskContext) -> tuple[int, list[str]]:
+    if ctx.in_logging:
+        return RISK_TIER_LOW, ["logging"]
+    if ctx.in_repr_method:
+        return RISK_TIER_LOW, ["repr_method"]
+    if ctx.in_formatting:
+        return RISK_TIER_LOW, ["formatting"]
+    if ctx.in_condition:
+        reasons = ["guard_condition"]
+        if operator.startswith("boundary_"):
+            reasons.append("boundary_comparison")
+        elif operator.startswith("bool_") and operator.endswith(("_to_or", "_to_and", "_not")):
+            reasons.append("boolean_inversion")
+        if ctx.in_guard_clause:
+            reasons.append("guard_clause")
+        return RISK_TIER_HIGH, reasons
+    if ctx.in_handler:
+        return RISK_TIER_HIGH, ["exception_handler"]
+    if ctx.in_raise:
+        return RISK_TIER_HIGH, ["raise_guard"]
+    if isinstance(node, ast.If):
+        if _is_guard_clause(node):
+            return RISK_TIER_HIGH, ["guard_clause"]
+        return RISK_TIER_MEDIUM, ["control_flow_branch"]
+    if ctx.in_return and ctx.in_branch:
+        return RISK_TIER_HIGH, ["early_return"]
+    if not ctx.in_function:
+        return RISK_TIER_LOW, ["module_level"]
+    if operator.startswith("bool_") and operator.endswith(("_true_to_false", "_false_to_true")):
+        if ctx.direct_return:
+            return RISK_TIER_MEDIUM, ["return_value"]
+        return RISK_TIER_LOW, ["default_constant"]
+    if operator.startswith("boundary_"):
+        return RISK_TIER_MEDIUM, ["boundary_comparison"]
+    if ctx.in_return:
+        return RISK_TIER_MEDIUM, ["return_value"]
+    if ctx.in_branch:
+        return RISK_TIER_MEDIUM, ["control_flow_body"]
+    return RISK_TIER_MEDIUM, ["core_logic"]
+
+
+_TIER_NAMES = {RISK_TIER_HIGH: "high", RISK_TIER_MEDIUM: "medium", RISK_TIER_LOW: "low"}
+
+
+def score_mutant_risk(
+    node: ast.AST,
+    operator: str,
+    parents: dict[int, ast.AST],
+) -> tuple[int, tuple[str, ...]]:
+    """Return a deterministic integer risk score and reasons for a mutant at `node`."""
+    ctx = _risk_context(node, parents)
+    tier, reasons = _risk_tier(node, operator, ctx)
+    bonus = _GUARD_CLAUSE_BONUS if "guard_clause" in reasons else 0
+    score = tier + _OPERATOR_WEIGHT.get(operator, 0) + bonus
+    return score, (f"tier_{_TIER_NAMES[tier]}", *reasons)
+
+
 def generate_mutants(
     source: str,
     rel_path: str,
@@ -284,14 +485,16 @@ def generate_mutants(
     raw = source.encode("utf-8")
     offsets = _line_byte_offsets(raw)
     skip_ids = _collect_skip_node_ids(tree)
+    parents = _parent_map(tree)
     uncov = uncovered_lines or set()
     mutants: list[MutantSpec] = []
     seen_ids: set[str] = set()
 
-    def _add(m: MutantSpec | None) -> None:
+    def _add(node: ast.AST, m: MutantSpec | None) -> None:
         if m is not None and m.mutant_id not in seen_ids:
             seen_ids.add(m.mutant_id)
-            mutants.append(m)
+            score, reasons = score_mutant_risk(node, m.operator, parents)
+            mutants.append(replace(m, risk_score=score, risk_reasons=reasons))
 
     for node in ast.walk(tree):
         if not _is_node_targeted(node, skip_ids, changed_lines, uncov):
@@ -305,6 +508,7 @@ def generate_mutants(
             for op_cls, old_tok, new_tok, op_name in _CMP_SWAPS:
                 if isinstance(op, op_cls):
                     _add(
+                        node,
                         _mutate_infix_token(
                             raw,
                             source,
@@ -318,7 +522,7 @@ def generate_mutants(
                             new_tok,
                             op_name,
                             1,
-                        )
+                        ),
                     )
                     break
 
@@ -329,6 +533,7 @@ def generate_mutants(
                 else ("or", "and", "bool_or_to_and")
             )
             _add(
+                node,
                 _mutate_infix_token(
                     raw,
                     source,
@@ -343,7 +548,7 @@ def generate_mutants(
                     op_name,
                     2,
                     word_boundary=True,
-                )
+                ),
             )
 
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
@@ -357,6 +562,7 @@ def generate_mutants(
                 rep_bytes = new_s.encode("utf-8")
                 orig_ctx, mut_ctx = _line_context_snippets(raw, n_span[0], n_span[1], rep_bytes)
                 _add(
+                    node,
                     _make_mutant(
                         raw,
                         source,
@@ -369,7 +575,7 @@ def generate_mutants(
                         rep_bytes,
                         orig_ctx,
                         mut_ctx,
-                    )
+                    ),
                 )
 
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -379,6 +585,7 @@ def generate_mutants(
                 orig_expr = raw[n_span[0] : n_span[1]].decode("utf-8", "replace")
                 rep = f"({raw[o_span[0] : o_span[1]].decode('utf-8', 'replace')})"
                 _add(
+                    node,
                     _make_mutant(
                         raw,
                         source,
@@ -391,7 +598,7 @@ def generate_mutants(
                         rep.encode("utf-8"),
                         orig_expr,
                         rep,
-                    )
+                    ),
                 )
 
         elif isinstance(node, ast.BinOp):
@@ -402,6 +609,7 @@ def generate_mutants(
             for bin_cls, old_tok, new_tok, op_name in _BINOP_SWAPS:
                 if isinstance(node.op, bin_cls):
                     _add(
+                        node,
                         _mutate_infix_token(
                             raw,
                             source,
@@ -415,7 +623,7 @@ def generate_mutants(
                             new_tok,
                             op_name,
                             3,
-                        )
+                        ),
                     )
                     break
 
@@ -433,6 +641,7 @@ def generate_mutants(
             if v_span:
                 orig_val = raw[v_span[0] : v_span[1]].decode("utf-8", "replace")
                 _add(
+                    node,
                     _make_mutant(
                         raw,
                         source,
@@ -445,7 +654,7 @@ def generate_mutants(
                         b"None",
                         f"return {orig_val}",
                         "return None",
-                    )
+                    ),
                 )
 
         elif isinstance(node, ast.If) and not _is_guard_if(node):
@@ -456,6 +665,7 @@ def generate_mutants(
                     if orig_cond.strip() == rep_s:
                         continue
                     _add(
+                        node,
                         _make_mutant(
                             raw,
                             source,
@@ -468,7 +678,7 @@ def generate_mutants(
                             rep_s.encode("utf-8"),
                             f"if {orig_cond}:",
                             f"if {rep_s}:",
-                        )
+                        ),
                     )
 
     mutants.sort(key=lambda m: (m.priority, m.line_no, m.operator, m.mutant_id))
