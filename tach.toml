@@ -31,6 +31,10 @@ path = "invaris.ast_mutator"
 depends_on = []
 
 [[modules]]
+path = "invaris.layout"
+depends_on = []
+
+[[modules]]
 path = "invaris.paths"
 depends_on = []
 
@@ -52,7 +56,7 @@ depends_on = []
 
 [[modules]]
 path = "invaris.contract"
-depends_on = ["invaris.paths"]
+depends_on = ["invaris.layout", "invaris.paths"]
 
 [[modules]]
 path = "invaris.import_graph"
@@ -60,7 +64,7 @@ depends_on = ["invaris.paths"]
 
 [[modules]]
 path = "invaris.pytest_targets"
-depends_on = ["invaris.paths"]
+depends_on = ["invaris.layout", "invaris.paths"]
 
 [[modules]]
 path = "invaris.coverage_sqlite"
@@ -86,6 +90,7 @@ depends_on = ["invaris.contract", "invaris.snapshot", "invaris.verdict"]
 path = "invaris.staged_worktree"
 depends_on = [
     "invaris.contract",
+    "invaris.layout",
     "invaris.paths",
     "invaris.pytest_targets",
     "invaris.snapshot",

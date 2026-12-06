@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from invaris.layout import import_path_dirs
 from invaris.paths import normalize_posix_path
 
 PLUGIN_DIR = Path(__file__).resolve().parent / "_plugins"
@@ -51,8 +52,7 @@ def build_pytest_env(
     py_paths: list[str] = []
     if sitecustomize_dir is not None:
         py_paths.append(str(sitecustomize_dir))
-    if (repo_root / "src").is_dir():
-        py_paths.append(str(repo_root / "src"))
+    py_paths.extend(str(repo_root / rel) for rel in import_path_dirs(repo_root))
     py_paths.append(str(repo_root))
     if include_plugin:
         py_paths.append(str(PLUGIN_DIR))

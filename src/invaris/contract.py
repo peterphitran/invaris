@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
 from invaris.paths import strip_dot_slash
 
 CONTRACT_REL_PATH = Path(".invaris") / "contract.toml"
@@ -465,56 +467,131 @@ def _detect_project_meta(repo_root: Path) -> tuple[str, str]:
     if pyproject.is_file():
         try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            proj = data.get("project", {})
-            if isinstance(proj.get("name"), str) and proj["name"].strip():
-                name = proj["name"].strip()
-            req_py = proj.get("requires-python", "")
+        except (OSError, tomllib.TOMLDecodeError):
+            return name, pyver
+        proj = data.get("project", {})
+        poetry = (data.get("tool", {}) or {}).get("poetry", {})
+        if not isinstance(proj, dict):
+            proj = {}
+        if not isinstance(poetry, dict):
+            poetry = {}
+        for candidate in (proj.get("name"), poetry.get("name")):
+            if isinstance(candidate, str) and candidate.strip():
+                name = candidate.strip()
+                break
+        poetry_deps = poetry.get("dependencies", {})
+        poetry_python = poetry_deps.get("python") if isinstance(poetry_deps, dict) else None
+        for req_py in (proj.get("requires-python"), poetry_python):
             if isinstance(req_py, str):
                 m = re.search(r"(\d+\.\d+)", req_py)
                 if m:
                     pyver = m.group(1)
-        except (OSError, tomllib.TOMLDecodeError):
-            pass
+                    break
     return name, pyver
 
 
-def _detect_source_root(repo_root: Path) -> str:
-    if (repo_root / "src").is_dir():
-        return "src"
-    return "."
+def _detect_source_roots(repo_root: Path) -> list[str]:
+    roots = import_path_dirs(repo_root)
+    return roots if roots else ["."]
 
 
-def _detect_typecheck_cmd(source_root: str, repo_root: Path | None = None) -> tuple[str, ...]:
-    target = source_root if source_root != "." else "."
+_NAMESPACE_SCAN_SKIP = frozenset(
+    {"__pycache__", "node_modules", "venv", "build", "dist", "site-packages", *TEST_DIR_NAMES}
+)
+_NAMESPACE_SCAN_MAX_DEPTH = 4
+
+
+def _has_namespace_package_dirs(repo_root: Path) -> bool:
+    """True when a non-test directory holds `.py` files but lacks `__init__.py`."""
+    base_depth = len(repo_root.parts)
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        here = Path(dirpath)
+        depth = len(here.parts) - base_depth
+        dirnames[:] = (
+            [d for d in dirnames if not d.startswith(".") and d not in _NAMESPACE_SCAN_SKIP]
+            if depth < _NAMESPACE_SCAN_MAX_DEPTH
+            else []
+        )
+        if depth == 0:
+            continue
+        if "__init__.py" not in filenames and any(f.endswith(".py") for f in filenames):
+            return True
+    return False
+
+
+def _mypy_cmd(target: str, source_roots: Sequence[str], repo_root: Path | None) -> tuple[str, ...]:
+    flags = ["--output=json", "--no-error-summary"]
+    if repo_root is not None and source_roots == ["."] and _has_namespace_package_dirs(repo_root):
+        flags.append("--explicit-package-bases")
+    return ("mypy", *flags, target)
+
+
+def _detect_typecheck_cmd(
+    source_roots: Sequence[str], repo_root: Path | None = None
+) -> tuple[str, ...]:
+    target = source_roots[0] if len(source_roots) == 1 else "."
     if _find_in_repo_venv("pyright", repo_root):
         return ("pyright", "--outputjson")
     if _find_in_repo_venv("mypy", repo_root):
-        return ("mypy", "--output=json", "--no-error-summary", target)
+        return _mypy_cmd(target, source_roots, repo_root)
     if resolve_repo_tool("pyright", repo_root):
         return ("pyright", "--outputjson")
     if resolve_repo_tool("mypy", repo_root):
-        return ("mypy", "--output=json", "--no-error-summary", target)
+        return _mypy_cmd(target, source_roots, repo_root)
     return ("pyright", "--outputjson")
 
 
-def _detect_test_globs(repo_root: Path) -> tuple[str, ...]:
+def _split_testpaths(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        items = raw.split()
+    elif isinstance(raw, list):
+        items = [x for x in raw if isinstance(x, str)]
+    else:
+        return []
+    return [x.strip().rstrip("/") for x in items if x.strip().rstrip("/")]
+
+
+def _configured_testpaths(repo_root: Path) -> list[str]:
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
         try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            tp = (data.get("tool", {}).get("pytest", {}).get("ini_options", {}) or {}).get(
-                "testpaths"
-            )
-            if isinstance(tp, str) and tp.strip():
-                return (f"{tp.strip().rstrip('/')}/**/*.py",)
-            if isinstance(tp, list) and tp and all(isinstance(x, str) and x for x in tp):
-                return tuple(f"{x.rstrip('/')}/**/*.py" for x in tp)
         except (OSError, tomllib.TOMLDecodeError):
-            pass
-    for dirname in ("tests", "testing", "test"):
-        if (repo_root / dirname).is_dir():
-            return (f"{dirname}/**/*.py",)
-    return ("tests/**/*.py",)
+            data = {}
+        ini = ((data.get("tool", {}) or {}).get("pytest", {}) or {}).get("ini_options", {})
+        if isinstance(ini, dict) and "testpaths" in ini:
+            return _split_testpaths(ini["testpaths"])
+    for filename, section in (
+        ("pytest.ini", "pytest"),
+        ("tox.ini", "pytest"),
+        ("setup.cfg", "tool:pytest"),
+    ):
+        path = repo_root / filename
+        if not path.is_file():
+            continue
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(path.read_text(encoding="utf-8"))
+        except (OSError, configparser.Error):
+            continue
+        if parser.has_option(section, "testpaths"):
+            return _split_testpaths(parser.get(section, "testpaths"))
+    return []
+
+
+def _detect_test_globs(repo_root: Path) -> tuple[str, ...]:
+    dirs = _configured_testpaths(repo_root)
+    if not dirs:
+        for dirname in TEST_DIR_NAMES:
+            if (repo_root / dirname).is_dir():
+                dirs = [dirname]
+                break
+    for rel in member_test_dirs(repo_root):
+        if rel not in dirs:
+            dirs.append(rel)
+    if not dirs:
+        return ("tests/**/*.py",)
+    return tuple(f"{d}/**/*.py" for d in dirs)
 
 
 def init_repo(
@@ -530,8 +607,8 @@ def init_repo(
         raise ContractError(f"{contract_path} already exists (pass --force to overwrite)")
 
     name, pyver = _detect_project_meta(root)
-    src_root = _detect_source_root(root)
-    typecheck_cmd = _detect_typecheck_cmd(src_root, root)
+    src_roots = _detect_source_roots(root)
+    typecheck_cmd = _detect_typecheck_cmd(src_roots, root)
     test_globs = _detect_test_globs(root)
 
     tach_path = root / "tach.toml"
@@ -539,7 +616,7 @@ def init_repo(
     will_have_tach = tach_path.exists() or (scaffold_tach and tach_available)
     arch_cmd: tuple[str, ...] | None = ("tach", "check") if will_have_tach else None
 
-    medium_glob = "src/**" if src_root == "src" else "**/*.py"
+    medium_globs = tuple(f"{r}/**" for r in src_roots) if src_roots != ["."] else ("**/*.py",)
     contract = Contract(
         project=ProjectConfig(name=name, ecosystem="python", python_version=pyver),
         integrity=IntegrityConfig(protected_test_globs=test_globs),
@@ -550,7 +627,7 @@ def init_repo(
             architecture=arch_cmd,
             test=("pytest", "-q"),
         ),
-        risk_tiers=RiskTiersConfig(high=(), medium=(medium_glob,), low=("scripts/**", "docs/**")),
+        risk_tiers=RiskTiersConfig(high=(), medium=medium_globs, low=("scripts/**", "docs/**")),
         source_path=contract_path,
     )
 
@@ -563,7 +640,8 @@ def init_repo(
     created = [str(contract_path.relative_to(root)), str(gitignore_path.relative_to(root))]
 
     if scaffold_tach and tach_available and not tach_path.exists():
-        tach_path.write_text(f'source_roots = ["{src_root}"]\n', encoding="utf-8")
+        roots_toml = ", ".join(f'"{r}"' for r in src_roots)
+        tach_path.write_text(f"source_roots = [{roots_toml}]\n", encoding="utf-8")
         created.append("tach.toml")
 
     detected_tools = {

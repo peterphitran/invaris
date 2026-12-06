@@ -26,6 +26,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Evidence schema v5 adds `runs.max_gate` so a Gate 2 run that was skipped (no high-risk hunks) is still provably a final-phase run. Existing v4 rows are backfilled from `stopped_at_gate`.
 
+### Fixed
+
+- **uv workspace monorepos.** Member `src` directories (and flat member directories) from `[tool.uv.workspace]` are now on the `PYTHONPATH` used by Gate 1, Gate 2, and `--staged` runs, so tests of packages that are not installed into the venv are collected instead of failing as `ModuleNotFoundError`. Poetry `packages[].from`, PDM `package-dir`, and setuptools `packages.find.where` roots are honored the same way.
+- **`invaris init` on monorepos.** `protected_test_globs` now covers each workspace member's `tests/` directory, `risk_tiers.medium` and the scaffolded `tach.toml` `source_roots` list every member source root, and `testpaths` is read from `pytest.ini`, `tox.ini`, and `setup.cfg` as well as `pyproject.toml`.
+- **`invaris init` on Poetry projects.** The project name and Python version now come from `[tool.poetry]` when `[project]` is absent.
+- **`invaris init` on namespace-package layouts.** Flat repos whose package directories have no `__init__.py` now get `mypy --explicit-package-bases`, which avoids a `Source file found twice` crash that made Gate 0 `INCONCLUSIVE`.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added

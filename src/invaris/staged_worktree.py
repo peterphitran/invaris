@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from invaris.contract import Contract, resolve_repo_python
+from invaris.layout import import_path_dirs
 from invaris.paths import normalize_posix_path
 from invaris.pytest_targets import PLUGIN_DIR
 from invaris.snapshot import SnapshotError
@@ -118,10 +119,7 @@ class MaterializedIndexWorktree:
         if venv_root is not None and "VIRTUAL_ENV" not in env:
             env["VIRTUAL_ENV"] = str(venv_root)
 
-        wt_src = self.wt_dir / "src"
-        wt_roots: list[str] = []
-        if wt_src.is_dir():
-            wt_roots.append(str(wt_src))
+        wt_roots = [str(self.wt_dir / rel) for rel in import_path_dirs(self.wt_dir)]
         wt_roots.append(str(self.wt_dir))
 
         kept_mypy = _strip_repo_entries(env.get("MYPYPATH", ""), self.repo_root)
