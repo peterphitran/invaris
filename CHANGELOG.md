@@ -5,7 +5,7 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-05
 
 ### Added
 
@@ -21,6 +21,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Always keeps the newest run, the newest `PASS` run, and the newest `PASS` run that ran through Gate 2.
 - **`invaris status [--require-final] [--base REF] [--json]`.** A strictly read-only Stop-hook gate: exits 0 for a clean tree or when an exact-match `PASS` run through Gate 2 exists for the current `candidate_hash`, and exits 2 (fail-closed) otherwise.
 - **Stop-hook wiring in `invaris sync`.** The `claude` target merges a `Stop` hook, the `cursor` target adds `.cursor/hooks.json` plus `.cursor/hooks/invaris-stop.sh`, and the new `opencode` target writes `.opencode/plugins/invaris-stop.js`.
+- **OIDC PyPI publishing, self-dogfooding contract, and Milestone 6 harness plumbing.**
+  - Added two-job `.github/workflows/publish.yml` (`build` with zero-dep wheel + MCP smoke test and `publish` using PyPI/TestPyPI OIDC trusted publishing with zero stored credentials).
+  - Checked in Invaris's own `.invaris/contract.toml` (protecting `.invaris/contract.toml`, `tach.toml`, `pyproject.toml`, and `.github/workflows/**`) and added `experiments/v1_m6/run_m6.py` for Milestone 6 budget-ladder and advisor evaluations.
 
 ### Changed
 

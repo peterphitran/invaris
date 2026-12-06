@@ -2,15 +2,18 @@
 
 Invaris verifies Python patches locally for coding agents. It replaces repeated `ruff`, `mypy`, and full-suite `pytest` runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 183 automated tests.
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 271 automated tests.
 
 ## Quick start
 
 Before you run Invaris, install the verification tools your project uses (`ruff`, `pytest`, `coverage`, and either `pyright` or `mypy`, plus optional `tach`). Invaris checks `.venv/bin` and `venv/bin` inside your repository for those binaries before falling back to `PATH`.
 
-1. Install Invaris with `uv` or `pip`.
+1. Install or run Invaris with `uv` or `pip`.
 
 ```bash
+# Run directly once published on PyPI:
+uvx invaris --version
+# Or install globally:
 uv tool install git+https://github.com/peterphitran/invaris.git
 # or with pip:
 pip install git+https://github.com/peterphitran/invaris.git
@@ -24,7 +27,7 @@ uv pip install .
 invaris init
 ```
 
-3. Generate the Git pre-commit hook (runs `invaris verify --staged --max-gate 0` against staged index changes only) and agent instructions (`AGENTS.md`, `CLAUDE.md` when present or requested via `--targets claude-md`, Claude Code, and Cursor).
+3. Generate the Git pre-commit hook (runs `invaris verify --staged --max-gate 0` against staged index changes only), agent instructions (`AGENTS.md`, `CLAUDE.md` when present or requested via `--targets claude-md`), and `Stop` hooks (`invaris status --require-final` for Claude Code, Cursor, and OpenCode).
 
 ```bash
 invaris sync
@@ -44,9 +47,12 @@ invaris verify --staged --max-gate 0
 
 # Pull request check from the branch fork point (merge-base with origin/main)
 invaris verify --base origin/main --phase final --json
+
+# Read-only Stop-hook gate: exits 0 only if the tree is clean or has a matching final PASS
+invaris status --require-final
 ```
 
-In GitHub Actions, check out with `fetch-depth: 0` and use the composite action in this repository (`action.yml`); `docs/v1/ci-github-actions.yml` is a ready-to-copy workflow. The action writes the verdict to the job summary and exposes `verdict`, `base-sha`, and `run-id` outputs.
+In GitHub Actions, check out with `fetch-depth: 0` and use the composite action in this repository (`action.yml`); `docs/v1/ci-github-actions.yml` is a ready-to-copy workflow. The action writes the verdict to the job summary, emits `::error` annotations for findings, and exposes `verdict`, `stopped-at-gate`, `base-sha`, `run-id`, `finding-count`, `exit-code`, and `verdict-json` outputs.
 
 Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to do next. `invaris verify --phase final --json` returns a structured verdict like this example:
 
@@ -72,7 +78,9 @@ Use these follow-up commands when you need detail beyond the compact verdict:
 
 - To view a finding's minimal reproducer command, run `invaris repro <run_id> <finding_id>`. Add `--exec` to execute that command directly.
 - To inspect stored evidence without opening raw logs, run `invaris query <query_type> --run-id <run_id>` with one of `list_runs`, `finding_detail`, `uncovered_lines`, `mutant_diff`, or `raw_log_slice`.
+- To check without running tools whether the current working tree already has a matching final-phase `PASS`, run `invaris status --require-final` (exits 0 on a clean tree or matching Gate 2 `PASS`, exits 2 otherwise).
 - To view cumulative cache hits, skipped tests, and time spent inside Invaris versus underlying tools, run `invaris stats`.
+- To bound `.invaris/` disk usage, run `invaris gc` (supports `--dry-run`, `--max-runs`, `--max-age-days`, and `--max-db-mb`; always retains the newest run, newest `PASS`, and newest final `PASS`).
 
 ## How the three gates work
 

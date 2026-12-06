@@ -24,7 +24,7 @@ strict_medium_mutation = false
 max_workers = 4
 
 [integrity]
-protected_paths = [".invaris/contract.toml", "tach.toml", "pyproject.toml"]
+protected_paths = [".invaris/contract.toml", "tach.toml", "pyproject.toml", ".github/workflows/**"]
 protected_test_globs = ["tests/**/*.py"]
 forbid_new_skips = true
 forbid_assertion_reduction = true
