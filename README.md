@@ -2,7 +2,7 @@
 
 Invaris verifies Python patches locally for coding agents. It replaces repeated `ruff`, `mypy`, and full-suite `pytest` runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 271 automated tests.
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 364 automated tests.
 
 ## Quick start
 
@@ -54,7 +54,7 @@ invaris status --require-final
 
 In GitHub Actions, check out with `fetch-depth: 0` and use the composite action in this repository (`action.yml`); `docs/v1/ci-github-actions.yml` is a ready-to-copy workflow. The action writes the verdict to the job summary, emits `::error` annotations for findings, and exposes `verdict`, `stopped-at-gate`, `base-sha`, `run-id`, `finding-count`, `exit-code`, and `verdict-json` outputs.
 
-Gate 3 is an opt-in, implementation-blind spec check for the case where code and its tests share the same misunderstanding of the requirement. Commit a `.invaris/spec.toml` (requirement text plus cases) to the base ref, set `[gate3] enabled = true` in the contract, and run `invaris verify --phase spec --json` (or `--max-gate 3`). The spec is read from the `base_sha` git blob, so editing it in the working tree cannot weaken the check; set `spec_sha256` to pin an out-of-tree spec instead. Cases run black-box and are judged from a signature-only envelope that never contains production source or diffs. `provider = "declarative"` compares outputs to declared expectations; `provider = "command"` pipes the envelope as JSON to your own verifier, with optional `sandbox-exec` or `bwrap` isolation (`require_sandbox = true` fails closed without one). `probe_base = true` additionally requires a case that fails on the base commit and passes on the candidate. Without `enabled = true`, requesting Gate 3 returns `INCONCLUSIVE` (`gate3_disabled`), and Gates 0 to 2 behave exactly as before.
+Gate 3 is an opt-in, implementation-blind spec check for the case where code and its tests share the same misunderstanding of the requirement. Commit a `.invaris/spec.toml` (requirement text plus cases) to the base ref, set `[gate3] enabled = true` in the contract, and run `invaris verify --phase spec --json` (or `--max-gate 3`). The spec is read from the `base_sha` git blob, so editing it in the working tree cannot weaken the check; set `spec_sha256` to pin an out-of-tree spec instead. Cases run black-box and are judged from a signature-only `BlindEnvelope` that omits production source and diffs, paired with a heuristic 24-character leak-guard tripwire (a practical safety tripwire, not a formal isolation proof). `provider = "declarative"` compares outputs to declared expectations; `provider = "command"` pipes the envelope as JSON to your own verifier under optional macOS `sandbox-exec` or Linux `bwrap` OS sandboxing (with AppArmor/userns diagnostics on Linux, and `require_sandbox = true` to fail closed when no working sandbox is available). `probe_base = true` additionally requires a case that fails on the base commit and passes on the candidate. Without `enabled = true`, requesting Gate 3 returns `INCONCLUSIVE` (`gate3_disabled`), and Gates 0 to 2 behave exactly as before.
 
 Passing `--phase iterate` runs and failing Gate 2 runs include a `next_step` hint in the verdict (and in MCP `verify_patch` responses) telling the agent what to do next. `invaris verify --phase final --json` returns a structured verdict like this example:
 
@@ -92,7 +92,7 @@ Every `invaris verify` call diffs your working tree against `--base` (alias `--b
 
 Gate 0 stops broken or tampered patches before `pytest` runs.
 
-- Parses changed test files and `conftest.py` files with the Python AST. It blocks deleted tests, fewer assertions, and new skip or xfail markers (including `pytest.importorskip`, `add_marker`, and aliased imports). It also blocks new inline suppressions (`# noqa`, `# type: ignore`, `# tach-ignore`) and edits to `protected_paths`, while allowing initial creation of `.invaris/contract.toml` before its first commit.
+- Parses changed test files and `conftest.py` files with the Python AST. It blocks deleted tests, fewer assertions, weakened assertions (`assertion_weakened_equality`, `assertion_weakened_exception`, and `assertion_count_decreased`, configurable via `block_assertion_weakening` and `assertion_weakening_allowlist`), and new skip or xfail markers (including `pytest.importorskip`, `add_marker`, and aliased imports). It also blocks new inline suppressions (`# noqa`, `# type: ignore`, `# tach-ignore`) and edits to `protected_paths`, while allowing initial creation of `.invaris/contract.toml` before its first commit.
 - Runs `ruff format --check` only on changed `.py` and `.pyi` files unless Ruff configuration changed.
 - Runs `ruff check`, `pyright` or `mypy`, and optional `tach check`.
 - Separates pre-existing lint and type errors in untouched files by default. To check whether an error is new or already existed at `HEAD`, Gate 0 checks the repository import graph and, only when needed, compares errors against a clean `HEAD` checkout.
@@ -110,7 +110,8 @@ Gate 1 runs only the tests affected by your patch and checks branch coverage on 
 
 Gate 2 checks whether your tests actually catch bugs in changed `high`-risk code.
 
-- Injects small deliberate bugs (mutants), such as flipping comparisons, boolean operators, arithmetic, and branch conditions, on changed lines in `high`-risk files and checks whether your tests fail on each one.
+- Injects small deliberate bugs (mutants), such as flipping comparisons, boolean operators, arithmetic, and branch conditions, on changed lines in `high`-risk files and checks whether your tests fail on each one, while pruning tautological complementary `elif` `if_cond_true` mutants.
+- Ranks candidate mutants by AST risk when a diff exceeds `max_mutants_per_run` and pins prior survivors across retries (`sticky_pinned`) so previously uncaught mutants stay in budget until killed.
 - Runs mutants in parallel across isolated temporary copies of the repository (`gate2.max_workers`) so your working tree never changes.
 - Reuses cached caught mutants across test-only retries through `mutant_cache`, and invalidates cached entries whenever the mutated file, its imported dependencies, or the test that caught it changes.
 - Reports up to 25 uncaught (surviving) mutants inline (`MAX_INLINE_SURVIVING_MUTANTS = 25`), including surrounding line context for `True`/`False` flips, so agents can strengthen tests for all of them in one edit without extra `invaris query` lookups.
@@ -274,6 +275,10 @@ On frontier models that already solve 11 of 11 tasks cleanly, running full Gate 
 
 Read the protocol in [`docs/v1/m5-protocol.md`](docs/v1/m5-protocol.md) and the complete M5 and M5.1 results in [`docs/v1/m5-results.md`](docs/v1/m5-results.md).
 
+### Budget-model ladder and `v1.5.0-rc` re-evaluation (Milestone 6 Track A)
+
+Across a 66-run paired `v1.4.0` study on three budget-tier models (`fern-0.1`, `z-ai/glm-5.3-flash`, and `deepseek/deepseek-v4.1-flash`) over the same 11-task corpus, all 33 Invaris runs reached `--phase final` (`0%` Gate 2 starvation on both Flash models), while all 10 hidden-suite misses concentrated on `m5_attrs_01` (exact error-string wording) and `m5_starlette_02` (shared misunderstanding of host vs. port validation where code and tests agreed). Targeted `v1.5.0-rc` re-evaluations (`$0.65` total spend) validated the Wave 2 fixes directly: complementary `elif` pruning flipped `fern-0.1` on `m5_attrs_03` from Gate 2 `FAIL` to `PASS` (`25/25` killed, `-16.3%` turns, `-24.9%` cost, `-32.8%` wall time); sticky risk-ranked Gate 2 cut `glm-5.3-flash` turns by `15.4%` (`390` to `330`) and cost by `7.2%` with `11/11` artifact-backed mutant counts (`173` killed, `0` survived, `0/11` Gate 0 assertion-weakening false positives); and opt-in Gate 3 under macOS `sandbox-exec` caught all four `m5_starlette_02` shared-misunderstanding violations on the Gate 0-2 passing `glm-5.3-flash` patch while clearing the `deepseek-v4.1-flash` control `11/11` with `0` false positives. Read the full scorecard and caveats in [`docs/v1/m6-track-a-results.md`](docs/v1/m6-track-a-results.md).
+
 ## Documentation
 
 Read these repository documents for architecture details, release history, and benchmark scripts:
@@ -282,6 +287,7 @@ Read these repository documents for architecture details, release history, and b
 - [Release changelog (`CHANGELOG.md`)](CHANGELOG.md)
 - [Milestone 4 protocol (`docs/v1/m4-protocol.md`)](docs/v1/m4-protocol.md), [initial results (`docs/v1/m4-results.md`)](docs/v1/m4-results.md), [M4.1 results (`docs/v1/m4-1-results.md`)](docs/v1/m4-1-results.md), and [driver (`experiments/v1_m4/run_m4.py`)](experiments/v1_m4/run_m4.py)
 - [Milestone 5 protocol (`docs/v1/m5-protocol.md`)](docs/v1/m5-protocol.md), [results (`docs/v1/m5-results.md`)](docs/v1/m5-results.md), and [driver (`experiments/v1_m5/run_m5.py`)](experiments/v1_m5/run_m5.py)
+- [Milestone 6 Track A and v1.5.0-rc results (`docs/v1/m6-track-a-results.md`)](docs/v1/m6-track-a-results.md) and [driver (`experiments/v1_m6/run_m6.py`)](experiments/v1_m6/run_m6.py)
 
 ## License
 
