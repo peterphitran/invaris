@@ -8,6 +8,7 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -1165,3 +1166,190 @@ def test_m6_cmd_run_propagates_circuit_breaker_across_arms(
     ]
     out = json.loads(capsys.readouterr().out)
     assert out["run_count"] == 2
+
+
+def test_m6_claude_rate_limit_detection_and_halt(
+    m6: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    allowed_events = [
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "overageStatus": "rejected",
+            },
+        },
+        _executor_only_result(),
+    ]
+    assert (
+        m6._detect_claude_rate_limit(
+            stdout=json.dumps(allowed_events),
+            stderr="",
+            returncode=0,
+            events=allowed_events,
+            result_obj=allowed_events[-1],
+        )
+        is None
+    )
+
+    rejected_events = [
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "resetsAt": 1796596200,
+            },
+        },
+        {**_executor_only_result(), "is_error": True, "result": "You've hit your limit"},
+    ]
+    reason = m6._detect_claude_rate_limit(
+        stdout=json.dumps(rejected_events),
+        stderr="",
+        returncode=1,
+        events=rejected_events,
+        result_obj=rejected_events[-1],
+    )
+    assert reason is not None and "status=rejected" in reason
+
+    text_reason = m6._detect_claude_rate_limit(
+        stdout="Error 429: rate limit exceeded",
+        stderr="",
+        returncode=1,
+    )
+    assert text_reason is not None and "429" in text_reason
+
+    # Verify cmd_run halts without recording the rate-limited task or running remaining tasks/arms
+    state_root = tmp_path / "trackb"
+    executed: list[tuple[str, str]] = []
+
+    def fake_prepare(task: Any, arm: str, state: dict, prompt_version: str) -> None:
+        tid = str(task.task_id)
+        state["tasks"][tid] = {
+            "workspace": str(tmp_path / f"{tid}_{arm}"),
+            "prompt": "",
+            "hidden_patch": "",
+        }
+
+    def fake_execute(task_id: str, arm: str, args: object, state: dict) -> dict:
+        executed.append((task_id, arm))
+        if task_id == "m5_werkzeug_02":
+            raise m6.ClaudeRateLimitError("rate_limit_event status=rejected")
+        return _record(task_id, arm, usd=0.25)
+
+    monkeypatch.setattr(m6, "prepare_task", fake_prepare)
+    monkeypatch.setattr(m6, "execute_task", fake_execute)
+
+    args = m6.parse_args(
+        [
+            "run",
+            "--track",
+            "B",
+            "--arm",
+            "all",
+            "--backend",
+            "claude-code",
+            "--model",
+            "claude-haiku-5-5",
+            "--advisor-model",
+            "claude-opus-5-5",
+            "--tasks",
+            "m5_werkzeug_01",
+            "m5_werkzeug_02",
+            "m5_werkzeug_03",
+            "--state-dir",
+            str(state_root),
+            "--circuit-breaker-usd",
+            "18.00",
+        ]
+    )
+    assert m6.cmd_run(args) == 2
+    assert executed == [("m5_werkzeug_01", "baseline"), ("m5_werkzeug_02", "baseline")]
+    err = capsys.readouterr().err
+    assert "HALTING on Claude rate limit" in err
+
+    saved = m6.load_state(state_root / "baseline")
+    assert list(saved["runs"]) == ["m5_werkzeug_01:baseline"]
+    assert not (state_root / "invaris" / "state.json").exists()
+
+
+def test_m6_batched_resume_preserves_state_avoids_double_count_and_expands_scorecard(
+    m6: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "trackb"
+
+    def fake_prepare(task: Any, arm: str, state: dict, prompt_version: str) -> None:
+        tid = str(task.task_id)
+        state["tasks"][tid] = {
+            "workspace": str(tmp_path / f"{tid}_{arm}"),
+            "prompt": "",
+            "hidden_patch": "",
+        }
+
+    def fake_execute(task_id: str, arm: str, args: object, state: dict) -> dict:
+        return _record(task_id, arm, usd=1.0)
+
+    monkeypatch.setattr(m6, "prepare_task", fake_prepare)
+    monkeypatch.setattr(m6, "execute_task", fake_execute)
+
+    batch1 = m6.parse_args(
+        [
+            "run",
+            "--track",
+            "B",
+            "--arm",
+            "all",
+            "--backend",
+            "claude-code",
+            "--model",
+            "claude-haiku-5-5",
+            "--advisor-model",
+            "claude-opus-5-5",
+            "--tasks",
+            "m5_werkzeug_01",
+            "--state-dir",
+            str(state_root),
+            "--prior-spent-usd",
+            "0.0",
+            "--circuit-breaker-usd",
+            "8.50",
+        ]
+    )
+    assert m6.cmd_run(batch1) == 0
+
+    # Batch 2 passes cumulative $4.00 from Batch 1; circuit breaker is $8.50 so all 4 arms must run
+    batch2 = m6.parse_args(
+        [
+            "run",
+            "--track",
+            "B",
+            "--arm",
+            "all",
+            "--backend",
+            "claude-code",
+            "--model",
+            "claude-haiku-5-5",
+            "--advisor-model",
+            "claude-opus-5-5",
+            "--tasks",
+            "m5_starlette_01",
+            "--state-dir",
+            str(state_root),
+            "--prior-spent-usd",
+            "4.00",
+            "--circuit-breaker-usd",
+            "8.50",
+        ]
+    )
+    assert m6.cmd_run(batch2) == 0
+
+    # Parent state dir expands all 4 arm subdirs and preserves both batches (8 records total)
+    records, _ver = m6.records_from_state_dirs([state_root])
+    assert len(records) == 8
+    by_arm = {arm: [r["task_id"] for r in records if r["arm"] == arm] for arm in m6.ARMS}
+    for arm in m6.ARMS:
+        assert sorted(by_arm[arm]) == ["m5_starlette_01", "m5_werkzeug_01"]

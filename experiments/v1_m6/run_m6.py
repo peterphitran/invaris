@@ -798,6 +798,53 @@ def prepare_task(task: Any, arm: str, state: dict[str, Any], prompt_version: str
     }
 
 
+class ClaudeRateLimitError(RuntimeError):
+    """Raised when claude-code hits a rate-limit, quota, or 429 error."""
+
+
+_RATE_LIMIT_RE = re.compile(
+    r"(rate[\s_-]*limit|429|quota[\s_-]*exceeded|usage[\s_-]*limit|"
+    r"hit your limit|out of extra usage|too many requests|"
+    r"overloaded_error|credit balance is too low)",
+    re.IGNORECASE,
+)
+
+
+def _detect_claude_rate_limit(
+    *,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    events: Sequence[dict[str, Any]] | None = None,
+    result_obj: dict[str, Any] | None = None,
+) -> str | None:
+    if events:
+        for ev in events:
+            if ev.get("type") != "rate_limit_event":
+                continue
+            info = ev.get("rate_limit_info")
+            if not isinstance(info, dict):
+                continue
+            status = str(info.get("status") or "").lower()
+            if status == "rejected":
+                rl_type = str(info.get("rateLimitType") or "unknown")
+                resets_at = info.get("resetsAt")
+                return f"rate_limit_event status=rejected type={rl_type} resetsAt={resets_at}"
+    is_error = bool(result_obj.get("is_error")) if isinstance(result_obj, dict) else False
+    if returncode == 0 and not is_error and result_obj is not None:
+        return None
+    result_text = str(result_obj.get("result") or "") if isinstance(result_obj, dict) else ""
+    for source, text in (
+        ("result", result_text),
+        ("stderr", stderr),
+        ("stdout", "" if result_obj is not None else stdout),
+    ):
+        if text and _RATE_LIMIT_RE.search(text):
+            snippet = " ".join(text.split())[:240]
+            return f"{source}: {snippet}"
+    return None
+
+
 def run_claude_code(
     prompt: str, ws: Path, args: argparse.Namespace, advisor_model: str | None
 ) -> dict[str, Any]:
@@ -825,10 +872,15 @@ def run_claude_code(
     if res.stderr:
         (transcripts / f"{ws.name}.stderr.txt").write_text(res.stderr, encoding="utf-8")
     try:
-        parsed = parse_claude_code_result(
-            res.stdout, executor_model=args.model, advisor_model=advisor_model
-        )
+        result_obj, events = _parse_claude_code_payload(res.stdout)
     except ValueError as exc:
+        rate_limit = _detect_claude_rate_limit(
+            stdout=res.stdout,
+            stderr=res.stderr,
+            returncode=res.returncode,
+        )
+        if rate_limit is not None:
+            raise ClaudeRateLimitError(rate_limit) from exc
         return {
             "backend": "claude-code",
             "error": str(exc),
@@ -836,6 +888,18 @@ def run_claude_code(
             "returncode": res.returncode,
             "wall_clock_s": round(time.monotonic() - started, 2),
         }
+    rate_limit = _detect_claude_rate_limit(
+        stdout=res.stdout,
+        stderr=res.stderr,
+        returncode=res.returncode,
+        events=events,
+        result_obj=result_obj,
+    )
+    if rate_limit is not None:
+        raise ClaudeRateLimitError(rate_limit)
+    parsed = parse_claude_code_result(
+        events, executor_model=args.model, advisor_model=advisor_model
+    )
     parsed["returncode"] = res.returncode
     return parsed
 
@@ -1010,6 +1074,7 @@ def run_arm(
     records: list[dict[str, Any]] = []
     with m5_paths(state_dir, work_root):
         state = load_state(state_dir)
+        initial_arm_spent = spent_usd(state)
         state["config"] = {
             "track": args.track,
             "arm": arm,
@@ -1023,7 +1088,12 @@ def run_arm(
         }
         save_state(state_dir, state)
         for task_id in select_tasks(args):
-            cumulative = round(base_prior + spent_usd(state), 5)
+            arm_delta = (
+                max(0.0, spent_usd(state) - initial_arm_spent)
+                if args.prior_spent_usd > 0
+                else spent_usd(state)
+            )
+            cumulative = round(base_prior + arm_delta, 5)
             if cumulative >= args.circuit_breaker_usd:
                 print(f"[m6] circuit breaker tripped at ${cumulative:.4f}", file=sys.stderr)
                 break
@@ -1032,7 +1102,10 @@ def run_arm(
                 prepare_task(m5.TASKS[task_id], arm, state, args.treatment_prompt_version)
                 save_state(state_dir, state)
             print(f"[m6] running {task_id}:{arm}", file=sys.stderr, flush=True)
-            record = execute_task(task_id, arm, args, state)
+            try:
+                record = execute_task(task_id, arm, args, state)
+            except ClaudeRateLimitError as exc:
+                raise ClaudeRateLimitError(f"{task_id}:{arm}: {exc}") from exc
             state["runs"][f"{task_id}:{arm}"] = {"record": record}
             save_state(state_dir, state)
             records.append(record)
@@ -1056,18 +1129,40 @@ def cmd_run(args: argparse.Namespace) -> int:
     arms = selected_arms(args)
     records: list[dict[str, Any]] = []
     prior_spent = args.prior_spent_usd
-    for arm in arms:
-        arm_records = run_arm(arm, args, version, len(arms), prior_spent_usd=prior_spent)
-        records.extend(arm_records)
-        prior_spent = round(prior_spent + sum(_num(r.get("billed_usd")) for r in arm_records), 5)
+    try:
+        for arm in arms:
+            arm_records = run_arm(arm, args, version, len(arms), prior_spent_usd=prior_spent)
+            records.extend(arm_records)
+            prior_spent = round(
+                prior_spent + sum(_num(r.get("billed_usd")) for r in arm_records), 5
+            )
+    except ClaudeRateLimitError as exc:
+        print(f"[m6] HALTING on Claude rate limit: {exc}", file=sys.stderr, flush=True)
+        if records:
+            print(json.dumps(compute_m6_scorecard(records, version=version), indent=2))
+        return 2
     print(json.dumps(compute_m6_scorecard(records, version=version), indent=2))
     return 0
+
+
+def _expand_state_dirs(dirs: Sequence[Path]) -> list[Path]:
+    expanded: list[Path] = []
+    for d in dirs:
+        if (d / "state.json").is_file():
+            expanded.append(d)
+            continue
+        arm_dirs = [d / arm for arm in ARMS if (d / arm / "state.json").is_file()]
+        if arm_dirs:
+            expanded.extend(arm_dirs)
+        else:
+            expanded.append(d)
+    return expanded
 
 
 def records_from_state_dirs(dirs: Sequence[Path]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     records: list[dict[str, Any]] = []
     version: dict[str, Any] = {}
-    for d in dirs:
+    for d in _expand_state_dirs(dirs):
         state = load_state(d)
         version = version or (state.get("config") or {}).get("version") or {}
         tasks = state.get("tasks") or {}
