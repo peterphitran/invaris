@@ -403,7 +403,39 @@ def _aggregate(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
 def _final_skipped(rec: dict[str, Any]) -> bool:
     if "final_phase_calls" in rec:
         return _int(rec["final_phase_calls"]) == 0
-    return not any(_int(r.get("stopped_at_gate")) >= 2 for r in rec.get("invaris_runs") or [])
+    return not any(
+        max(_int(r.get("stopped_at_gate")), _int(r.get("max_gate"))) >= 2
+        for r in rec.get("invaris_runs") or []
+    )
+
+
+def extract_gate2_counts(rec: dict[str, Any], ws: Path | None = None) -> dict[str, Any] | None:
+    """Return final Gate 2 mutant counts from record artifacts (never stdout scraping)."""
+    final = rec.get("gate2_final")
+    if isinstance(final, dict) and (
+        isinstance(final.get("killed"), int) or isinstance(final.get("survived"), int)
+    ):
+        return final
+    runs = rec.get("invaris_runs") or []
+    for run in reversed(runs):
+        counts = run.get("gate2_mutants")
+        if counts is None and ws is not None and run.get("run_id"):
+            counts = m5.read_gate2_mutant_counts(ws, str(run["run_id"]))
+        if isinstance(counts, dict) and isinstance(counts.get("killed"), int):
+            return {
+                "run_id": str(run.get("run_id") or ""),
+                "verdict": run.get("verdict"),
+                "total": int(counts.get("total", 0)),
+                "killed": int(counts["killed"]),
+                "survived": int(counts.get("survived", 0)),
+                "timeout": int(counts.get("timeout", 0)),
+                "unevaluated": int(counts.get("unevaluated", 0)),
+                "error": int(counts.get("error", 0)),
+                "source": "gate2.mutants.json",
+            }
+    if ws is not None:
+        return m5.summarize_final_gate2(ws, list(runs))
+    return None
 
 
 def _friction(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -411,6 +443,9 @@ def _friction(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     premature = 0
     gate2_failed = 0
     gate2_starved = 0
+    gate2_killed = 0
+    gate2_survived = 0
+    gate2_counted = 0
     for r in recs:
         runs = r.get("invaris_runs") or []
         last_pass = bool(runs) and runs[-1].get("verdict") == "PASS"
@@ -421,6 +456,11 @@ def _friction(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
         )
         gate2_failed += int(had_gate2_fail)
         gate2_starved += int(had_gate2_fail and starved and not last_pass)
+        g2 = extract_gate2_counts(r)
+        if g2 is not None and isinstance(g2.get("killed"), int):
+            gate2_counted += 1
+            gate2_killed += int(g2["killed"])
+            gate2_survived += int(g2.get("survived") or 0)
     return {
         "runs": len(recs),
         "final_phase_skipped": final_skipped,
@@ -430,6 +470,9 @@ def _friction(recs: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "gate2_failed_runs": gate2_failed,
         "gate2_survivor_starved_runs": gate2_starved,
         "gate2_survivor_starvation_rate_pct": _pct(gate2_starved, gate2_failed),
+        "gate2_final_runs_with_counts": gate2_counted,
+        "gate2_final_killed": gate2_killed,
+        "gate2_final_survived": gate2_survived,
     }
 
 
@@ -664,6 +707,7 @@ def build_record(
         "suppressions_by_kind": evaluation["suppressions_by_kind"],
         "diff_churn": evaluation["diff_churn"],
         "invaris_runs": evaluation.get("invaris_runs", []),
+        "gate2_final": evaluation.get("gate2_final"),
     }
 
 
@@ -824,7 +868,20 @@ def records_from_state_dirs(dirs: Sequence[Path]) -> tuple[list[dict[str, Any]],
     for d in dirs:
         state = load_state(d)
         version = version or (state.get("config") or {}).get("version") or {}
-        records.extend(r["record"] for r in state["runs"].values() if r.get("record"))
+        tasks = state.get("tasks") or {}
+        for entry in state["runs"].values():
+            rec = entry.get("record")
+            if not rec:
+                continue
+            if rec.get("gate2_final") is None and rec.get("invaris_runs"):
+                tinfo = tasks.get(rec.get("task_id") or "") or {}
+                ws_raw = tinfo.get("workspace")
+                if ws_raw:
+                    ws = Path(ws_raw)
+                    g2 = extract_gate2_counts(rec, ws=ws)
+                    if g2 is not None:
+                        rec = {**rec, "gate2_final": g2}
+            records.append(rec)
     return records, version
 
 
@@ -845,7 +902,7 @@ def _add_run_options(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--state-dir", default=None)
     sp.add_argument("--invaris-version-tag", default="")
     sp.add_argument("--max-turns", type=int, default=m5.MAX_TURNS_CAP)
-    sp.add_argument("--ladder", default=",".join(DEFAULT_LADDER))
+    sp.add_argument("--ladder", default=None)
     sp.add_argument(
         "--treatment-prompt-version",
         choices=m5.TREATMENT_PROMPT_VERSIONS,
@@ -880,9 +937,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = build_parser().parse_args(argv)
-    if hasattr(args, "backend") and args.model is None:
-        ladder = [m.strip() for m in args.ladder.split(",") if m.strip()]
-        args.model = ladder[0] if args.track == "A" and ladder else DEFAULT_MODELS[args.backend]
+    if hasattr(args, "backend"):
+        if args.ladder is None:
+            if args.model is None:
+                args.ladder = ",".join(DEFAULT_LADDER)
+                args.model = (
+                    DEFAULT_LADDER[0] if args.track == "A" else DEFAULT_MODELS[args.backend]
+                )
+            else:
+                args.ladder = (
+                    ",".join(DEFAULT_LADDER) if args.model in DEFAULT_LADDER else args.model
+                )
+        elif args.model is None:
+            ladder = [m.strip() for m in args.ladder.split(",") if m.strip()]
+            args.model = ladder[0] if args.track == "A" and ladder else DEFAULT_MODELS[args.backend]
     return args
 
 

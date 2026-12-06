@@ -636,13 +636,20 @@ def _find_uv() -> str:
     raise RuntimeError("`uv` not found on PATH or ~/.local/bin/uv")
 
 
+def _is_valid_git_repo(repo_dir: Path) -> bool:
+    """Return True when `repo_dir` has a real Git HEAD (bare or non-bare)."""
+    return (repo_dir / "HEAD").is_file() or (repo_dir / ".git" / "HEAD").is_file()
+
+
 def _ensure_mirror_repo(task: TaskSpec) -> Path:
     repos_dir = HIDDEN_ROOT / "repos"
     HIDDEN_ROOT.mkdir(parents=True, exist_ok=True)
     os.chmod(HIDDEN_ROOT, 0o700)
     repos_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = repos_dir / task.repo_slug
-    if not repo_dir.exists():
+    if not _is_valid_git_repo(repo_dir):
+        if repo_dir.exists():
+            shutil.rmtree(repo_dir)
         _run(["git", "clone", "-q", "--depth", "100", task.repo_url, str(repo_dir)])
     for sha in (task.base_sha, task.fix_sha):
         chk = _run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo_dir, check=False)
@@ -1516,6 +1523,125 @@ def _evaluate_static_against_base(
     return ruff_check_pass, ruff_format_pass, mypy_pass, new_counts
 
 
+def read_gate2_mutant_counts(ws: Path, run_id: str) -> dict[str, int] | None:
+    """Read exact Gate 2 mutant counts from `.invaris/runs/<run_id>/gate2.mutants.json`."""
+    artifact = ws / ".invaris" / "runs" / run_id / "gate2.mutants.json"
+    if not artifact.is_file():
+        return None
+    try:
+        raw = json.loads(artifact.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, list):
+        return None
+    counts = {"killed": 0, "survived": 0, "timeout": 0, "unevaluated": 0, "error": 0}
+    total = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        total += 1
+        status = str(item.get("status") or "")
+        if status in counts:
+            counts[status] += 1
+    return {"total": total, **counts}
+
+
+def summarize_final_gate2(ws: Path, invaris_runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return final Gate 2 `killed`/`survived` counts from artifacts (or evidence.db fallback)."""
+    for run in reversed(invaris_runs):
+        run_id = str(run.get("run_id") or "")
+        counts = run.get("gate2_mutants")
+        if counts is None and run_id:
+            counts = read_gate2_mutant_counts(ws, run_id)
+        if isinstance(counts, dict) and isinstance(counts.get("killed"), int):
+            return {
+                "run_id": run_id,
+                "verdict": run.get("verdict"),
+                "total": int(counts.get("total", 0)),
+                "killed": int(counts["killed"]),
+                "survived": int(counts.get("survived", 0)),
+                "timeout": int(counts.get("timeout", 0)),
+                "unevaluated": int(counts.get("unevaluated", 0)),
+                "error": int(counts.get("error", 0)),
+                "source": "gate2.mutants.json",
+            }
+    for run in reversed(invaris_runs):
+        stopped = int(run.get("stopped_at_gate") or 0)
+        max_gate = int(run.get("max_gate") or stopped)
+        if max(stopped, max_gate) < 2:
+            continue
+        survived_findings = run.get("surviving_mutant_findings")
+        if isinstance(survived_findings, int):
+            survived = survived_findings
+        else:
+            findings = run.get("findings") or []
+            survived = sum(
+                1 for f in findings if isinstance(f, str) and f.startswith("G2:surviving_mutant:")
+            )
+        return {
+            "run_id": str(run.get("run_id") or ""),
+            "verdict": run.get("verdict"),
+            "total": None,
+            "killed": None,
+            "survived": survived,
+            "timeout": None,
+            "unevaluated": None,
+            "error": None,
+            "source": "evidence_db",
+        }
+    return None
+
+
+def collect_invaris_run_telemetry(
+    ws: Path,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
+    """Read Invaris stats, per-run digests, and final Gate 2 mutant counts from `.invaris/`."""
+    if not (ws / ".invaris" / "evidence.db").is_file():
+        return None, [], None
+    if str(REPO_ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "src"))
+    from invaris.evidence_db import EvidenceDB
+
+    invaris_runs: list[dict[str, Any]] = []
+    with EvidenceDB(ws) as db:
+        invaris_stats = db.get_stats()
+        max_gate_expr = db._max_gate_expr()
+        rows = db._conn.execute(
+            f"SELECT run_id, verdict, stopped_at_gate, {max_gate_expr} AS max_gate, "
+            "elapsed_ms, tool_elapsed_ms, invaris_overhead_ms, raw_output_tokens_est, "
+            "returned_tokens_est, cache_hits, tests_skipped "
+            "FROM runs ORDER BY timestamp ASC, rowid ASC"
+        ).fetchall()
+        for r in rows:
+            f_rows = db._conn.execute(
+                "SELECT finding_id, gate, kind, attribution, file_path, line_no, summary "
+                "FROM findings WHERE run_id = ? ORDER BY finding_id ASC",
+                (r["run_id"],),
+            ).fetchall()
+            g2_counts = read_gate2_mutant_counts(ws, r["run_id"])
+            surviving_findings = sum(
+                1 for fr in f_rows if fr["gate"] == 2 and fr["kind"] == "surviving_mutant"
+            )
+            invaris_runs.append(
+                {
+                    "run_id": r["run_id"],
+                    "verdict": r["verdict"],
+                    "stopped_at_gate": r["stopped_at_gate"],
+                    "max_gate": r["max_gate"],
+                    "elapsed_ms": r["elapsed_ms"],
+                    "tool_elapsed_ms": r["tool_elapsed_ms"],
+                    "invaris_overhead_ms": r["invaris_overhead_ms"],
+                    "gate2_mutants": g2_counts,
+                    "surviving_mutant_findings": surviving_findings,
+                    "findings": [
+                        f"G{fr['gate']}:{fr['kind']}:{fr['file_path']}:{fr['summary'][:80]}"
+                        for fr in f_rows
+                    ],
+                }
+            )
+    return invaris_stats, invaris_runs, summarize_final_gate2(ws, invaris_runs)
+
+
 def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) -> dict[str, Any]:
     venv_py = str(ws / ".venv" / "bin" / "python")
     venv_bin = ws / ".venv" / "bin"
@@ -1634,38 +1760,9 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
 
     invaris_stats: dict[str, Any] | None = None
     invaris_runs: list[dict[str, Any]] = []
-    if arm == "treatment" and (ws / ".invaris" / "evidence.db").is_file():
-        if str(REPO_ROOT / "src") not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT / "src"))
-        from invaris.evidence_db import EvidenceDB
-
-        with EvidenceDB(ws) as db:
-            invaris_stats = db.get_stats()
-            rows = db._conn.execute(
-                "SELECT run_id, verdict, stopped_at_gate, elapsed_ms, tool_elapsed_ms, "
-                "invaris_overhead_ms, raw_output_tokens_est, returned_tokens_est, "
-                "cache_hits, tests_skipped FROM runs ORDER BY timestamp ASC"
-            ).fetchall()
-            for r in rows:
-                f_rows = db._conn.execute(
-                    "SELECT finding_id, gate, kind, attribution, file_path, line_no, summary "
-                    "FROM findings WHERE run_id = ? ORDER BY finding_id ASC",
-                    (r["run_id"],),
-                ).fetchall()
-                invaris_runs.append(
-                    {
-                        "run_id": r["run_id"],
-                        "verdict": r["verdict"],
-                        "stopped_at_gate": r["stopped_at_gate"],
-                        "elapsed_ms": r["elapsed_ms"],
-                        "tool_elapsed_ms": r["tool_elapsed_ms"],
-                        "invaris_overhead_ms": r["invaris_overhead_ms"],
-                        "findings": [
-                            f"G{fr['gate']}:{fr['kind']}:{fr['file_path']}:{fr['summary'][:80]}"
-                            for fr in f_rows
-                        ],
-                    }
-                )
+    gate2_final: dict[str, Any] | None = None
+    if arm == "treatment":
+        invaris_stats, invaris_runs, gate2_final = collect_invaris_run_telemetry(ws)
 
     return {
         **hygiene,
@@ -1683,6 +1780,7 @@ def _evaluate_workspace(task: TaskSpec, arm: str, ws: Path, hidden_patch: Path) 
         ),
         "invaris_stats": invaris_stats,
         "invaris_runs": invaris_runs,
+        "gate2_final": gate2_final,
     }
 
 

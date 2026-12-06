@@ -228,7 +228,16 @@ def test_m6_cli_parses_track_a_ladder(m6: ModuleType) -> None:
     assert m6.selected_arms(args) == ["baseline", "invaris"]
     m6.validate_args(args)
 
-    off_ladder = m6.parse_args(["plan", "--track", "A", "--model", "huge"])
+    # Explicit --model without --ladder is auto-accepted on Track A
+    explicit_model = m6.parse_args(["plan", "--track", "A", "--model", "google/fern-0.1"])
+    assert explicit_model.model == "google/fern-0.1"
+    assert explicit_model.ladder == "google/fern-0.1"
+    m6.validate_args(explicit_model)
+
+    # Explicit --ladder still rejects a mismatched --model
+    off_ladder = m6.parse_args(
+        ["plan", "--track", "A", "--ladder", "tiny,small", "--model", "huge"]
+    )
     with pytest.raises(SystemExit):
         m6.validate_args(off_ladder)
 
@@ -663,3 +672,206 @@ def test_m6_count_final_phase_calls_ignores_iterate_runs(m6: ModuleType) -> None
         json.dumps({"event": {"tool_call": {"name": "read", "arguments_json": {}}}}),
     ]
     assert m6.count_final_phase_calls("\n".join(lines)) == 2
+
+
+def test_m6_track_a_auto_accepts_explicit_model_without_ladder(m6: ModuleType) -> None:
+    default_args = m6.parse_args(["plan", "--track", "A"])
+    assert default_args.model == "haiku"
+    assert default_args.ladder == "haiku,sonnet"
+    m6.validate_args(default_args)
+
+    explicit = m6.parse_args(
+        ["plan", "--track", "A", "--model", "google/fern-0.1", "--tasks", "m5_attrs_03"]
+    )
+    m6.validate_args(explicit)
+    plan = m6.build_plan(explicit, {"tag": "v1.5.0"})
+    assert plan["model"] == "google/fern-0.1"
+    assert plan["ladder"] == ["google/fern-0.1"]
+
+
+def test_m5_ensure_mirror_repo_reclones_scrubbed_empty_skeleton(
+    m6: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m5 = m6.m5
+    hidden = tmp_path / "hidden"
+    monkeypatch.setattr(m5, "HIDDEN_ROOT", hidden)
+    task = m5.TASKS["m5_attrs_03"]
+
+    # Simulate macOS /tmp scrubbing leaving an empty repo skeleton with no HEAD
+    skeleton = hidden / "repos" / task.repo_slug
+    (skeleton / ".git" / "objects").mkdir(parents=True)
+
+    calls: list[list[str]] = []
+
+    class _Done:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> _Done:
+        calls.append(list(cmd))
+        if cmd[:2] == ["git", "clone"]:
+            target = Path(cmd[-1])
+            (target / ".git").mkdir(parents=True, exist_ok=True)
+            (target / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        return _Done()
+
+    monkeypatch.setattr(m5, "_run", fake_run)
+    result = m5._ensure_mirror_repo(task)
+    assert result == skeleton
+    assert any(c[:2] == ["git", "clone"] for c in calls)
+
+    # Second call sees valid .git/HEAD and reuses the repo without cloning again
+    calls.clear()
+    m5._ensure_mirror_repo(task)
+    assert not any(c[:2] == ["git", "clone"] for c in calls)
+
+    # Bare mirror with top-level HEAD is also recognized as valid
+    bare = tmp_path / "bare_repo"
+    bare.mkdir()
+    assert m5._is_valid_git_repo(bare) is False
+    (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert m5._is_valid_git_repo(bare) is True
+
+
+def test_m6_reads_gate2_killed_survived_from_artifacts_and_aggregates_scorecard(
+    m6: ModuleType, tmp_path: Path
+) -> None:
+    from invaris.evidence_db import EvidenceDB
+    from invaris.verdict import Finding
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    with EvidenceDB(ws) as db:
+        db.record_run(
+            run_id="run_iter",
+            base_sha="aaa",
+            candidate_hash="h1",
+            verdict="PASS",
+            stopped_at_gate=1,
+            max_gate=1,
+            elapsed_ms=100,
+            raw_bytes_suppressed=0,
+            returned_tokens_est=10,
+            cache_hits=0,
+        )
+        db.record_run(
+            run_id="run_g2_fail",
+            base_sha="aaa",
+            candidate_hash="h2",
+            verdict="FAIL",
+            stopped_at_gate=2,
+            max_gate=2,
+            elapsed_ms=200,
+            raw_bytes_suppressed=0,
+            returned_tokens_est=20,
+            cache_hits=0,
+        )
+        db.record_run(
+            run_id="run_g2_pass",
+            base_sha="aaa",
+            candidate_hash="h3",
+            verdict="PASS",
+            stopped_at_gate=2,
+            max_gate=2,
+            elapsed_ms=250,
+            raw_bytes_suppressed=0,
+            returned_tokens_est=25,
+            cache_hits=0,
+        )
+        db.record_findings(
+            "run_g2_fail",
+            [
+                (
+                    Finding(
+                        gate=2,
+                        kind="surviving_mutant",
+                        attribution="patch_introduced",
+                        location="src/a.py:10",
+                        rule="if_cond_true",
+                        summary="survived",
+                        file_path="src/a.py",
+                        line_no=10,
+                    ),
+                    "",
+                )
+            ],
+        )
+
+    # Write gate2.mutants.json for the two Gate 2 runs
+    fail_dir = ws / ".invaris" / "runs" / "run_g2_fail"
+    fail_dir.mkdir(parents=True)
+    (fail_dir / "gate2.mutants.json").write_text(
+        json.dumps([{"status": "killed"}, {"status": "survived"}]),
+        encoding="utf-8",
+    )
+    pass_dir = ws / ".invaris" / "runs" / "run_g2_pass"
+    pass_dir.mkdir(parents=True)
+    (pass_dir / "gate2.mutants.json").write_text(
+        json.dumps(
+            [
+                {"status": "killed"},
+                {"status": "killed"},
+                {"status": "killed"},
+                {"status": "timeout"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    stats, runs, final_g2 = m6.m5.collect_invaris_run_telemetry(ws)
+    assert stats is not None
+    assert len(runs) == 3
+    assert runs[1]["gate2_mutants"] == {
+        "total": 2,
+        "killed": 1,
+        "survived": 1,
+        "timeout": 0,
+        "unevaluated": 0,
+        "error": 0,
+    }
+    assert final_g2 == {
+        "run_id": "run_g2_pass",
+        "verdict": "PASS",
+        "total": 4,
+        "killed": 3,
+        "survived": 0,
+        "timeout": 1,
+        "unevaluated": 0,
+        "error": 0,
+        "source": "gate2.mutants.json",
+    }
+
+    # Verify records_from_state_dirs backfills gate2_final from disk artifacts when omitted
+    state_dir = tmp_path / "state"
+    rec = _record(
+        "m5_attrs_03",
+        "invaris",
+        runs=[{"run_id": "run_g2_pass", "verdict": "PASS", "stopped_at_gate": 2}],
+    )
+    m6.save_state(
+        state_dir,
+        {
+            "config": {"version": {"tag": "v1.5.0"}},
+            "tasks": {"m5_attrs_03": {"workspace": str(ws)}},
+            "runs": {"m5_attrs_03:invaris": {"record": rec}},
+        },
+    )
+    loaded, _ver = m6.records_from_state_dirs([state_dir])
+    assert loaded[0]["gate2_final"]["killed"] == 3
+    assert loaded[0]["gate2_final"]["survived"] == 0
+    card = m6.compute_m6_scorecard(loaded)
+    friction = card["friction"]["invaris@m"]
+    assert friction["gate2_final_runs_with_counts"] == 1
+    assert friction["gate2_final_killed"] == 3
+    assert friction["gate2_final_survived"] == 0
+
+    # Fallback to evidence.db findings when gate2.mutants.json is absent
+    (pass_dir / "gate2.mutants.json").unlink()
+    (fail_dir / "gate2.mutants.json").unlink()
+    _, runs_no_art, fallback_g2 = m6.m5.collect_invaris_run_telemetry(ws)
+    assert runs_no_art[1]["gate2_mutants"] is None
+    assert fallback_g2 is not None
+    assert fallback_g2["source"] == "evidence_db"
+    assert fallback_g2["run_id"] == "run_g2_pass"
+    assert fallback_g2["survived"] == 0
