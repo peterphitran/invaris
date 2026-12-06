@@ -119,6 +119,96 @@ def _is_guard_if(node: ast.If) -> bool:
     )
 
 
+def _simple_pure_key(node: ast.expr) -> tuple[str, ...] | None:
+    """Return a canonical path for a side-effect-free Name or Attribute chain, else None."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _identity_operand_key(node: ast.expr) -> tuple[str, object] | None:
+    """Return a canonical key for a pure Name/Attribute chain or singleton Constant."""
+    pure = _simple_pure_key(node)
+    if pure is not None:
+        return ("ref", pure)
+    if isinstance(node, ast.Constant) and (
+        node.value is None or isinstance(node.value, bool) or node.value is Ellipsis
+    ):
+        return ("const", (type(node.value).__name__, node.value))
+    return None
+
+
+def _identity_compare_key(node: ast.expr) -> tuple[bool, frozenset[tuple[str, object]]] | None:
+    """Parse `A is B` or `A is not B` (with optional `not`) into `(is_negated, {A, B})`."""
+    negated = False
+    cur = node
+    while isinstance(cur, ast.UnaryOp) and isinstance(cur.op, ast.Not):
+        negated = not negated
+        cur = cur.operand
+    if (
+        isinstance(cur, ast.Compare)
+        and len(cur.ops) == 1
+        and len(cur.comparators) == 1
+        and isinstance(cur.ops[0], (ast.Is, ast.IsNot))
+    ):
+        left = _identity_operand_key(cur.left)
+        right = _identity_operand_key(cur.comparators[0])
+        if left is None or right is None:
+            return None
+        if left[0] != "ref" and right[0] != "ref":
+            return None
+        is_not = isinstance(cur.ops[0], ast.IsNot)
+        return (is_not ^ negated, frozenset((left, right)))
+    return None
+
+
+def _truthiness_key(node: ast.expr) -> tuple[bool, tuple[str, ...]] | None:
+    """Parse `X` or `not X` for a pure Name/Attribute chain into `(is_negated, path)`."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        key = _simple_pure_key(node.operand)
+        return (True, key) if key is not None else None
+    key = _simple_pure_key(node)
+    return (False, key) if key is not None else None
+
+
+def _are_exact_complements(first: ast.expr, second: ast.expr) -> bool:
+    """Return True when `second` is the exact logical complement of `first` on pure operands."""
+    id1 = _identity_compare_key(first)
+    id2 = _identity_compare_key(second)
+    if id1 is not None and id2 is not None:
+        return id1[1] == id2[1] and id1[0] != id2[0]
+    t1 = _truthiness_key(first)
+    t2 = _truthiness_key(second)
+    if t1 is not None and t2 is not None:
+        return t1[1] == t2[1] and t1[0] != t2[0]
+    return False
+
+
+def _is_tautological_elif(
+    node: ast.If,
+    parents: dict[int, ast.AST],
+    raw: bytes,
+    offsets: list[int],
+) -> bool:
+    """Return True for a terminal `elif` whose test complements its immediately preceding `if`."""
+    if node.orelse:
+        return False
+    parent = parents.get(id(node))
+    if not (isinstance(parent, ast.If) and len(parent.orelse) == 1 and parent.orelse[0] is node):
+        return False
+    span = _node_span(offsets, node)
+    if span is None or raw[span[0] : span[0] + 4] != b"elif":
+        return False
+    return _are_exact_complements(parent.test, node.test)
+
+
 def _line_context_snippets(
     raw: bytes,
     start: int,
@@ -661,8 +751,11 @@ def generate_mutants(
             t_span = _node_span(offsets, node.test)
             if t_span:
                 orig_cond = raw[t_span[0] : t_span[1]].decode("utf-8", "replace")
+                tautological_true = _is_tautological_elif(node, parents, raw, offsets)
                 for rep_s, op_name in (("False", "if_cond_false"), ("True", "if_cond_true")):
                     if orig_cond.strip() == rep_s:
+                        continue
+                    if op_name == "if_cond_true" and tautological_true:
                         continue
                     _add(
                         node,
