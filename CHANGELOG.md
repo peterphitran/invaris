@@ -5,15 +5,24 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-11
 
 ### Added
 
-- **Multi-language verification protocol and adapters (`v2.0`).**
-  - Added language-neutral `LanguageAdapter`, `StaticCheckRunner`, `LanguageRunner`, and `MutationBackend` protocols (`src/invaris/languages/`), static registry (`languages/registry.py`), shared generic Gate 0/1/2 drivers (`languages/gate0_generic.py`, `gate1/generic.py`, `gate2/generic.py`), polyglot funnel partitioning, and Python reference parity tests.
-  - Added the TypeScript/JavaScript adapter (`tsc`, `biome`/`eslint`, `@ts-ignore`/`@ts-expect-error`/`eslint-disable`/`.skip`/`.only` tamper rules, `vitest`/`jest` + V8/Istanbul diff coverage + base probe, stdlib TS/JS lexer/mutator with `MirrorPreparer` `node_modules` linking).
-  - Added the Rust adapter (`cargo check`/`clippy` JSON diagnostics, `#[allow]`/`#[ignore]` tamper rules, `cargo test`/`llvm-cov` JSON and LCOV diff coverage + base probe, stdlib Rust lexer/mutator with worker-scoped `CARGO_TARGET_DIR`).
-  - Core `contract.integrity.protected_paths` checks stay enforced even in non-Python repositories.
+- **Language-neutral Gate 0/1/2 adapter protocol and polyglot funnel dispatch.**
+  - Added `LanguageAdapter`, `StaticCheckRunner`, `LanguageRunner`, `MutationBackend`, and `MirrorPreparer` protocols (`src/invaris/languages/`), a static adapter registry (`src/invaris/languages/registry.py`), shared generic Gate 0/1/2 drivers (`src/invaris/languages/gate0_generic.py`, `src/invaris/gate1/generic.py`, `src/invaris/gate2/generic.py`), and a Python reference adapter (`src/invaris/languages/python_adapter.py`).
+  - `[project] languages` defaults to `["python"]` for full `v1.x` backward compatibility, and supports explicit polyglot lists (`["python", "typescript", "rust"]`), non-Python repos (without requiring a Python `[tools]` table), `["auto"]` repo detection, optional `[languages.<id>.tools]` overrides, and namespaced per-language check IDs in one unified verdict.
+- **TypeScript and JavaScript verification adapter (`src/invaris/languages/typescript_adapter.py`, `ts_*.py`).**
+  - **Gate 0**: `tsc --noEmit --pretty false`, auto-detected `biome check --colors=off` or `eslint --format json`, changed-line tamper rules (`@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `eslint-disable`, `biome-ignore`, `istanbul`/`c8`/`v8` ignore, `.skip`/`.only`/`xit`/`xdescribe`/`xtest`/`fit`/`fdescribe`), and protected config globs (`tsconfig*.json`, `biome.json*`, `eslint.config.*`, `.eslintrc*`, `vitest.config.*`, `jest.config.*`).
+  - **Gate 1**: Auto-detected `vitest` or `jest` JSON test runner, Istanbul (`coverage-final.json`) and V8 (`coverage-*.json`) diff line coverage enforcement by risk tier, and `git archive` new-test base probe with `node_modules` symlinking.
+  - **Gate 2**: Pure-stdlib TS/JS lexer and risk-ranked mutator (`ts_lexer.py`, `ts_mutator.py`) running in isolated temporary mirrors with `MirrorPreparer` `node_modules` symlinking and mirror copy exclusion (`_MIRROR_IGNORE_NAMES`).
+- **Rust verification adapter (`src/invaris/languages/rust_adapter.py`, `rust_*.py`).**
+  - **Gate 0**: `cargo check --message-format=json`, `cargo clippy --all-targets --message-format=json -- -D warnings`, changed-line tamper rules (`#[allow(...)]`, `#[cfg_attr(..., allow(...))]`, `#[ignore]`), and protected config globs (`clippy.toml`, `rust-toolchain*`, `.cargo/config*`).
+  - **Gate 1**: `cargo llvm-cov --json` (and `cargo llvm-cov nextest --json` when `nextest` is configured), LLVM JSON and LCOV diff line coverage enforcement by risk tier, and `git archive` integration-test base probe (`cargo test --no-fail-fast --test <stem>`).
+  - **Gate 2**: Pure-stdlib Rust lexer and syntax-aware mutator (`rust_lexer.py`, `rust_mutator.py`, excluding `#[cfg(test)]`/`#[test]` blocks and attributes) running in isolated temporary mirrors with per-worker `CARGO_TARGET_DIR` isolation and unviable compiler-error handling.
+- **Core protected-path enforcement for non-Python repos and live Ubuntu toolchain CI smoke jobs.**
+  - Enforces `contract.integrity.protected_paths` (including `.invaris/contract.toml`) even when Python is not active in a repository (`check_core_protected_paths`).
+  - Added non-skipping live smoke tests (`tests/test_v2_0_toolchain_smoke.py`, gated via `INVARIS_RUN_TOOLCHAIN_SMOKE`) and dedicated Ubuntu CI jobs (`wave3-ts-smoke` on Node 22 with `tsc`/`vitest`/`@vitest/coverage-v8`/`biome` and `wave3-rust-smoke` on stable Rust with `clippy`/`llvm-tools-preview`/`cargo-llvm-cov`).
 
 ## [1.5.1] - 2026-12-06
 

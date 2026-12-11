@@ -1,8 +1,8 @@
 # Invaris
 
-Invaris verifies Python patches locally for coding agents. It replaces repeated `ruff`, `mypy`, and full-suite `pytest` runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
+Invaris verifies Python, TypeScript/JavaScript, and Rust patches locally for coding agents. It replaces repeated linter, typechecker, and full-suite test runs with three ordered gates that stop on the first failure. Each run stores raw tool logs under `.invaris/runs/` and returns one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 364 automated tests.
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies, backed by 615 unit/integration tests, 8 live Ubuntu toolchain smoke tests (Node 22 + stable Rust), and 10 Linux `bwrap` sandbox tests.
 
 ## Quick start
 
@@ -84,9 +84,30 @@ Use these follow-up commands when you need detail beyond the compact verdict:
 - To view cumulative cache hits, skipped tests, and time spent inside Invaris versus underlying tools, run `invaris stats`.
 - To bound `.invaris/` disk usage, run `invaris gc` (supports `--dry-run`, `--max-runs`, `--max-age-days`, and `--max-db-mb`; always retains the newest run, newest `PASS`, and newest final `PASS`).
 
-### Multi-language support (`v2.0` adapters)
+### Multi-language support (`v2.0.0`)
 
-By default `[project] languages` is `["python"]` so existing repositories stay unchanged. Set `languages = ["python", "typescript", "rust"]` (or `["auto"]`) under `[project]` in `.invaris/contract.toml` and optional `[languages.<id>.tools]` overrides to verify TypeScript/JavaScript (`tsc`, `biome`/`eslint`, `@ts-ignore`/`eslint-disable`/`.skip`/`.only` tamper rules, `vitest`/`jest` with V8/Istanbul coverage, diff-scoped TS/JS mutation) and Rust (`cargo check`/`clippy`, `#[allow]`/`#[ignore]` tamper rules, `cargo test`/`llvm-cov` JSON or LCOV coverage, diff-scoped Rust mutation) alongside Python in one verdict.
+By default `[project] languages` is `["python"]` so existing `v1.x` repositories stay unchanged. Set `languages = ["python", "typescript", "rust"]` (or `["auto"]`, or a single non-Python language without a Python `[tools]` table) under `[project]` in `.invaris/contract.toml`, with optional `[languages.<id>.tools]` overrides:
+
+```toml
+[project]
+name = "polyglot-app"
+languages = ["python", "typescript", "rust"] # or ["auto"]
+
+[languages.typescript.tools]
+typecheck = ["tsc", "--noEmit", "--pretty", "false"]
+lint = ["biome", "check", "--colors=off"]
+test = ["vitest"]
+
+[languages.rust.tools]
+check = ["cargo", "check", "--message-format=json"]
+clippy = ["cargo", "clippy", "--all-targets", "--message-format=json", "--", "-D", "warnings"]
+coverage = ["cargo", "llvm-cov", "--json"]
+test = ["cargo", "test"]
+```
+
+- **TypeScript / JavaScript**: Gate 0 (`tsc`, auto-detected `biome` or `eslint`, `@ts-ignore`/`@ts-expect-error`/`eslint-disable`/`biome-ignore`/coverage-ignore and `.skip`/`.only` tamper rules, protected config globs), Gate 1 (`vitest` or `jest` with Istanbul/V8 diff line coverage and new-test base probe), and Gate 2 (stdlib TS/JS lexer + risk-ranked mutation testing in isolated mirrors with symlinked `node_modules`).
+- **Rust**: Gate 0 (`cargo check` and `cargo clippy --all-targets -D warnings` JSON diagnostics, `#[allow]`/`#[ignore]` tamper rules, protected Cargo/Clippy/toolchain configs), Gate 1 (`cargo llvm-cov --json` or `cargo llvm-cov nextest --json` diff line coverage plus integration-test base probe), and Gate 2 (stdlib Rust lexer + syntax-aware mutation testing with worker-isolated `CARGO_TARGET_DIR`).
+- **Core protection**: `contract.integrity.protected_paths` stays enforced in non-Python repositories as well as Python and polyglot repositories.
 
 ## How the three gates work
 
