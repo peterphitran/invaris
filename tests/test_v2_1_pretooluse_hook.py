@@ -1,0 +1,430 @@
+"""Tests for the fast, polyglot PreToolUse raw-verify guard and Claude hook wiring."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from invaris.contract import ContractError, parse_contract
+from invaris.harness_sync import CLAUDE_GUARD_CMD, STOP_GATE_CMD, sync_harnesses
+from invaris.pre_tool_guard import evaluate_claude_pre_tool_use
+
+PY_CONTRACT = """\
+[project]
+name = "py-demo"
+languages = ["python"]
+
+[tools]
+test = ["pytest", "-q"]
+
+[integrity]
+protected_paths = [".invaris/contract.toml", "pyproject.toml"]
+"""
+
+TS_CONTRACT = """\
+[project]
+name = "ts-demo"
+languages = ["typescript"]
+
+[integrity]
+protected_paths = [".invaris/contract.toml"]
+"""
+
+RUST_CONTRACT = """\
+[project]
+name = "rust-demo"
+languages = ["rust"]
+
+[integrity]
+protected_paths = [".invaris/contract.toml"]
+"""
+
+
+def _make_repo(tmp_path: Path, name: str, contract_toml: str) -> Path:
+    repo = tmp_path / name
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".invaris").mkdir(parents=True)
+    (repo / ".invaris" / "contract.toml").write_text(contract_toml, encoding="utf-8")
+    return repo
+
+
+def _eval_bash(repo: Path, command: str, *, use_cwd: bool = False) -> tuple[bool, str, dict]:
+    payload: dict = {"tool_name": "Bash", "tool_input": {"command": command}}
+    if use_cwd:
+        payload["cwd"] = str(repo)
+        return evaluate_claude_pre_tool_use(payload, Path("."), repo_explicit=False)
+    return evaluate_claude_pre_tool_use(payload, repo, repo_explicit=True)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_label", "expect_formatter_note"),
+    [
+        ("pytest", "pytest", False),
+        ("pytest -q tests/test_a.py", "pytest", False),
+        ("py.test -k smoke", "pytest", False),
+        (".venv/bin/pytest -q", "pytest", False),
+        ("/usr/local/bin/pytest tests/", "pytest", False),
+        ("PATH=.venv/bin:$PATH pytest -q", "pytest", False),
+        ("env PYTHONPATH=src pytest -q", "pytest", False),
+        ("python -m pytest -q", "pytest", False),
+        ("python3 -u -m pytest tests/", "pytest", False),
+        ("python3.12 -m pytest", "pytest", False),
+        ("uv run pytest -q", "pytest", False),
+        ("uv run -m pytest -q", "pytest", False),
+        ("uv run --python 3.12 --no-sync pytest", "pytest", False),
+        ("poetry run pytest -q", "pytest", False),
+        ("pdm run pytest -q", "pytest", False),
+        ("pipenv run pytest -q", "pytest", False),
+        ("ruff check .", "ruff check", False),
+        ("ruff src/", "ruff", False),
+        ("ruff", "ruff", False),
+        ("ruff format --check src/", "ruff format --check", False),
+        ("ruff format src/", "ruff format", True),
+        ("python3 -m ruff format src/app.py", "ruff format", True),
+        ("mypy src/", "mypy", False),
+        ("uv run mypy src/invaris", "mypy", False),
+        ("pyright src/", "pyright", False),
+        ("flake8 src/", "flake8", False),
+        ("coverage run -m pytest", "coverage run", False),
+        ("python -m coverage run -m pytest", "coverage run", False),
+        ('bash -c "pytest -q"', "pytest", False),
+        ("sh -euo pipefail -c 'ruff check .'", "ruff check", False),
+        ("echo $(pytest -q)", "pytest", False),
+        ("out=`mypy src/`", "mypy", False),
+        ("git status && pytest -q", "pytest", False),
+        ("git status; ruff check .", "ruff check", False),
+        ("false || mypy src/", "mypy", False),
+        ("echo tests/test_a.py | xargs pytest", "pytest", False),
+        ("echo hi\npytest -q\n", "pytest", False),
+        (
+            "sed -i '' 's/old/new/' src/app.py && ruff format src/app.py && pytest -q",
+            "ruff format",
+            True,
+        ),
+    ],
+)
+def test_python_raw_verify_commands_are_blocked(
+    tmp_path: Path,
+    command: str,
+    expected_label: str,
+    expect_formatter_note: bool,
+) -> None:
+    repo = _make_repo(tmp_path, "py", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert not allowed, f"expected block for {command!r}"
+    assert f"`{expected_label}`" in reason
+    assert "invaris verify --phase iterate --json" in reason
+    assert "invaris verify --phase final --json" in reason
+    assert "INVARIS_" not in reason
+    assert "bypass" not in reason.lower()
+    if expect_formatter_note:
+        assert "formatting churn" in reason
+    hook_out = response["hookSpecificOutput"]
+    assert hook_out["hookEventName"] == "PreToolUse"
+    assert hook_out["permissionDecision"] == "deny"
+    assert hook_out["permissionDecisionReason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_label", "expect_formatter_note"),
+    [
+        ("tsc --noEmit", "tsc", False),
+        ("./node_modules/.bin/tsc --noEmit", "tsc", False),
+        ("npx tsc --noEmit", "tsc", False),
+        ("npx -y vitest run", "vitest", False),
+        ("pnpx vitest run", "vitest", False),
+        ("bunx vitest run", "vitest", False),
+        ("npm exec -- vitest run", "vitest", False),
+        ("pnpm exec jest", "jest", False),
+        ("node ./node_modules/.bin/vitest run", "vitest", False),
+        ("bun ./node_modules/typescript/bin/tsc --noEmit", "tsc", False),
+        ("jest --ci", "jest", False),
+        ("eslint src/", "eslint", False),
+        ("biome check src/", "biome check", False),
+        ("biome lint src/", "biome lint", False),
+        ("biome format --write src/", "biome format", True),
+        ("npm test", "npm test", False),
+        ("npm run test", "npm run test", False),
+        ("pnpm test", "pnpm test", False),
+        ("yarn test", "yarn test", False),
+        ("bun test", "bun test", False),
+        ('bash -c "npx vitest run"', "vitest", False),
+    ],
+)
+def test_typescript_raw_verify_commands_are_blocked(
+    tmp_path: Path,
+    command: str,
+    expected_label: str,
+    expect_formatter_note: bool,
+) -> None:
+    repo = _make_repo(tmp_path, "ts", TS_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert not allowed, f"expected block for {command!r}"
+    assert f"`{expected_label}`" in reason
+    if expect_formatter_note:
+        assert "formatting churn" in reason
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_label"),
+    [
+        ("cargo test", "cargo test"),
+        ("cargo +stable test --all-targets", "cargo test"),
+        ("cargo --manifest-path Cargo.toml check", "cargo check"),
+        ("cargo clippy --all-targets -- -D warnings", "cargo clippy"),
+        ("cargo llvm-cov --json", "cargo llvm-cov"),
+        ("cargo nextest run", "cargo nextest"),
+        ('sh -c "cargo clippy"', "cargo clippy"),
+        ("echo $(cargo test)", "cargo test"),
+    ],
+)
+def test_rust_raw_verify_commands_are_blocked(
+    tmp_path: Path,
+    command: str,
+    expected_label: str,
+) -> None:
+    repo = _make_repo(tmp_path, "rs", RUST_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert not allowed, f"expected block for {command!r}"
+    assert f"`{expected_label}`" in reason
+
+
+def test_language_scoping_only_blocks_active_languages(tmp_path: Path) -> None:
+    py_repo = _make_repo(tmp_path, "py", PY_CONTRACT)
+    ts_repo = _make_repo(tmp_path, "ts", TS_CONTRACT)
+    rs_repo = _make_repo(tmp_path, "rs", RUST_CONTRACT)
+
+    assert _eval_bash(py_repo, "tsc --noEmit")[0] is True
+    assert _eval_bash(py_repo, "cargo test")[0] is True
+    assert _eval_bash(ts_repo, "pytest -q")[0] is True
+    assert _eval_bash(ts_repo, "cargo test")[0] is True
+    assert _eval_bash(rs_repo, "pytest -q")[0] is True
+    assert _eval_bash(rs_repo, "vitest run")[0] is True
+
+
+def test_auto_languages_uses_repo_markers_without_subprocesses(tmp_path: Path) -> None:
+    auto_contract = '[project]\nname = "auto-demo"\nlanguages = ["auto"]\n'
+    repo = _make_repo(tmp_path, "auto-ts-rust", auto_contract)
+    (repo / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+
+    assert _eval_bash(repo, "vitest run")[0] is False
+    assert _eval_bash(repo, "cargo test")[0] is False
+    assert _eval_bash(repo, "pytest -q")[0] is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "invaris verify --phase iterate --json",
+        "invaris verify --phase final --json",
+        ".venv/bin/invaris verify --max-gate 0 --json",
+        "python -m invaris.cli verify --phase iterate",
+        "uv run invaris verify --phase final",
+        "uvx invaris --version",
+        "git status",
+        "git diff src/app.py",
+        'git commit -m "fix pytest and ruff format issue"',
+        'rg "mypy" src/',
+        'rg "ruff format" src/',
+        'grep -rn "vitest" tests/',
+        "echo pytest",
+        "echo 'hello $(pytest -q)'",
+        "python3 script.py",
+        "python3 -c \"print('pytest')\"",
+        "ruff --version",
+        "ruff -V",
+        "ruff --help",
+        "pytest --version",
+        "pytest -h",
+        "mypy --version",
+        "ruff rule E501",
+        "coverage report",
+        "cargo build",
+        "cargo run --bin app",
+        "cargo doc --no-deps",
+        "cargo --version",
+        "tsc --version",
+        "vitest --help",
+        "",
+        "   ",
+    ],
+)
+def test_zero_false_positives_for_allowed_commands(tmp_path: Path, command: str) -> None:
+    poly_contract = (
+        '[project]\nname = "poly"\nlanguages = ["python", "typescript", "rust"]\n'
+        '[tools]\ntest = ["pytest", "-q"]\n'
+    )
+    repo = _make_repo(tmp_path, "poly", poly_contract)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
+
+
+def test_non_invaris_repo_and_non_bash_tools_pass_through(tmp_path: Path) -> None:
+    plain_dir = tmp_path / "not-invaris"
+    (plain_dir / ".git").mkdir(parents=True)
+    allowed, _, resp = _eval_bash(plain_dir, "pytest -q")
+    assert allowed is True and resp == {}
+
+    invaris_repo = _make_repo(tmp_path, "invaris-repo", PY_CONTRACT)
+    sub = invaris_repo / "src" / "pkg"
+    sub.mkdir(parents=True)
+    allowed_sub, reason_sub, _ = evaluate_claude_pre_tool_use(
+        {"tool_name": "Bash", "cwd": str(sub), "tool_input": {"command": "pytest -q"}},
+        Path("."),
+        repo_explicit=False,
+    )
+    assert not allowed_sub and "`pytest`" in reason_sub
+
+    for tool in ("Read", "Grep", "Glob", "WebFetch"):
+        ok, _, r = evaluate_claude_pre_tool_use(
+            {"tool_name": tool, "tool_input": {"command": "pytest -q"}},
+            invaris_repo,
+            repo_explicit=True,
+        )
+        assert ok is True and r == {}
+
+    ok_bad_input, _, r_bad = evaluate_claude_pre_tool_use(
+        {"tool_name": "Bash", "tool_input": "not-a-dict"},
+        invaris_repo,
+        repo_explicit=True,
+    )
+    assert ok_bad_input is True and r_bad == {}
+
+
+def test_contract_hooks_pre_tool_use_configuration_and_round_trip(tmp_path: Path) -> None:
+    disabled_toml = PY_CONTRACT + "\n[hooks.pre_tool_use]\nenabled = false\n"
+    disabled_repo = _make_repo(tmp_path, "disabled", disabled_toml)
+    assert _eval_bash(disabled_repo, "pytest -q")[0] is True
+    # Protected-path edits stay blocked even when raw-verify guard is disabled.
+    ok_edit, _, _ = evaluate_claude_pre_tool_use(
+        {"tool_name": "Edit", "tool_input": {"file_path": ".invaris/contract.toml"}},
+        disabled_repo,
+        repo_explicit=True,
+    )
+    assert ok_edit is False
+
+    custom_toml = (
+        PY_CONTRACT
+        + "\n[hooks.pre_tool_use]\n"
+        + "enabled = true\n"
+        + 'extra_blocked_commands = ["nox", "tox -e py311"]\n'
+        + 'allowed_commands = ["pytest tests/bench"]\n'
+    )
+    parsed = parse_contract(custom_toml)
+    round_tripped = parse_contract(parsed.to_toml())
+    assert round_tripped.hooks == parsed.hooks
+
+    custom_repo = _make_repo(tmp_path, "custom", custom_toml)
+    assert _eval_bash(custom_repo, "nox -s lint")[0] is False
+    assert _eval_bash(custom_repo, "tox -e py311")[0] is False
+    assert _eval_bash(custom_repo, "pytest tests/bench/test_perf.py")[0] is False
+    assert _eval_bash(custom_repo, "pytest tests/bench")[0] is True
+    assert _eval_bash(custom_repo, "pytest -q")[0] is False
+
+    with pytest.raises(ContractError, match="unsupported"):
+        parse_contract(PY_CONTRACT + "\n[hooks.unknown]\nenabled = true\n")
+    with pytest.raises(ContractError, match="unsupported"):
+        parse_contract(PY_CONTRACT + "\n[hooks.pre_tool_use]\nbypass = true\n")
+    with pytest.raises(ContractError, match="non-empty"):
+        parse_contract(PY_CONTRACT + '\n[hooks.pre_tool_use]\nextra_blocked_commands = [""]\n')
+
+
+def test_cli_guard_subprocess_behavior_no_env_bypass_and_fail_safe_stdin(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "cli-repo", PY_CONTRACT)
+
+    def _run(
+        raw_stdin: str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "invaris.cli",
+                "guard",
+                "--hook",
+                "claude-pre-tool-use",
+                "--repo",
+                str(repo),
+            ],
+            input=raw_stdin,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    blocked = _run(
+        json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest -q"}}),
+        extra_env={"INVARIS_SKIP_GUARD": "1", "INVARIS_ALLOW_RAW_VERIFY": "1"},
+    )
+    assert blocked.returncode == 2
+    out = json.loads(blocked.stdout)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "`pytest`" in blocked.stderr
+
+    allowed = _run(json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}))
+    assert allowed.returncode == 0
+    assert allowed.stdout == ""
+
+    # Fail-safe on unexpected / malformed / empty stdin.
+    assert _run("").returncode == 0
+    assert _run("not-json{").returncode == 0
+    assert _run('["a", "list"]').returncode == 0
+
+
+def test_guard_hot_path_avoids_heavy_imports(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "import-repo", PY_CONTRACT)
+    script = (
+        "import io, json, sys; "
+        "sys.stdin = io.StringIO(json.dumps("
+        "{'tool_name': 'Bash', 'tool_input': {'command': 'git status'}})); "
+        "from invaris.cli import main; "
+        f"rc = main(['guard', '--hook', 'claude-pre-tool-use', '--repo', {str(repo)!r}]); "
+        "assert rc == 0; "
+        "heavy = [m for m in ('sqlite3', 'invaris.funnel', 'invaris.mutator', "
+        "'invaris.evidence.schema') if m in sys.modules]; "
+        "assert not heavy, heavy"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_sync_claude_wires_pretooluse_and_stop_idempotently(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "sync-repo", PY_CONTRACT)
+    settings_path = repo / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user"}]}
+    settings_path.write_text(
+        json.dumps({"hooks": {"PreToolUse": [user_hook]}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    first = sync_harnesses(repo, targets=["claude"])
+    assert first["targets"]["claude"]["status"] == "written"
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    pre_entries = data["hooks"]["PreToolUse"]
+    assert len(pre_entries) == 2
+    assert pre_entries[0] == user_hook
+    assert "Bash" in pre_entries[1]["matcher"]
+    assert pre_entries[1]["hooks"][0]["command"] == CLAUDE_GUARD_CMD
+    stop_entries = data["hooks"]["Stop"]
+    assert stop_entries[0]["hooks"][0]["command"] == STOP_GATE_CMD
+
+    second = sync_harnesses(repo, targets=["claude"])
+    assert second["targets"]["claude"]["status"] == "ok"
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == data

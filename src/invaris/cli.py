@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from invaris import __version__
+
+if TYPE_CHECKING:
+    import argparse
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -432,26 +435,65 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0 if res["in_sync"] else 1
 
 
-def _cmd_guard(args: argparse.Namespace) -> int:
-    from invaris.harness_sync import evaluate_claude_pre_tool_use
+def _run_claude_guard(repo: Path, *, repo_explicit: bool) -> int:
+    from invaris.pre_tool_guard import evaluate_claude_pre_tool_use
 
-    if args.hook != "claude-pre-tool-use":
-        print(f"error: unsupported hook {args.hook!r}", file=sys.stderr)
-        return 2
     raw = sys.stdin.read()
+    if not raw.strip():
+        return 0
     try:
-        payload = json.loads(raw) if raw.strip() else {}
-        if not isinstance(payload, dict):
-            raise ValueError("hook input must be a JSON object")
-    except ValueError as exc:
-        print(f"invaris guard: invalid hook JSON: {exc}", file=sys.stderr)
-        return 2
-    allowed, reason, response = evaluate_claude_pre_tool_use(payload, Path(args.repo))
+        payload = json.loads(raw)
+    except ValueError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    allowed, reason, response = evaluate_claude_pre_tool_use(
+        payload, repo, repo_explicit=repo_explicit
+    )
     if not allowed:
         print(json.dumps(response))
         print(reason, file=sys.stderr)
         return 2
     return 0
+
+
+def _fast_guard(argv: Sequence[str]) -> int | None:
+    if not argv or argv[0] != "guard":
+        return None
+    if any(flag in argv[1:] for flag in ("-h", "--help")):
+        return None
+    hook = ""
+    repo = "."
+    repo_explicit = False
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--hook" and i + 1 < len(argv):
+            hook = argv[i + 1]
+            i += 2
+        elif tok.startswith("--hook="):
+            hook = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--repo" and i + 1 < len(argv):
+            repo = argv[i + 1]
+            repo_explicit = True
+            i += 2
+        elif tok.startswith("--repo="):
+            repo = tok.split("=", 1)[1]
+            repo_explicit = True
+            i += 1
+        else:
+            return None
+    if hook != "claude-pre-tool-use":
+        return None
+    return _run_claude_guard(Path(repo), repo_explicit=repo_explicit)
+
+
+def _cmd_guard(args: argparse.Namespace) -> int:
+    if args.hook != "claude-pre-tool-use":
+        print(f"error: unsupported hook {args.hook!r}", file=sys.stderr)
+        return 2
+    return _run_claude_guard(Path(args.repo or "."), repo_explicit=args.repo is not None)
 
 
 def _cmd_query(args: argparse.Namespace) -> int:
@@ -488,6 +530,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
     from invaris.evidence.schema import VALID_QUERY_TYPES
 
     parser = argparse.ArgumentParser(
@@ -670,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
     p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])
-    p.add_argument("--repo", default=".", help="repository root (default: current directory)")
+    p.add_argument("--repo", default=None, help="repository root (default: payload cwd or .)")
     p.set_defaults(func=_cmd_guard)
 
     p = sub.add_parser("mcp", help="start the pure-stdlib JSON-RPC 2.0 stdio MCP server")
@@ -680,8 +724,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    fast_rc = _fast_guard(raw_argv)
+    if fast_rc is not None:
+        return fast_rc
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if not getattr(args, "func", None):
         parser.print_help()
         return 0

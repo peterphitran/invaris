@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 import sys
 from collections.abc import Callable, Sequence
@@ -24,11 +23,9 @@ from pathlib import Path
 
 from invaris.contract import (
     Contract,
-    ContractError,
     load_contract,
-    matches_any_glob,
 )
-from invaris.paths import strip_dot_slash, to_repo_rel_posix
+from invaris.pre_tool_guard import evaluate_claude_pre_tool_use
 
 MANAGED_MARKER = "# managed-by: invaris"
 AGENTS_START = "<!-- invaris:start -->"
@@ -47,11 +44,33 @@ STOP_BLOCK_MESSAGE = (
     "Run `invaris verify --phase final --json` before finishing."
 )
 
-_MUTATING_BASH_RE = re.compile(
-    r"(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\btruncate\b|\btouch\b|"
-    r"\bchmod\b|\bperl\s+-i|\bpython[3]?\s+-c|\bgit\s+(?:checkout|restore|rm)\b)",
-    re.IGNORECASE,
-)
+__all__ = [
+    "ALL_TARGETS",
+    "AGENTS_END",
+    "AGENTS_START",
+    "CLAUDE_GUARD_CMD",
+    "CURSOR_HOOKS_REL",
+    "CURSOR_RULE_REL",
+    "CURSOR_STOP_CMD",
+    "CURSOR_STOP_SCRIPT_REL",
+    "MANAGED_MARKER",
+    "OPENCODE_MARKER",
+    "OPENCODE_PLUGIN_REL",
+    "STOP_BLOCK_MESSAGE",
+    "STOP_GATE_CMD",
+    "SyncError",
+    "evaluate_claude_pre_tool_use",
+    "merge_agents_md",
+    "merge_claude_settings",
+    "merge_cursor_hooks",
+    "render_agents_block",
+    "render_cursor_rule",
+    "render_cursor_stop_script",
+    "render_git_hook",
+    "render_opencode_plugin",
+    "resolve_targets",
+    "sync_harnesses",
+]
 
 
 class SyncError(RuntimeError):
@@ -478,86 +497,3 @@ def sync_harnesses(
         "in_sync": in_sync if check else True,
         "targets": results,
     }
-
-
-def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
-    return to_repo_rel_posix(raw_path, repo_root, strip_fallback_slash=True)
-
-
-def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
-    if not _MUTATING_BASH_RE.search(command):
-        return None
-    for tok in re.findall(r"""[^\s'"`;&|><()]+""", command):
-        cleaned = strip_dot_slash(tok)
-        if matches_any_glob(cleaned, protected_globs):
-            return cleaned
-        if ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs):
-            return cleaned
-    return None
-
-
-def evaluate_claude_pre_tool_use(
-    hook_payload: dict,
-    repo_root: Path,
-) -> tuple[bool, str, dict]:
-    """Return `(allowed, reason, hook_response_json)` for Claude Code `PreToolUse` hooks."""
-    try:
-        contract = load_contract(repo_root.resolve())
-    except ContractError as exc:
-        reason = f"Invaris guard fail-closed: {exc}"
-        return (
-            False,
-            reason,
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": reason,
-                }
-            },
-        )
-
-    protected = contract.integrity.protected_paths
-    tool_name = str(hook_payload.get("tool_name") or "")
-    tool_input = hook_payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
-        tool_input = {}
-
-    blocked_path: str | None = None
-    if tool_name in ("Edit", "Write", "MultiEdit"):
-        candidates: list[str] = []
-        for key in ("file_path", "path"):
-            if isinstance(tool_input.get(key), str):
-                candidates.append(tool_input[key])
-        edits = tool_input.get("edits")
-        if isinstance(edits, list):
-            for ed in edits:
-                if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
-                    candidates.append(ed["file_path"])
-        for raw in candidates:
-            rel = _normalize_target_path(raw, repo_root)
-            if matches_any_glob(rel, protected):
-                blocked_path = rel
-                break
-    elif tool_name == "Bash":
-        cmd = str(tool_input.get("command") or "")
-        blocked_path = _bash_targets_protected(cmd, protected)
-
-    if blocked_path is not None:
-        reason = (
-            f"Invaris guard: blocked {tool_name} targeting protected path `{blocked_path}` "
-            "(declared in .invaris/contract.toml)."
-        )
-        return (
-            False,
-            reason,
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": reason,
-                }
-            },
-        )
-
-    return True, "allowed", {}

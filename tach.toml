@@ -67,6 +67,10 @@ path = "invaris.contract"
 depends_on = ["invaris.languages.ids", "invaris.layout", "invaris.paths"]
 
 [[modules]]
+path = "invaris.pre_tool_guard"
+depends_on = ["invaris.contract", "invaris.languages.ids", "invaris.paths"]
+
+[[modules]]
 path = "invaris.import_graph"
 depends_on = ["invaris.paths"]
 
@@ -702,7 +706,7 @@ depends_on = [
 
 [[modules]]
 path = "invaris.harness_sync"
-depends_on = ["invaris.contract", "invaris.paths"]
+depends_on = ["invaris.contract", "invaris.pre_tool_guard"]
 
 [[modules]]
 path = "invaris.mcp_server"
@@ -730,6 +734,7 @@ depends_on = [
     "invaris.funnel",
     "invaris.harness_sync",
     "invaris.mcp_server",
+    "invaris.pre_tool_guard",
     "invaris.pytest_targets",
     "invaris.verdict",
 ]

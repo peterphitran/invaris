@@ -1,0 +1,757 @@
+"""Fast, pure-stdlib PreToolUse guard blocking protected-path edits and raw verify bypasses.
+
+Hot-path constraints:
+  - Zero subprocess calls.
+  - Zero sqlite3, funnel, or mutator imports.
+  - Pure stdlib parsing (`json`, `pathlib`, `re`, `shlex`, `tomllib` via `invaris.contract`).
+
+Claude Code PreToolUse hook semantics:
+  - Non-Bash tools (unless Edit/Write/MultiEdit targets a protected path), empty commands,
+    and repos without `.invaris/contract.toml` return allowed (exit 0).
+  - Malformed or non-object stdin JSON fails safe (allowed, exit 0) so unexpected client
+    framing never bricks an interactive session.
+  - Policy denials return exit code 2, print structured `hookSpecificOutput` JSON with
+    `permissionDecision: "deny"` to stdout, and write the denial reason to stderr.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from invaris.contract import (
+    CONTRACT_REL_PATH,
+    Contract,
+    ContractError,
+    PreToolUseHookConfig,
+    load_contract,
+    matches_any_glob,
+)
+from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
+from invaris.paths import strip_dot_slash, to_repo_rel_posix
+
+_MUTATING_BASH_RE = re.compile(
+    r"(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\btruncate\b|\btouch\b|"
+    r"\bchmod\b|\bperl\s+-i|\bpython[3]?\s+-c|\bgit\s+(?:checkout|restore|rm)\b)",
+    re.IGNORECASE,
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_REDIR_OP_RE = re.compile(r"^\d*(?:>>?|<<?|<&|>&|<>|&>>?)")
+_SHORT_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+
+_SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n", "(", ")"})
+_SHELL_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "elif",
+        "else",
+        "do",
+        "while",
+        "until",
+        "!",
+        "time",
+        "exec",
+        "command",
+        "builtin",
+    }
+)
+_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "fish"})
+_PYTHON_BINARIES = frozenset({"python", "python3", "pypy", "pypy3"})
+_RUN_WRAPPERS = frozenset({"poetry", "pdm", "pipenv", "hatch", "rye"})
+_NODE_EXEC_RUNNERS = frozenset({"npx", "pnpx", "bunx"})
+_JS_PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_JS_DIRECT_TOOLS = frozenset({"tsc", "vitest", "jest", "eslint", "biome"})
+_RUFF_NON_VERIFY_SUBCMDS = frozenset(
+    {"rule", "linter", "clean", "version", "help", "server", "analyze", "config"}
+)
+_RUST_BLOCKED_SUBCMDS = frozenset({"test", "check", "clippy", "llvm-cov", "nextest"})
+_HELP_VERSION_FLAGS = frozenset({"--help", "-h", "--version", "-V"})
+_AUTO_MARKERS: dict[str, tuple[str, ...]] = {
+    "python": ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"),
+    "typescript": (
+        "package.json",
+        "tsconfig.json",
+        "vitest.config.ts",
+        "vitest.config.js",
+        "jest.config.js",
+        "jest.config.ts",
+        "biome.json",
+        "biome.jsonc",
+    ),
+    "rust": ("Cargo.toml",),
+}
+_MAX_UNWRAP_DEPTH = 12
+_MAX_RECURSION_DEPTH = 6
+
+
+@dataclass(frozen=True)
+class BlockedCommand:
+    label: str
+    is_formatter: bool = False
+
+
+def deny_response(reason: str) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def find_contract_root(start_dir: Path) -> Path | None:
+    """Walk upward from `start_dir` to find `.invaris/contract.toml`, stopping at `.git`."""
+    try:
+        current = start_dir.resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    while True:
+        if (current / CONTRACT_REL_PATH).is_file():
+            return current
+        if (current / ".git").exists():
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def resolve_guard_languages(repo_root: Path, contract: Contract) -> frozenset[str]:
+    """Return active language IDs for guard rules without running subprocesses."""
+    configured = contract.project.languages
+    if configured != (AUTO_LANGUAGES,):
+        return frozenset(configured)
+    detected = {
+        lang
+        for lang, markers in _AUTO_MARKERS.items()
+        if any((repo_root / name).is_file() for name in markers)
+    }
+    return frozenset(detected) if detected else frozenset(SUPPORTED_LANGUAGES)
+
+
+def _bin_name(token: str) -> str:
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name
+
+
+def _is_python_bin(name: str) -> bool:
+    if name in _PYTHON_BINARIES:
+        return True
+    return bool(re.fullmatch(r"python3(?:\.\d+)?", name))
+
+
+def _extract_substitutions(text: str) -> list[str]:
+    """Extract inner command strings from unquoted/double-quoted `$(...)` and backticks."""
+    found: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and ch == "$" and i + 1 < n and text[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            sub_single = False
+            sub_double = False
+            while j < n and depth > 0:
+                c = text[j]
+                if c == "\\" and not sub_single and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "'" and not sub_double:
+                    sub_single = not sub_single
+                elif c == '"' and not sub_single:
+                    sub_double = not sub_double
+                elif not sub_single and not sub_double:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            if depth == 0:
+                inner = text[i + 2 : j].strip()
+                if inner:
+                    found.append(inner)
+                i = j + 1
+                continue
+        if not in_single and ch == "`":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == "`":
+                    break
+                j += 1
+            if j < n:
+                inner = text[i + 1 : j].strip()
+                if inner:
+                    found.append(inner)
+                i = j + 1
+                continue
+        i += 1
+    return found
+
+
+def _split_shell_segments(command: str) -> list[list[str]]:
+    """Split a shell command string on unquoted control operators using `shlex`."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = "#"
+    lexer.wordchars += "$+^%@,{}[]~!=:/.-"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS or (tok and set(tok) <= set(";&|()\n")):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _strip_redirections(tokens: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if _REDIR_OP_RE.match(tok):
+            if re.fullmatch(r"\d*(?:>>?|<<?|<&|>&|<>|&>>?)", tok) and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _skip_flags(
+    tokens: Sequence[str],
+    start: int,
+    *,
+    value_flags: frozenset[str],
+) -> int:
+    i = start
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--":
+            return i + 1
+        if not tok.startswith("-") or tok == "-":
+            return i
+        if tok in value_flags and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return i
+
+
+def _extract_shell_c_script(tokens: Sequence[str]) -> str | None:
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--":
+            return None
+        if not tok.startswith("-"):
+            return None
+        if _SHORT_C_FLAG_RE.match(tok):
+            return tokens[i + 1] if i + 1 < n else None
+        if re.fullmatch(r"[-+][A-Za-z]*o", tok) and i + 1 < n:
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _unwrap_segment(tokens: Sequence[str]) -> tuple[list[str], str | None]:
+    """Strip shell prefixes and runner wrappers; return `(argv, nested_shell_script)`."""
+    argv = _strip_redirections(tokens)
+    for _ in range(_MAX_UNWRAP_DEPTH):
+        while argv and (argv[0] in _SHELL_KEYWORDS or _ENV_ASSIGN_RE.match(argv[0])):
+            argv = argv[1:]
+        if not argv:
+            return [], None
+
+        head = _bin_name(argv[0])
+
+        if head == "env":
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-u", "--unset", "-C", "--chdir"}))
+            while idx < len(argv) and _ENV_ASSIGN_RE.match(argv[idx]):
+                idx += 1
+            argv = argv[idx:]
+            continue
+
+        if head in ("nohup", "sudo"):
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-u", "-g", "-C"}))
+            argv = argv[idx:]
+            continue
+
+        if head == "nice":
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-n", "--adjustment"}))
+            argv = argv[idx:]
+            continue
+
+        if head == "timeout":
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-s", "--signal", "-k"}))
+            if idx < len(argv):
+                idx += 1
+            argv = argv[idx:]
+            continue
+
+        if head == "xargs":
+            idx = _skip_flags(
+                argv,
+                1,
+                value_flags=frozenset({"-n", "-P", "-I", "-L", "-s", "-d", "-E", "--max-args"}),
+            )
+            argv = argv[idx:]
+            continue
+
+        if head in _SHELL_BINARIES:
+            script = _extract_shell_c_script(argv)
+            if script is not None:
+                return [], script
+            return argv, None
+
+        if _is_python_bin(head):
+            idx = 1
+            while idx < len(argv) and argv[idx].startswith("-"):
+                flag = argv[idx]
+                if flag == "-m" and idx + 1 < len(argv):
+                    argv = [argv[idx + 1], *argv[idx + 2 :]]
+                    break
+                if flag in ("-c", "--"):
+                    return argv, None
+                if flag in ("-W", "-X") and idx + 1 < len(argv):
+                    idx += 2
+                    continue
+                idx += 1
+            else:
+                return argv, None
+            continue
+
+        if head == "uv":
+            idx = _skip_flags(
+                argv,
+                1,
+                value_flags=frozenset({"--directory", "--project", "--config-file", "--cache-dir"}),
+            )
+            if idx < len(argv) and argv[idx] == "run":
+                next_idx = idx + 1
+                uv_run_val_flags = frozenset(
+                    {
+                        "-p",
+                        "--python",
+                        "--with",
+                        "--with-editable",
+                        "--with-requirements",
+                        "--extra",
+                        "--group",
+                        "--directory",
+                        "--project",
+                    }
+                )
+                while next_idx < len(argv):
+                    tok = argv[next_idx]
+                    if tok == "--":
+                        next_idx += 1
+                        break
+                    if tok in ("-m", "--module") and next_idx + 1 < len(argv):
+                        next_idx += 1
+                        break
+                    if not tok.startswith("-") or tok == "-":
+                        break
+                    if tok in uv_run_val_flags and next_idx + 1 < len(argv):
+                        next_idx += 2
+                        continue
+                    next_idx += 1
+                argv = argv[next_idx:]
+                continue
+            if idx + 1 < len(argv) and argv[idx] == "tool" and argv[idx + 1] == "run":
+                next_idx = _skip_flags(
+                    argv,
+                    idx + 2,
+                    value_flags=frozenset({"--from", "--with", "-p", "--python"}),
+                )
+                argv = argv[next_idx:]
+                continue
+            return argv, None
+
+        if head == "uvx":
+            idx = _skip_flags(
+                argv,
+                1,
+                value_flags=frozenset({"--from", "--with", "-p", "--python", "--index-url"}),
+            )
+            argv = argv[idx:]
+            continue
+
+        if head in _RUN_WRAPPERS:
+            idx = _skip_flags(
+                argv, 1, value_flags=frozenset({"-C", "--directory", "-p", "--project"})
+            )
+            if idx < len(argv) and argv[idx] == "run":
+                next_idx = idx + 1
+                if next_idx < len(argv) and argv[next_idx] == "--":
+                    next_idx += 1
+                argv = argv[next_idx:]
+                continue
+            return argv, None
+
+        if head in _NODE_EXEC_RUNNERS:
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-p", "--package"}))
+            argv = argv[idx:]
+            continue
+
+        if head in ("pnpm", "yarn"):
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-C", "--dir", "--cwd", "--filter"}))
+            if idx < len(argv) and argv[idx] in ("exec", "dlx"):
+                next_idx = _skip_flags(argv, idx + 1, value_flags=frozenset({"--package"}))
+                argv = argv[next_idx:]
+                continue
+            return argv, None
+
+        if head == "npm":
+            idx = _skip_flags(
+                argv, 1, value_flags=frozenset({"--prefix", "-C", "-w", "--workspace"})
+            )
+            if idx < len(argv) and argv[idx] == "exec":
+                next_idx = _skip_flags(argv, idx + 1, value_flags=frozenset({"-p", "--package"}))
+                argv = argv[next_idx:]
+                continue
+            return argv, None
+
+        if head == "bun":
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"--cwd"}))
+            if idx < len(argv) and argv[idx] == "x":
+                next_idx = _skip_flags(argv, idx + 1, value_flags=frozenset())
+                argv = argv[next_idx:]
+                continue
+            if idx < len(argv):
+                script_name = _js_script_tool(argv[idx])
+                if script_name is not None:
+                    argv = [script_name, *argv[idx + 1 :]]
+                    continue
+            return argv, None
+
+        if head == "node":
+            idx = _skip_flags(argv, 1, value_flags=frozenset({"-r", "--require", "--import"}))
+            if idx < len(argv):
+                script_name = _js_script_tool(argv[idx])
+                if script_name is not None:
+                    argv = [script_name, *argv[idx + 1 :]]
+                    continue
+            return argv, None
+
+        return argv, None
+
+    return argv, None
+
+
+def _js_script_tool(token: str) -> str | None:
+    if "/" not in token and "\\" not in token:
+        return None
+    name = _bin_name(token)
+    for suffix in (".mjs", ".cjs", ".js"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name if name in _JS_DIRECT_TOOLS else None
+
+
+def _is_help_or_version(argv: Sequence[str]) -> bool:
+    for tok in argv[1:]:
+        if tok == "--":
+            break
+        if tok in _HELP_VERSION_FLAGS:
+            return True
+    if len(argv) >= 2 and argv[1] in ("help", "version"):
+        return True
+    return False
+
+
+def _matches_rule_prefix(argv: Sequence[str], rule: str) -> bool:
+    try:
+        pattern = shlex.split(rule)
+    except ValueError:
+        return False
+    if not pattern or len(argv) < len(pattern):
+        return False
+    if _bin_name(argv[0]) != _bin_name(pattern[0]):
+        return False
+    return all(argv[idx] == pattern[idx] for idx in range(1, len(pattern)))
+
+
+def _first_subcommand(
+    argv: Sequence[str],
+    *,
+    value_flags: frozenset[str] = frozenset(),
+    allow_plus_toolchain: bool = False,
+) -> tuple[str | None, int]:
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            return None, i
+        if allow_plus_toolchain and tok.startswith("+"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            if tok in value_flags and i + 1 < n:
+                i += 2
+                continue
+            i += 1
+            continue
+        return tok, i
+    return None, n
+
+
+def _match_builtin_block(
+    argv: Sequence[str],
+    active_languages: frozenset[str],
+) -> BlockedCommand | None:
+    head = _bin_name(argv[0])
+    rest = argv[1:]
+
+    if "python" in active_languages:
+        if head in ("pytest", "py.test"):
+            return BlockedCommand("pytest")
+        if head == "mypy":
+            return BlockedCommand("mypy")
+        if head in ("pyright", "basedpyright"):
+            return BlockedCommand(head)
+        if head == "flake8":
+            return BlockedCommand("flake8")
+        if head == "ruff":
+            sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"--config"}))
+            if sub == "format":
+                tail = argv[sub_idx + 1 :]
+                if "--check" in tail or "--diff" in tail:
+                    return BlockedCommand("ruff format --check", is_formatter=False)
+                return BlockedCommand("ruff format", is_formatter=True)
+            if sub == "check":
+                return BlockedCommand("ruff check")
+            if sub is None or sub not in _RUFF_NON_VERIFY_SUBCMDS:
+                return BlockedCommand("ruff")
+        if head == "coverage":
+            sub, _ = _first_subcommand(argv)
+            if sub == "run":
+                return BlockedCommand("coverage run")
+
+    if "typescript" in active_languages:
+        if head in ("tsc", "vitest", "jest", "eslint"):
+            return BlockedCommand(head)
+        if head == "biome":
+            sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"--config-path"}))
+            if sub in ("check", "lint", "ci"):
+                return BlockedCommand(f"biome {sub}")
+            if sub == "format":
+                tail = argv[sub_idx + 1 :]
+                is_mutating = "--write" in tail or "--check" not in tail
+                return BlockedCommand("biome format", is_formatter=is_mutating)
+        if head in _JS_PKG_MANAGERS:
+            sub, sub_idx = _first_subcommand(
+                argv,
+                value_flags=frozenset(
+                    {"--prefix", "-C", "--dir", "--cwd", "-w", "--workspace", "--filter"}
+                ),
+            )
+            if sub in ("test", "t"):
+                return BlockedCommand(f"{head} test")
+            if sub == "run":
+                next_sub, _ = _first_subcommand(argv[sub_idx:])
+                if next_sub == "test":
+                    return BlockedCommand(f"{head} run test")
+
+    if "rust" in active_languages and head == "cargo":
+        sub, _ = _first_subcommand(
+            argv,
+            value_flags=frozenset(
+                {"--manifest-path", "--config", "--color", "-C", "-Z", "--target-dir"}
+            ),
+            allow_plus_toolchain=True,
+        )
+        if sub in _RUST_BLOCKED_SUBCMDS:
+            return BlockedCommand(f"cargo {sub}")
+
+    _ = rest
+    return None
+
+
+def find_blocked_command(
+    command: str,
+    active_languages: frozenset[str],
+    hook_config: PreToolUseHookConfig,
+    *,
+    _depth: int = 0,
+) -> BlockedCommand | None:
+    """Inspect a shell command string and return the first blocked verify/format command."""
+    if not command.strip() or _depth >= _MAX_RECURSION_DEPTH:
+        return None
+
+    for sub_script in _extract_substitutions(command):
+        hit = find_blocked_command(sub_script, active_languages, hook_config, _depth=_depth + 1)
+        if hit is not None:
+            return hit
+
+    for segment in _split_shell_segments(command):
+        argv, nested_script = _unwrap_segment(segment)
+        if nested_script is not None:
+            hit = find_blocked_command(
+                nested_script, active_languages, hook_config, _depth=_depth + 1
+            )
+            if hit is not None:
+                return hit
+            continue
+        if not argv:
+            continue
+        head = _bin_name(argv[0])
+        if head in ("invaris", "invaris.cli"):
+            continue
+        if _is_help_or_version(argv):
+            continue
+        if any(_matches_rule_prefix(argv, rule) for rule in hook_config.allowed_commands):
+            continue
+        for rule in hook_config.extra_blocked_commands:
+            if _matches_rule_prefix(argv, rule):
+                return BlockedCommand(rule)
+        hit = _match_builtin_block(argv, active_languages)
+        if hit is not None:
+            return hit
+    return None
+
+
+def format_block_reason(blocked: BlockedCommand) -> str:
+    if blocked.is_formatter:
+        return (
+            f"Invaris guard: blocked raw formatter `{blocked.label}` to prevent un-scoped "
+            "formatting churn outside your diff. Run `invaris verify --phase iterate --json` "
+            "for diff-scoped formatting and lint checks, or `invaris verify --phase final --json` "
+            "for full Gate 0-2 verification."
+        )
+    return (
+        f"Invaris guard: blocked raw verification command `{blocked.label}`. "
+        "Run `invaris verify --phase iterate --json` for fast Gate 0-1 feedback while editing, "
+        "or `invaris verify --phase final --json` for full Gate 0-2 verification."
+    )
+
+
+def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
+    return to_repo_rel_posix(raw_path, repo_root, strip_fallback_slash=True)
+
+
+def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
+    if not _MUTATING_BASH_RE.search(command):
+        return None
+    for tok in re.findall(r"""[^\s'"`;&|><()]+""", command):
+        cleaned = strip_dot_slash(tok)
+        if matches_any_glob(cleaned, protected_globs):
+            return cleaned
+        if ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs):
+            return cleaned
+    return None
+
+
+def evaluate_claude_pre_tool_use(
+    hook_payload: dict,
+    repo_root: Path,
+    *,
+    repo_explicit: bool = False,
+) -> tuple[bool, str, dict]:
+    """Return `(allowed, reason, hook_response_json)` for Claude Code `PreToolUse` hooks."""
+    start_dir = repo_root
+    if not repo_explicit:
+        payload_cwd = hook_payload.get("cwd")
+        if isinstance(payload_cwd, str) and payload_cwd.strip():
+            candidate = Path(payload_cwd)
+            if candidate.exists():
+                start_dir = candidate
+
+    contract_root = find_contract_root(start_dir)
+    if contract_root is None:
+        return True, "allowed", {}
+
+    try:
+        contract = load_contract(contract_root)
+    except ContractError as exc:
+        reason = f"Invaris guard fail-closed: {exc}"
+        return False, reason, deny_response(reason)
+
+    protected = contract.integrity.protected_paths
+    tool_name = str(hook_payload.get("tool_name") or "")
+    tool_input = hook_payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return True, "allowed", {}
+
+    blocked_path: str | None = None
+    if tool_name in ("Edit", "Write", "MultiEdit"):
+        candidates: list[str] = []
+        for key in ("file_path", "path"):
+            if isinstance(tool_input.get(key), str):
+                candidates.append(tool_input[key])
+        edits = tool_input.get("edits")
+        if isinstance(edits, list):
+            for ed in edits:
+                if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
+                    candidates.append(ed["file_path"])
+        for raw in candidates:
+            rel = _normalize_target_path(raw, contract_root)
+            if matches_any_glob(rel, protected):
+                blocked_path = rel
+                break
+    elif tool_name == "Bash":
+        raw_cmd = tool_input.get("command")
+        cmd = raw_cmd if isinstance(raw_cmd, str) else ""
+        blocked_path = _bash_targets_protected(cmd, protected)
+        if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
+            active_languages = resolve_guard_languages(contract_root, contract)
+            blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
+            if blocked_cmd is not None:
+                reason = format_block_reason(blocked_cmd)
+                return False, reason, deny_response(reason)
+
+    if blocked_path is not None:
+        reason = (
+            f"Invaris guard: blocked {tool_name} targeting protected path `{blocked_path}` "
+            "(declared in .invaris/contract.toml)."
+        )
+        return False, reason, deny_response(reason)
+
+    return True, "allowed", {}

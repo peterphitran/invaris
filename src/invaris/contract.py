@@ -164,6 +164,18 @@ class RiskTiersConfig:
 
 
 @dataclass(frozen=True)
+class PreToolUseHookConfig:
+    enabled: bool = True
+    extra_blocked_commands: tuple[str, ...] = ()
+    allowed_commands: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HooksConfig:
+    pre_tool_use: PreToolUseHookConfig = field(default_factory=PreToolUseHookConfig)
+
+
+@dataclass(frozen=True)
 class Contract:
     project: ProjectConfig
     budgets: BudgetsConfig = field(default_factory=BudgetsConfig)
@@ -173,6 +185,7 @@ class Contract:
     gate1: Gate1Config = field(default_factory=Gate1Config)
     gate2: Gate2Config = field(default_factory=Gate2Config)
     gate3: Gate3Config = field(default_factory=Gate3Config)
+    hooks: HooksConfig = field(default_factory=HooksConfig)
     language_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     source_path: Path | None = None
 
@@ -280,6 +293,19 @@ class Contract:
             if g3.spec_sha256 is not None:
                 lines.append(f"spec_sha256 = {_q(g3.spec_sha256)}")
             lines.append("")
+        if self.hooks != HooksConfig():
+            ptu = self.hooks.pre_tool_use
+            lines.extend(
+                [
+                    "[hooks.pre_tool_use]",
+                    f"enabled = {'true' if ptu.enabled else 'false'}",
+                ]
+            )
+            if ptu.extra_blocked_commands:
+                lines.append(f"extra_blocked_commands = {_arr(ptu.extra_blocked_commands)}")
+            if ptu.allowed_commands:
+                lines.append(f"allowed_commands = {_arr(ptu.allowed_commands)}")
+            lines.append("")
         for language, tools in self.language_tools.items():
             if not tools:
                 continue
@@ -366,6 +392,33 @@ def _parse_language_tools(raw: dict) -> dict[str, dict[str, Any]]:
         if tools:
             parsed[language] = tools
     return parsed
+
+
+def _parse_hooks(raw: dict) -> HooksConfig:
+    hooks_raw = _req_dict(raw, "hooks")
+    if not hooks_raw:
+        return HooksConfig()
+    extra_sections = sorted(set(hooks_raw) - {"pre_tool_use"})
+    if extra_sections:
+        raise ContractError(f"[hooks] has unsupported table(s): {extra_sections}")
+    ptu_raw = _req_dict(hooks_raw, "pre_tool_use")
+    if not ptu_raw:
+        return HooksConfig()
+    extra_keys = sorted(set(ptu_raw) - {"enabled", "extra_blocked_commands", "allowed_commands"})
+    if extra_keys:
+        raise ContractError(f"[hooks.pre_tool_use] has unsupported key(s): {extra_keys}")
+    enabled = _bool(ptu_raw, "enabled", True, section="hooks.pre_tool_use")
+    extra_blocked = _str_list(ptu_raw, "extra_blocked_commands", ())
+    allowed = _str_list(ptu_raw, "allowed_commands", ())
+    if any(not item.strip() for item in (*extra_blocked, *allowed)):
+        raise ContractError("[hooks.pre_tool_use] command rules must be non-empty strings")
+    return HooksConfig(
+        pre_tool_use=PreToolUseHookConfig(
+            enabled=enabled,
+            extra_blocked_commands=tuple(item.strip() for item in extra_blocked),
+            allowed_commands=tuple(item.strip() for item in allowed),
+        )
+    )
 
 
 def _pos_float(tbl: dict, key: str, default: float) -> float:
@@ -550,6 +603,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         gate1=gate1,
         gate2=gate2,
         gate3=gate3,
+        hooks=_parse_hooks(raw),
         language_tools=_parse_language_tools(raw),
         source_path=source_path,
     )

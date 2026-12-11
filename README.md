@@ -30,11 +30,13 @@ pip install invaris
 invaris init
 ```
 
-3. Generate your hooks and agent instructions. This writes the Git pre-commit hook, `AGENTS.md`, an optional `CLAUDE.md` with `--targets claude-md`, and `Stop` hooks for Claude Code, Cursor, and OpenCode:
+3. Generate your hooks and agent instructions. This writes the Git pre-commit hook, `AGENTS.md`, an optional `CLAUDE.md` with `--targets claude-md`, a Claude Code `PreToolUse` guard in `.claude/settings.json` (`invaris guard --hook claude-pre-tool-use`), and `Stop` hooks for Claude Code, Cursor, and OpenCode:
 
 ```bash
 invaris sync
 ```
+
+In Claude Code, `invaris sync --targets claude` installs both `PreToolUse` and `Stop` hooks in `.claude/settings.json` without clobbering existing user hooks. The `PreToolUse` guard blocks edits to `protected_paths` and blocks raw verification or formatting bypasses (`pytest`, `ruff`, `mypy`, `pyright`, `flake8`, `coverage run` for Python; `tsc`, `vitest`, `jest`, `eslint`, `biome`, `npm`/`pnpm`/`yarn`/`bun test` for TypeScript and JavaScript; `cargo test`/`check`/`clippy`/`llvm-cov`/`nextest` for Rust), redirecting the agent to `invaris verify --phase iterate --json` or `--phase final --json`. You can disable or customize rules in `.invaris/contract.toml` under `[hooks.pre_tool_use]` (`enabled`, `extra_blocked_commands`, `allowed_commands`).
 
 4. Run the two-phase verification loop. Run `--phase iterate` while editing code and tests to execute Gates 0 and 1. Run `--phase final` once your patch is ready to execute Gates 0, 1, and 2. If Gate 2 finds surviving mutants, which are small deliberate bugs in your diff that your tests did not catch, strengthen your tests for all of them in one batch and re-run `--phase final`:
 
