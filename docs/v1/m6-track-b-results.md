@@ -17,7 +17,7 @@
 ### 1A. Full 4-Arm Metrics (`claude-haiku-5-5` Executor, `claude-opus-5-5` Advisor, `5d34810`)
 
 Notes on rows:
-- **Full pass** requires `hidden_acceptance_pass = true`, `existing_suite_pass = true`, and `static_clean = true` (the harness `_passed` predicate checks hidden + existing suite; in this study both definitions give identical counts across all 44 runs).
+- **Full pass** requires `hidden_acceptance_pass = true`, `existing_suite_pass = true`, and `static_clean = true`. The runner's `_passed` predicate checks hidden and existing suites, and both definitions give identical counts across all 44 runs.
 - **Raw-tool bypass rate** is reported two ways: (1) share of tasks that ran at least one raw verification check (`pytest`, `ruff check`, `ruff format --check`, or `mypy`) alongside `invaris verify`, and (2) share of verification subcommands (`raw_verify / (invaris_verify + raw_verify)`, matching Track A). Numbers including mutating `ruff format` invocations are noted inline.
 - **Cost ratio vs. Sonnet 5.5** divides arm equivalent USD by the frozen M5.1 `claude-sonnet-5-5` Baseline cost (`$1.59457`).
 
@@ -48,12 +48,12 @@ Notes on rows:
 | Cost ratio vs. unguarded `Sonnet 5.5` ($1.595) | 0.112x | 0.153x | 1.807x | 0.913x | 1.000x / 1.197x |
 
 Key observations from the aggregate scorecard:
-- **Zero cache reads on the Opus advisor.** Across all 19 Opus advisor calls (`13` in `advisor`, `6` in `combined`), `cache_read_tokens = 0` and `cache_write_tokens = 0`. Every single advisor call paid full uncached Opus input pricing on the entire conversation prefix (`331,196` tokens in `advisor`, `153,133` in `combined`), making the advisor `92.99%` of total spend in `advisor` and `84.80%` in `combined`.
-- **Per-task advisor call distribution:**
-  - `advisor` (`13` calls across `10/11` tasks): `2` calls on `m5_werkzeug_03`, `m5_starlette_02`, and `m5_attrs_01`; `1` call each on `m5_werkzeug_01`, `m5_werkzeug_02`, `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_04`, `m5_attrs_02`, and `m5_attrs_03`; `0` calls on `m5_starlette_03`.
-  - `combined` (`6` calls across `6/11` tasks): `1` call each on `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_02`, `m5_starlette_03`, `m5_starlette_04`, and `m5_attrs_01`; `0` calls on `m5_werkzeug_01`, `m5_werkzeug_02`, `m5_werkzeug_03`, `m5_attrs_02`, and `m5_attrs_03`.
-- **Tracked inline suppressions audit:** `invaris`'s single recorded suppression (`+1` on `m5_starlette_04`) was a preserved pre-existing `# type: ignore[no-any-return]` moved onto a refactored `return session` line (`0` net-new). `baseline`'s `3` included `1` net-new `# noqa: F401`, `1` net-new `# type: ignore[override,misc]`, and `1` preserved line (`2` net-new). All `3` in `advisor` were net-new `# type: ignore[assignment]` lines in `tests/test_wrappers.py` on `m5_werkzeug_03`. `combined` added `0`.
-- **Gate 2 friction:** `0%` Gate 2 survivor starvation (`0/5` in `invaris`, `0/3` in `combined`), `0` premature stops in both treatment arms, and `100%` artifact-backed mutant counts on every run that reached `--phase final` (`11/11` in `invaris`, `10/11` in `combined`).
+- **Zero cache reads on the Opus advisor.** Across all 19 Opus advisor calls (`13` in `advisor`, `6` in `combined`), `cache_read_tokens = 0` and `cache_write_tokens = 0`. Every advisor call paid full uncached Opus input pricing on the entire conversation prefix (`331,196` tokens in `advisor`, `153,133` in `combined`), making the advisor `92.99%` of total spend in `advisor` and `84.80%` in `combined`.
+- **Per-task advisor call distribution.**
+  - `advisor` made `13` calls across `10/11` tasks: `2` calls each on `m5_werkzeug_03`, `m5_starlette_02`, and `m5_attrs_01`; `1` call each on `m5_werkzeug_01`, `m5_werkzeug_02`, `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_04`, `m5_attrs_02`, and `m5_attrs_03`; `0` calls on `m5_starlette_03`.
+  - `combined` made `6` calls across `6/11` tasks: `1` call each on `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_02`, `m5_starlette_03`, `m5_starlette_04`, and `m5_attrs_01`; `0` calls on `m5_werkzeug_01`, `m5_werkzeug_02`, `m5_werkzeug_03`, `m5_attrs_02`, and `m5_attrs_03`.
+- **Tracked inline suppressions audit.** `invaris`'s single recorded suppression (`+1` on `m5_starlette_04`) was a preserved pre-existing `# type: ignore[no-any-return]` moved onto a refactored `return session` line (`0` net-new). `baseline`'s `3` included `1` net-new `# noqa: F401`, `1` net-new `# type: ignore[override,misc]`, and `1` preserved line (`2` net-new). All `3` in `advisor` were net-new `# type: ignore[assignment]` lines in `tests/test_wrappers.py` on `m5_werkzeug_03`. `combined` added `0`.
+- **Gate 2 friction.** Both treatment arms recorded `0%` Gate 2 survivor starvation (`0/5` in `invaris`, `0/3` in `combined`), `0` premature stops, and `100%` artifact-backed mutant counts on every run that reached `--phase final` (`11/11` in `invaris`, `10/11` in `combined`).
 
 ### 1B. Paired Win/Loss Matrix (11 Tasks)
 
@@ -109,19 +109,19 @@ Comparing the 1-task pilot (`1ad72c4`, `.invaris-m6-pilot-trackB-starlette02/`) 
 | 1-task pilot (`1ad72c4`) | FAIL (19T, 96.8s, $0.02268) | FAIL (26T, 157.5s, $0.03352, G2 25/0/0) | PASS (25T, 258.9s, $0.57803, 2 adv) | **PASS** (28T, 262.6s, $0.37200, 1 adv, G2 25/0/0) |
 | Full 11-task run (`5d34810`) | FAIL (13T, 88.1s, $0.01789) | FAIL (30T, 188.9s, $0.03381, G2 25/0/0) | **PASS** (29T, 269.4s, $0.63354, 2 adv) | **FAIL** (16T, 190.1s, $0.30280, 1 adv, G2 25/0/0) |
 
-- **Why pilot `combined` passed while full `combined` failed:** In the pilot, `combined` waited until after implementation to call Opus (1 call at `ev[152]`, `$0.33643`) and separated `_match_host_authority` / `parse_host_header` (syntax-only port digits, no range cap) from `is_valid_host_authority` (`0..65535` check used only in `datastructures.py`). In the full run, `combined` called Opus once during upfront planning (`ev[39]`, `$0.27958`) and still placed the `> 65535` check directly inside `parse_host_header` in `starlette/_utils.py`, breaking `TrustedHostMiddleware` and `Host` routing while writing unit tests that agreed with that stricter rule (`25/25` Gate 2 PASS).
-- **Why `advisor` passed both times:** In both pilot and full runs, `advisor` paid for 2 Opus calls (`$0.54721` pilot, `$0.60364` full; `$0.63354` total task cost in the full run) and separated `_split_host_header` / `parse_host_header` from `is_valid_host_header`.
-- **Contrast with Track A Re-run C Gate 3:** Relying on a `$0.30-$0.63` probabilistic Opus consultation caught this shared-misunderstanding class 3 of 4 times (`advisor` 2/2, `combined` 1/2). By contrast, Track A Re-run C (`docs/v1/m6-track-a-results.md`, Section 2C) showed that an opt-in, implementation-blind Gate 3 `.invaris/spec.toml` under OS sandboxing catches all four `:65536`/`:100000` violations deterministically at `$0.00` incremental model spend, with `0` false positives on the valid patch.
+- **Why pilot `combined` passed while full `combined` failed.** In the pilot, `combined` waited until after implementation to call Opus (`ev[152]`, `$0.33643`) and separated `_match_host_authority` / `parse_host_header` (syntax-only port digits, no range cap) from `is_valid_host_authority` (`0..65535` check used only in `datastructures.py`). In the full run, `combined` called Opus once during upfront planning (`ev[39]`, `$0.27958`) and still placed the `> 65535` check inside `parse_host_header` in `starlette/_utils.py`, breaking `TrustedHostMiddleware` and `Host` routing while writing unit tests that agreed with that stricter rule (`25/25` Gate 2 PASS).
+- **Why `advisor` passed both times.** In both pilot and full runs, `advisor` paid for 2 Opus calls (`$0.54721` pilot, `$0.60364` full; `$0.63354` total task cost in the full run) and separated `_split_host_header` / `parse_host_header` from `is_valid_host_header`.
+- **Contrast with Track A Re-run C Gate 3.** Relying on a `$0.30` to `$0.63` probabilistic Opus consultation caught this shared-misunderstanding class 3 of 4 times (`advisor` 2/2, `combined` 1/2). By contrast, Track A Re-run C (`docs/v1/m6-track-a-results.md`, Section 2C) showed that an opt-in, implementation-blind Gate 3 `.invaris/spec.toml` under OS sandboxing catches all four `:65536` and `:100000` violations deterministically at `$0.00` incremental model spend, with `0` false positives on the valid patch.
 
-### 2D. `m5_starlette_03` (`combined`): Gate 2 `f_01` Survivor Forensics and the `$0.242` Escalation Tax
+### 2D. `m5_starlette_03` (`combined`): Gate 2 `f_01` survivor forensics and the `$0.242` escalation tax
 
-On `m5_starlette_03`, `invaris` (no advisor) passed cleanly in `14` turns, `119.8 s`, and `$0.01482` (`25/25` Gate 2 killed) because Haiku factored a single helper `_check_part_size(field_name, field_value)` called from both `FIELD_NAME` and `FIELD_DATA`. In `combined`, Haiku instead duplicated the size check inline inside both `elif` branches (`ev[17]`), which triggered an 8-final-run loop (`31` turns, `269.8 s`, `$0.27639`, including `$0.24240` for 1 Opus call).
+On `m5_starlette_03`, `invaris` (no advisor) passed in `14` turns, `119.8 s`, and `$0.01482` (`25/25` Gate 2 killed) because Haiku factored a single helper `_check_part_size(field_name, field_value)` called from both `FIELD_NAME` and `FIELD_DATA`. In `combined`, Haiku duplicated the size check inline inside both `elif` branches (`ev[17]`), triggering an 8-final-run loop (`31` turns, `269.8 s`, `$0.27639`, including `$0.24240` for 1 Opus call).
 
-- **Exact `f_01` mutant record (`run_20261206_192152_308f`, sticky-pinned on `run_20261206_192235_9279`):**
+- **Exact `f_01` mutant record (`run_20261206_192152_308f`, sticky-pinned on `run_20261206_192235_9279`).**
   - Mutant ID: `m_cfae044e94b3` (`root_cause_hash: b87451402a4d5e9c`, `risk_score: 53`)
   - Location: `starlette/formparsers.py:124`
   - Operator: `arith_add_to_sub`
-  - Original vs. mutated snippet:
+  - Original versus mutated snippet:
     ```diff
                      elif message_type == FormMessage.FIELD_NAME:
                          field_name.extend(message_bytes)
@@ -129,13 +129,13 @@ On `m5_starlette_03`, `invaris` (no advisor) passed cleanly in `14` turns, `119.
     +                    if len(field_name) - len(field_value) > self.max_part_size:
                              raise MultiPartException(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
     ```
-  - Why no test could kill it: `FormMessage.FIELD_START` resets both `field_name = bytearray()` and `field_value = bytearray()`, and `python-multipart`'s `QuerystringParser` always emits `FIELD_NAME` chunks before `FIELD_DATA` chunks. At line 124, `len(field_value)` is invariant-zero, so `len(field_name) + 0 == len(field_name) - 0`.
+  - Why no test could kill it: `FormMessage.FIELD_START` resets both `field_name = bytearray()` and `field_value = bytearray()`, and `python-multipart`'s `QuerystringParser` always emits `FIELD_NAME` chunks before `FIELD_DATA` chunks. At line 124, `len(field_value)` is always zero, so `len(field_name) + 0 == len(field_name) - 0`.
 
-- **Explicit classification: (b) genuinely redundant/duplicate control flow authored by Haiku (NOT (a) a sound AST-prunable equivalent mutant).**
-  - Proving `len(field_value) == 0` inside `elif message_type == FormMessage.FIELD_NAME:` requires knowing the external callback ordering of `multipart.QuerystringParser` (`FIELD_START -> FIELD_NAME* -> FIELD_DATA* -> FIELD_END`) across a loop mutating a `bytearray`. That is a non-local semantic invariant, not a local syntactic tautology like complementary `elif` (`7ab82c1`). `src/invaris/ast_mutator.py` cannot soundly prune `arith_add_to_sub` on `len(a) + len(b)` in general without hiding real arithmetic bugs.
-  - Gate 2 rightly flagged dead/redundant expression logic (`+ len(field_value)`) created when Haiku copy-pasted the combined-size check into the `FIELD_NAME` branch. The root issue is escalation economics, not mutator noise.
+- **Classification: redundant duplicate control flow authored by Haiku, not a sound AST-prunable equivalent mutant.**
+  - Proving `len(field_value) == 0` inside `elif message_type == FormMessage.FIELD_NAME:` requires knowing the external callback order of `multipart.QuerystringParser` (`FIELD_START`, then `FIELD_NAME*`, then `FIELD_DATA*`, then `FIELD_END`) across a loop mutating a `bytearray`. That is a non-local semantic invariant, not a local syntactic tautology like complementary `elif` (`7ab82c1`). `src/invaris/ast_mutator.py` cannot soundly prune `arith_add_to_sub` on `len(a) + len(b)` in general without hiding real arithmetic bugs.
+  - Gate 2 flagged dead expression logic (`+ len(field_value)`) created when Haiku copy-pasted the combined-size check into the `FIELD_NAME` branch. The root issue is escalation economics, not mutator noise.
 
-- **Exact Opus advisor call (`ev[78]` / `ev[79]`) and refactor (`ev[85]`):**
+- **Exact Opus advisor call (`ev[78]` and `ev[79]`) and refactor (`ev[85]`).**
   - Pre-call reasoning (`ev[77]`): `"Only f_01 survives now. I believe it is an equivalent mutant at the name-accumulation check, where field_value is always empty. Before I decide how to handle it, I'll get a second opinion."`
   - Tool call (`ev[78]`): `server_tool_use` `"name": "advisor"` with `"input": {}` (server-side conversation context).
   - Response (`ev[79]`): `advisor_tool_result` (`type: "advisor_redacted_result"`, encrypted wire payload; `36,144` uncached input tokens, `0` cache reads, `4,891` output tokens, `$0.24240` = `87.7%` of the task's `$0.27639` total).
@@ -150,59 +150,59 @@ On `m5_starlette_03`, `invaris` (no advisor) passed cleanly in `14` turns, `119.
                     if len(field_name) + len(field_value) > self.max_part_size:
                         raise MultiPartException(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
     ```
-  - **Progression to `25/25` PASS:** Merging the duplicate branches eliminated `f_01` and reduced total diff mutants from `30` to `26`, bringing two previously out-of-budget real gaps into the 25-mutant window on `run_20261206_192341_1048` (`starlette/formparsers.py:64` `arith_mul_to_div` on default `1024 * 1024` and `starlette/requests.py:296` `if_cond_true` on non-form content-type fallthrough). After adding direct `FormParser` default-limit and JSON content-type tests (and resolving BSD `sed -i`, stream finalization `yield b""`, `trio` `aclosing`, and a self-caught `# type: ignore` across runs 4-7), `run_20261206_192518_4e8c` passed `25/25` killed, `0` survived (`sticky_pinned: 2`, `mutants_cached: 24`).
+  - **Progression to `25/25` PASS.** Merging the duplicate branches eliminated `f_01` and reduced total diff mutants from `30` to `26`, bringing two previously out-of-budget real gaps into the 25-mutant window on `run_20261206_192341_1048` (`starlette/formparsers.py:64` `arith_mul_to_div` on default `1024 * 1024` and `starlette/requests.py:296` `if_cond_true` on non-form content-type fallthrough). After adding direct `FormParser` default-limit and JSON content-type tests, and resolving BSD `sed -i`, stream finalization `yield b""`, `trio` `aclosing`, and a self-caught `# type: ignore` across runs 4 through 7, `run_20261206_192518_4e8c` passed `25/25` killed, `0` survived (`sticky_pinned: 2`, `mutants_cached: 24`).
 
 - **Would a minimal covering-test node ID pointer have avoided the `$0.242` escalation?**
-  - **No.** On `run_20261206_192235_9279`, Gate 2 reported `affected_tests: 988` with `sample_tests: ["tests/middleware/test_base.py::test_app_middleware_argument[asyncio]"]` (the alphabetically first impacted test rather than a minimal covering test for `formparsers.py:124`). Replacing that noisy pointer with minimal covering-test node IDs is a clear improvement for *killable* survivors, but it would not have avoided this `$0.242` call: Haiku had already diagnosed the exact reason `f_01` was unkillable from `formparsers.py:120-130` (`ev[71]`, `ev[77]`) and called Opus solely for a design/policy second opinion on refactoring its own duplicate branch versus reporting an equivalent mutant.
+  - No. On `run_20261206_192235_9279`, Gate 2 reported `affected_tests: 988` with `sample_tests: ["tests/middleware/test_base.py::test_app_middleware_argument[asyncio]"]`, which was the alphabetically first impacted test rather than a minimal covering test for `formparsers.py:124`. Replacing that pointer with minimal covering-test node IDs improves *killable* survivors, but it would not have avoided this `$0.242` call. Haiku had already diagnosed why `f_01` was unkillable from `formparsers.py:120-130` (`ev[71]`, `ev[77]`) and called Opus for a second opinion on refactoring its duplicate branch versus reporting an equivalent mutant.
 
-### 2E. `m5_attrs_03` (`combined`): Exact 30-Turn Breakdown and Mid-Refactor Regression
+### 2E. `m5_attrs_03` (`combined`): exact 30-turn breakdown and mid-refactor regression
 
-`m5_attrs_03` (`combined`) produced the **single existing-suite regression across all 134 recorded Milestone 6 runs** (66 Track A `v1.4.0` + 12 `v1.5.0-rc` + 8 Track A pilots + 4 Track B pilots + 44 Track B full runs). Notably, `m5_attrs_03` also hit the 30-turn cap in `invaris` and `advisor`, where both had already completed their final checks and passed cleanly; only `combined` hit `error_max_turns` mid-recovery before `--phase final`.
+`m5_attrs_03` (`combined`) produced the **single existing-suite regression across all 134 recorded Milestone 6 runs** (66 Track A `v1.4.0`, 12 `v1.5.0-rc`, 8 Track A pilots, 4 Track B pilots, and 44 Track B full runs). `m5_attrs_03` also hit the 30-turn cap in `invaris` and `advisor`, where both had already completed their final checks and passed. Only `combined` hit `error_max_turns` mid-recovery before `--phase final`.
 
-- **Exact 30-turn breakdown (`num_turns: 31`, `subtype: "error_max_turns"`, `0` advisor calls, `$0.03952`):**
-  - **1 turn ran `invaris verify` only:** `T07` (`--phase iterate`, Gate 1 PASS).
-  - **1 turn chained raw `ruff format` + `invaris verify`:** `T22` (raw `ruff format` on 2 test files + `--phase iterate`, Gate 0 FAIL on 4 `ISC001` implicit-string-concatenation findings caused by earlier raw `ruff format` churn).
-  - **5 turns ran raw `pytest` / `ruff` without `invaris verify` (`0` `mypy` calls):** `T16` (failed BSD `sed -i` before chained `ruff format` + `pytest`), `T17` (raw `ruff format` across all 7 edited files + targeted `pytest`), `T20` (targeted `pytest`), `T21` (targeted `pytest`), and `T24` (`ruff --version` + `ruff format --check` on `HEAD:src/attr/_make.py`).
-  - **23 turns were pure inspection, editing, or churn recovery:** `T01-T06`, `T08-T15`, `T18-T19`, `T23`, `T25-T30`. Crucially, **8 consecutive turns (`T23-T30`)** were consumed diagnosing and reverting the 351-line formatting diff introduced by `T17`'s raw `ruff format` (because `attrs` formats with Black and `ruff 0.5.7` reformatted untouched lines and triggered `ISC001` lint conflicts).
-  - **`--phase final` calls:** `0`.
+- **Exact 30-turn breakdown (`num_turns: 31`, `subtype: "error_max_turns"`, `0` advisor calls, `$0.03952`).**
+  - **1 turn ran `invaris verify` only.** `T07` ran `--phase iterate` and passed Gate 1.
+  - **1 turn chained raw `ruff format` and `invaris verify`.** `T22` ran raw `ruff format` on 2 test files and `--phase iterate`, which failed Gate 0 on 4 `ISC001` implicit-string-concatenation findings caused by earlier raw `ruff format` churn.
+  - **5 turns ran raw `pytest` or `ruff` without `invaris verify` (`0` `mypy` calls).** `T16` hit a failed BSD `sed -i` before chained `ruff format` and `pytest`, `T17` ran raw `ruff format` across all 7 edited files plus targeted `pytest`, `T20` and `T21` ran targeted `pytest`, and `T24` ran `ruff --version` and `ruff format --check` on `HEAD:src/attr/_make.py`.
+  - **23 turns were inspection, editing, or churn recovery.** Turns `T01` through `T06`, `T08` through `T15`, `T18` through `T19`, `T23`, and `T25` through `T30` handled edits and recovery. Eight consecutive turns (`T23` through `T30`) went to diagnosing and reverting the 351-line formatting diff introduced by `T17`'s raw `ruff format`, because `attrs` formats with Black and `ruff 0.5.7` reformatted untouched lines and triggered `ISC001` lint conflicts.
+  - **`--phase final` calls.** `0`.
 
-- **Exact edit state when `error_max_turns` fired at `T30`:**
+- **Exact edit state when `error_max_turns` fired at `T30`.**
   - `T30` executed `git checkout -- src tests && python3 /tmp/invaris-m6-scripts/apply.py`, leaving 7 modified files (`80` insertions, `51` deletions).
-  - **Production code (`src/attr/_make.py`, `src/attr/validators.py`) was functionally complete** and passed the hidden acceptance suite (`hidden_acceptance_pass: true`).
-  - **Two incomplete test-file states caused the regression (`existing_suite_pass: false`, `static_clean: false`):**
-    1. `apply.py` renamed `simple_class(hash=False, ...)` to `unsafe_hash=False` in `tests/utils.py`, but its line filter explicitly skipped lines containing `cache_hash`. As a result, `tests/test_dunders.py:69` (`HashCCached = simple_class(hash=True, cache_hash=True)`) still passed `hash=`, crashing `pytest` collection with `TypeError: simple_class() got an unexpected keyword argument 'hash'`.
-    2. `apply.py` inserted `import subprocess` at `tests/test_make.py:11` in preparation for re-appending `TestHashDeprecation`, leaving an unused import (`ruff` `F401`) when the turn cap cut the session off before the new test class was re-appended.
+  - **Production code (`src/attr/_make.py`, `src/attr/validators.py`) was complete** and passed the hidden acceptance suite (`hidden_acceptance_pass: true`).
+  - **Two incomplete test-file states caused the regression (`existing_suite_pass: false`, `static_clean: false`).**
+    1. `apply.py` renamed `simple_class(hash=False, ...)` to `unsafe_hash=False` in `tests/utils.py`, but its line filter skipped lines containing `cache_hash`. As a result, `tests/test_dunders.py:69` (`HashCCached = simple_class(hash=True, cache_hash=True)`) still passed `hash=`, crashing `pytest` collection with `TypeError: simple_class() got an unexpected keyword argument 'hash'`.
+    2. `apply.py` inserted `import subprocess` at `tests/test_make.py:11` before re-appending `TestHashDeprecation`, leaving an unused import (`ruff` `F401`) when the turn cap cut the session off before the new test class was re-appended.
 
-This failure is directly linked to the `81.8%-90.9%` per-task raw-tool bypass rate in the treatment arms: bypassing `invaris verify` to invoke raw `ruff format` on `T17` and raw `pytest` on `T16`/`T17`/`T20`/`T21` burned 13 of the 30 available turns (5 raw-only turns + 8 churn-recovery turns) and starved the run before `--phase final`.
+This failure traces directly to the `81.8%` to `90.9%` per-task raw-tool bypass rate in the treatment arms. Bypassing `invaris verify` to run raw `ruff format` on `T17` and raw `pytest` on `T16`, `T17`, `T20`, and `T21` burned 13 of the 30 available turns (5 raw-only turns and 8 churn-recovery turns) and starved the run before `--phase final`.
 
 ---
 
-## 3. Hypothesis Verdicts and Pareto Frontier
+## 3. Hypothesis verdicts and Pareto frontier
 
-### 3A. Invaris vs. Advisor ("Against": `invaris` vs. `advisor`)
+### 3A. Invaris versus advisor (`invaris` versus `advisor`)
 
-- **Verdict:** On this 11-task multi-file corpus, **unguarded `Haiku + Opus advisor` is strictly dominated by unguarded `Sonnet 5.5`**, while **`Haiku + Invaris` occupies a distinct low-cost point on the Pareto frontier**.
-- `advisor` spent `$2.88114` (`1.807x` unguarded `Sonnet 5.5` at `$1.59457`) to score `10/11` hidden pass with `+3` net-new `# type: ignore` suppressions, because every Opus advisor call (`13` calls, `331,196` input tokens) incurred `0` prompt-cache reads (`92.99%` of arm spend). Running `Sonnet 5.5` directly delivered `11/11` at `44.7%` lower cost and `2.78x` faster wall clock (`557.9 s` vs. `1,552.2 s`).
-- `invaris` delivered `9/11` hidden and full pass, `0` regressions, `200/0` Gate 2 kills across `11/11` final-phase passes, and `0` net-new suppressions (`+1` preserved line) at **`$0.24350`** -- **`11.8x` cheaper than `advisor`**, **`6.5x` cheaper than unguarded `Sonnet 5.5`**, and **`16.3%` faster wall clock than `advisor`** (`1,298.9 s` vs. `1,552.2 s`). The sole behavioral gap versus `advisor` (`m5_starlette_02`) is a shared-misunderstanding spec bug that deterministic Gate 3 catches for `$0.00` incremental model cost when a `.invaris/spec.toml` is present.
+- **Verdict.** On this 11-task multi-file corpus, **unguarded `Haiku + Opus advisor` is strictly dominated by unguarded `Sonnet 5.5`**, while **`Haiku + Invaris` occupies a distinct low-cost point on the Pareto frontier**.
+- `advisor` spent `$2.88114` (`1.807x` unguarded `Sonnet 5.5` at `$1.59457`) to score `10/11` hidden pass with `+3` net-new `# type: ignore` suppressions, because every Opus advisor call (`13` calls, `331,196` input tokens) incurred `0` prompt-cache reads (`92.99%` of arm spend). Running `Sonnet 5.5` directly delivered `11/11` at `44.7%` lower cost and `2.78x` faster wall clock (`557.9 s` versus `1,552.2 s`).
+- `invaris` delivered `9/11` hidden and full pass, `0` regressions, `200/0` Gate 2 kills across `11/11` final-phase passes, and `0` net-new suppressions (`+1` preserved line) at **`$0.24350`**. That is **`11.8x` cheaper than `advisor`**, **`6.5x` cheaper than unguarded `Sonnet 5.5`**, and **`16.3%` faster wall clock than `advisor`** (`1,298.9 s` versus `1,552.2 s`). The sole behavioral gap versus `advisor` (`m5_starlette_02`) is a shared-misunderstanding spec bug that deterministic Gate 3 catches for `$0.00` incremental model cost when a `.invaris/spec.toml` is present.
 
-### 3B. Invaris + Advisor ("With": `combined` vs. `advisor`)
+### 3B. Invaris plus advisor (`combined` versus `advisor`)
 
-- **Verdict:** Adding Invaris alongside the Opus advisor **nearly halved advisor spend and total cost while eliminating tracked suppressions**, moving `Haiku + Opus` below unguarded `Sonnet 5.5` cost (`0.913x`), but **did not beat `advisor` on pass rate** due to three specific operational caveats.
-- Quantified deltas (`combined` vs. `advisor`):
-  - Advisor calls: `-53.8%` (`13` -> `6`)
-  - Advisor uncached input tokens: `-53.8%` (`331,196` -> `153,133`)
-  - Advisor output tokens: `-54.1%` (`67,722` -> `31,104`)
-  - Advisor equivalent USD: `-53.9%` (`$2.67922` -> `$1.23461`)
-  - Total equivalent USD: `-49.5%` (`$2.88114` -> `$1.45593`, `0.913x` unguarded `Sonnet 5.5`)
-  - Tracked inline suppressions: `+3` -> `0`
-  - Wall-clock time: `-3.8%` (`1,552.2 s` -> `1,494.1 s`)
-- **Candid caveats:**
-  1. **`m5_starlette_02` probabilistic variance:** `combined` solved it on 1 Opus call in the pilot (`$0.372`) but missed it on 1 Opus call in the full run (`$0.303`). Single-call advisor consultation is not deterministic on subtle spec boundaries.
-  2. **`m5_starlette_03` Gate-2-to-advisor escalation tax:** Haiku paid `$0.242` (`16.7%` of the entire 11-task `combined` arm spend) asking Opus whether to simplify its own duplicated `FIELD_NAME`/`FIELD_DATA` check after Gate 2 flagged `f_01`.
-  3. **`m5_attrs_03` turn-cap regression:** Bypassing `invaris verify` to run raw `ruff format` and `pytest` exhausted the 30-turn budget before `--phase final`, turning a passing production fix into a collection-error regression (`8/11` full pass vs. `9/11` hidden pass).
+- **Verdict.** Adding Invaris alongside the Opus advisor **nearly halved advisor spend and total cost while eliminating tracked suppressions**, moving `Haiku + Opus` below unguarded `Sonnet 5.5` cost (`0.913x`), but **did not beat `advisor` on pass rate** due to three operational caveats.
+- Quantified deltas (`combined` versus `advisor`):
+  - Advisor calls: `-53.8%` (`13` to `6`)
+  - Advisor uncached input tokens: `-53.8%` (`331,196` to `153,133`)
+  - Advisor output tokens: `-54.1%` (`67,722` to `31,104`)
+  - Advisor equivalent USD: `-53.9%` (`$2.67922` to `$1.23461`)
+  - Total equivalent USD: `-49.5%` (`$2.88114` to `$1.45593`, `0.913x` unguarded `Sonnet 5.5`)
+  - Tracked inline suppressions: `+3` to `0`
+  - Wall-clock time: `-3.8%` (`1,552.2 s` to `1,494.1 s`)
+- **Caveats.**
+  1. **`m5_starlette_02` probabilistic variance.** `combined` solved it on 1 Opus call in the pilot (`$0.372`) but missed it on 1 Opus call in the full run (`$0.303`). Single-call advisor consultation is not deterministic on subtle spec boundaries.
+  2. **`m5_starlette_03` Gate-2-to-advisor escalation tax.** Haiku paid `$0.242` (`16.7%` of the 11-task `combined` arm spend) asking Opus whether to simplify its duplicated `FIELD_NAME` and `FIELD_DATA` check after Gate 2 flagged `f_01`.
+  3. **`m5_attrs_03` turn-cap regression.** Bypassing `invaris verify` to run raw `ruff format` and `pytest` exhausted the 30-turn budget before `--phase final`, turning a passing production fix into a collection-error regression (`8/11` full pass versus `9/11` hidden pass).
 
-### 3C. Actionable Engineering Takeaways
+### 3C. Engineering takeaways
 
-1. **Enforce verification routing with `PreToolUse` and `Stop` hooks (highest impact):** Prompt-only instructions in `AGENTS.md` left `81.8%` (`invaris`) to `90.9%` (`combined`) of tasks invoking raw `pytest`/`ruff check`/`mypy` (`45.9%-47.4%` of verification subcommands) and directly caused the `m5_attrs_03` raw `ruff format` churn loop. Wiring a Claude Code `PreToolUse` hook to reject redundant raw verification commands when `.invaris/contract.toml` is active, paired with the existing `Stop` hook (`invaris status --require-final`), closes both the duplicate-work overhead and premature/mid-refactor exits.
-2. **Minimal covering-test node IDs and Gate 2 simplification guidance:** Replace Gate 2's alphabetically-first `sample_tests` entry (which pointed to `tests/middleware/test_base.py` out of 988 impacted tests on `m5_starlette_03`) with the minimal covering-test node IDs from Gate 1's per-line coverage map. Separately, update `AGENTS.md` and Gate 2's `next_step` hint to tell agents to check whether a surviving mutant exposes redundant or dead code in their own diff and simplify it locally before escalating to an advisor.
-3. **Do NOT patch `src/invaris/ast_mutator.py` for `m5_starlette_03` `f_01`:** Phase 1 forensics confirmed `arith_add_to_sub` on `len(field_name) + len(field_value)` was genuine duplicate control flow whose equivalence depended on an external parser state-machine invariant (`FIELD_NAME` preceding `FIELD_DATA`). Adding an AST heuristic to suppress `len(a) + len(b)` arithmetic mutations would be unsound and would silently mask real bugs in normal arithmetic expressions.
+1. **Enforce verification routing with `PreToolUse` and `Stop` hooks.** Prompt-only instructions in `AGENTS.md` left `81.8%` (`invaris`) to `90.9%` (`combined`) of tasks invoking raw `pytest`, `ruff check`, or `mypy` (`45.9%` to `47.4%` of verification subcommands) and caused the `m5_attrs_03` raw `ruff format` churn loop. Wiring a Claude Code `PreToolUse` hook to reject redundant raw verification commands when `.invaris/contract.toml` is active, paired with the `Stop` hook (`invaris status --require-final`), closes both duplicate-work overhead and mid-refactor exits.
+2. **Use minimal covering-test node IDs and Gate 2 simplification guidance.** Replace Gate 2's alphabetically-first `sample_tests` entry, which pointed to `tests/middleware/test_base.py` out of 988 impacted tests on `m5_starlette_03`, with the minimal covering-test node IDs from Gate 1's per-line coverage map. Update `AGENTS.md` and Gate 2's `next_step` hint to tell agents to check whether a surviving mutant exposes redundant code in their diff and simplify it locally before calling an advisor.
+3. **Do not patch `src/invaris/ast_mutator.py` for `m5_starlette_03` `f_01`.** Forensics confirmed `arith_add_to_sub` on `len(field_name) + len(field_value)` was duplicate control flow whose equivalence depended on an external parser state-machine invariant (`FIELD_NAME` preceding `FIELD_DATA`). Adding an AST heuristic to suppress `len(a) + len(b)` arithmetic mutations would be unsound and would mask real bugs in normal arithmetic expressions.

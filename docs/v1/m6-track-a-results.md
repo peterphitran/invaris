@@ -34,30 +34,30 @@ Notes on columns:
 
 Tracked inline suppressions across all 66 runs were minimal (`0` to `1` `type_ignore` per arm), and `0/66` runs produced regressions or tautological test suites under the symmetric offline `base_probe`.
 
-### 1B. Honest Failure Attribution (54/54 on 9 Tasks, 10/10 Failures on 2 Tasks)
+### 1B. Failure attribution across all 66 runs
 
-Across all 66 runs, 9 of the 11 tasks passed **54/54** (`100%`) in both arms (`m5_werkzeug_01` through `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_03`, `m5_starlette_04`, `m5_attrs_02`, and `m5_attrs_03`). Every single one of the **10/10** hidden acceptance failures landed on just two tasks:
+Across all 66 runs, 9 of the 11 tasks passed **54/54** (`100%`) in both arms (`m5_werkzeug_01` through `m5_werkzeug_04`, `m5_starlette_01`, `m5_starlette_03`, `m5_starlette_04`, `m5_attrs_02`, and `m5_attrs_03`). Every one of the **10/10** hidden acceptance failures landed on two tasks.
 
-1. **`m5_attrs_01` (5/6 runs failed; only `fern-0.1` Invaris passed):**
+1. **`m5_attrs_01` (5/6 runs failed; only `fern-0.1` Invaris passed).**
    - The upstream hidden test asserts a case-sensitive literal regex `match="Generator on_setattr hook yielded more than once"` on the `RuntimeError` raised when a generator hook yields twice.
-   - All 5 failing runs implemented the correct runtime behavior (closing the generator and raising `RuntimeError`) but interpolated `{hook!r}` or `{gen!r}` inside the error string or used a different prefix. Only `fern-0.1` Invaris happened to write the exact literal `"Generator on_setattr hook yielded more than once."`.
-   - Conclusion: `fern-0.1` + Invaris's `+1` pass delta over Baseline (`10/11` vs. `9/11`) is string-wording variance, not a genuine behavioral lift from Invaris.
+   - All 5 failing runs implemented the right runtime behavior by closing the generator and raising `RuntimeError`, but interpolated `{hook!r}` or `{gen!r}` inside the error string or used a different prefix. Only `fern-0.1` Invaris wrote the exact literal `"Generator on_setattr hook yielded more than once."`.
+   - `fern-0.1` + Invaris's `+1` pass delta over Baseline (`10/11` versus `9/11`) is string-wording variance, not a behavioral lift from Invaris.
 
-2. **`m5_starlette_02` (5/6 runs failed; only `deepseek/deepseek-v4.1-flash` Baseline passed):**
-   - The task contract requires `URL(scope=...)` to reject out-of-range ports (`> 65535`), while `TrustedHostMiddleware` and `Host` routing must validate only the host component and still accept valid hosts carrying out-of-range numeric ports such as `api_service:65536` and `api.example.org:100000`.
-   - Five of six runs (including all three Invaris runs) reused a single strict `<= 65535` authority validator across `TrustedHostMiddleware` and `Host` routing, and wrote unit tests asserting their stricter interpretation. Because code and tests shared the same misunderstanding, all three Invaris runs passed Gates 0 through 2 with `0` surviving mutants yet failed the hidden suite. Only `deepseek/deepseek-v4.1-flash` Baseline separated host-only parsing from `URL(scope)` port range validation.
+2. **`m5_starlette_02` (5/6 runs failed; only `deepseek/deepseek-v4.1-flash` Baseline passed).**
+   - The task contract requires `URL(scope=...)` to reject out-of-range ports (`> 65535`), while `TrustedHostMiddleware` and `Host` routing must validate only the host component and accept valid hosts carrying out-of-range numeric ports such as `api_service:65536` and `api.example.org:100000`.
+   - Five of six runs, including all three Invaris runs, reused one strict `<= 65535` authority validator across `TrustedHostMiddleware` and `Host` routing and wrote unit tests asserting their stricter rule. Because code and tests shared the same misunderstanding, all three Invaris runs passed Gates 0 through 2 with `0` surviving mutants yet failed the hidden suite. Only `deepseek/deepseek-v4.1-flash` Baseline separated host-only parsing from `URL(scope)` port range validation.
 
-### 1C. Operational Findings from `v1.4.0`
+### 1C. Operational findings from `v1.4.0`
 
-- **100% `--phase final` compliance (`33/33`):** Every Invaris run across all three models executed `--phase final` before stopping (`0` premature stops, `0` skipped final phases).
-- **0% Gate 2 starvation on both Flash models:** `z-ai/glm-5.3-flash` resolved all `7/7` Gate 2 failure loops (`0.0%` starvation) and `deepseek/deepseek-v4.1-flash` resolved all `5/5` (`0.0%` starvation).
-- **Raw-tool bypass drove the Treatment cost overhead:** Even with `AGENTS.md` and the `m5.1` treatment prompt, agents still invoked raw `pytest`/`ruff`/`mypy` on `27.1%` (`glm-5.3-flash`), `42.9%` (`fern-0.1`), and `54.7%` (`deepseek-v4.1-flash`) of verification commands alongside `invaris verify`, paying twice for test and lint work.
-- **Single equivalent-mutant loop cost 25.3% of `fern-0.1` Invaris spend:** On `m5_attrs_03`, `fern-0.1` Invaris spent `86` turns, `465.43 s`, and `$0.41132` (`25.3%` of its `$1.62498` 11-task total) across 3 final-phase calls trying to kill an equivalent complementary `elif` `if_cond_true` mutant at `src/attr/_make.py:1299` (`24/25` killed, `1` unkillable survivor, ending in Gate 2 `FAIL`).
-- **Missing Gate 2 mutant counts in harness telemetry:** `v1.4.0`'s harness parsed Gate 2 summary text rather than `.invaris/runs/<run_id>/gate2.mutants.json`, leaving `gate2_final_runs_with_counts = 0/11` on `fern-0.1` and `glm-5.3-flash` (`117+` incomplete counts across `glm-5.3-flash`).
+- **100% `--phase final` compliance (`33/33`).** Every Invaris run across all three models ran `--phase final` before stopping, with `0` premature stops and `0` skipped final phases.
+- **0% Gate 2 starvation on both Flash models.** `z-ai/glm-5.3-flash` resolved all `7/7` Gate 2 failure loops (`0.0%` starvation) and `deepseek/deepseek-v4.1-flash` resolved all `5/5` (`0.0%` starvation).
+- **Raw-tool bypass drove the Treatment cost overhead.** Even with `AGENTS.md` and the `m5.1` treatment prompt, agents still ran raw `pytest`, `ruff`, and `mypy` on `27.1%` (`glm-5.3-flash`), `42.9%` (`fern-0.1`), and `54.7%` (`deepseek-v4.1-flash`) of verification commands alongside `invaris verify`, paying twice for test and lint work.
+- **One equivalent-mutant loop cost 25.3% of `fern-0.1` Invaris spend.** On `m5_attrs_03`, `fern-0.1` Invaris spent `86` turns, `465.43 s`, and `$0.41132` (`25.3%` of its `$1.62498` 11-task total) across 3 final-phase calls trying to kill an equivalent complementary `elif` `if_cond_true` mutant at `src/attr/_make.py:1299` (`24/25` killed, `1` unkillable survivor, ending in Gate 2 `FAIL`).
+- **Missing Gate 2 mutant counts in runner telemetry.** The `v1.4.0` runner parsed Gate 2 summary text rather than `.invaris/runs/<run_id>/gate2.mutants.json`, leaving `gate2_final_runs_with_counts = 0/11` on `fern-0.1` and `glm-5.3-flash` (`117+` incomplete counts across `glm-5.3-flash`).
 
 ---
 
-## 2. Surgical `v1.5.0-rc` Re-Evaluation (`90af081`)
+## 2. Surgical `v1.5.0-rc` re-evaluation (`90af081`)
 
 Four Wave 2 engineering changes landed on `release/v1.5.0` directly targeting the `v1.4.0` findings:
 1. Sound AST pruning of tautological complementary `elif` `if_cond_true` mutants (`7ab82c1`).

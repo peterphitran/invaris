@@ -56,7 +56,9 @@ Invaris v1 splits into four logical layers so the core engine behaves identicall
 
 ### Layer 2: deterministic verification engine
 
-Every invocation captures a snapshot (Git `HEAD` SHA plus SHA-256 hashes of all modified and relevant untracked files) so every verdict maps to one exact code state. Passing `--staged` (or `staged=True` / MCP `staged: true`) switches from the working tree to the staged Git index, materializing staged blobs into a read-only temporary worktree (`MaterializedIndexWorktree`) so unstaged edits never leak into pre-commit checks, with unborn `HEAD` support and fail-closed rejection of unmerged conflict entries. Two-phase scheduling lets agents run `--phase iterate` (`--max-gate 1`, Gates 0 and 1) during active edits and `--phase final` (`--max-gate 2`, all three gates) once ready to finish.
+- **Pinned snapshots.** Every run captures the base Git SHA and SHA-256 hashes of all modified and relevant untracked files so each verdict maps to one exact code state.
+- **Staged index mode.** Passing `--staged`, `staged=True`, or MCP `staged: true` materializes staged Git blobs into a read-only temporary worktree (`MaterializedIndexWorktree`) so unstaged edits never leak into pre-commit checks. It supports unborn `HEAD` repositories and fails closed on unmerged conflicts.
+- **Two-phase scheduling.** Agents run `--phase iterate` (`--max-gate 1`, Gates 0 and 1) during active edits and `--phase final` (`--max-gate 2`, all three gates) before finishing.
 
 - **Gate 0: anti-tamper and static checks.**
   1. AST test-integrity diff check that rejects edits to protected paths, deleted test functions or classes, fewer `assert` statements, new `skip`, `skipif`, `xfail`, `importorskip`, or `add_marker` skip calls, and new forbidden inline ignore comments (`# noqa`, `# type: ignore`, `# tach-ignore`).

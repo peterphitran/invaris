@@ -13,13 +13,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Added `LanguageAdapter`, `StaticCheckRunner`, `LanguageRunner`, `MutationBackend`, and `MirrorPreparer` protocols (`src/invaris/languages/`), a static adapter registry (`src/invaris/languages/registry.py`), shared generic Gate 0/1/2 drivers (`src/invaris/languages/gate0_generic.py`, `src/invaris/gate1/generic.py`, `src/invaris/gate2/generic.py`), and a Python reference adapter (`src/invaris/languages/python_adapter.py`).
   - `[project] languages` defaults to `["python"]` for full `v1.x` backward compatibility, and supports explicit polyglot lists (`["python", "typescript", "rust"]`), non-Python repos (without requiring a Python `[tools]` table), `["auto"]` repo detection, optional `[languages.<id>.tools]` overrides, and namespaced per-language check IDs in one unified verdict.
 - **TypeScript and JavaScript verification adapter (`src/invaris/languages/typescript_adapter.py`, `ts_*.py`).**
-  - **Gate 0**: `tsc --noEmit --pretty false`, auto-detected `biome check --colors=off` or `eslint --format json`, changed-line tamper rules (`@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `eslint-disable`, `biome-ignore`, `istanbul`/`c8`/`v8` ignore, `.skip`/`.only`/`xit`/`xdescribe`/`xtest`/`fit`/`fdescribe`), and protected config globs (`tsconfig*.json`, `biome.json*`, `eslint.config.*`, `.eslintrc*`, `vitest.config.*`, `jest.config.*`).
-  - **Gate 1**: Auto-detected `vitest` or `jest` JSON test runner, Istanbul (`coverage-final.json`) and V8 (`coverage-*.json`) diff line coverage enforcement by risk tier, and `git archive` new-test base probe with `node_modules` symlinking.
-  - **Gate 2**: Pure-stdlib TS/JS lexer and risk-ranked mutator (`ts_lexer.py`, `ts_mutator.py`) running in isolated temporary mirrors with `MirrorPreparer` `node_modules` symlinking and mirror copy exclusion (`_MIRROR_IGNORE_NAMES`).
+  - Gate 0 runs `tsc --noEmit --pretty false`, auto-detected `biome check --colors=off` or `eslint --format json`, changed-line tamper rules (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `eslint-disable`, `biome-ignore`, `istanbul`/`c8`/`v8` ignore, `.skip`, `.only`, `xit`, `xdescribe`, `xtest`, `fit`, `fdescribe`), and protected config globs (`tsconfig*.json`, `biome.json*`, `eslint.config.*`, `.eslintrc*`, `vitest.config.*`, `jest.config.*`).
+  - Gate 1 runs auto-detected `vitest` or `jest` JSON tests, enforces Istanbul (`coverage-final.json`) and V8 (`coverage-*.json`) diff line coverage by risk tier, and runs a `git archive` new-test base probe with `node_modules` symlinking.
+  - Gate 2 runs a standard-library TypeScript and JavaScript lexer and risk-ranked mutator (`ts_lexer.py`, `ts_mutator.py`) in isolated temporary mirrors with `MirrorPreparer` `node_modules` symlinking and mirror copy exclusion (`_MIRROR_IGNORE_NAMES`).
 - **Rust verification adapter (`src/invaris/languages/rust_adapter.py`, `rust_*.py`).**
-  - **Gate 0**: `cargo check --message-format=json`, `cargo clippy --all-targets --message-format=json -- -D warnings`, changed-line tamper rules (`#[allow(...)]`, `#[cfg_attr(..., allow(...))]`, `#[ignore]`), and protected config globs (`clippy.toml`, `rust-toolchain*`, `.cargo/config*`).
-  - **Gate 1**: `cargo llvm-cov --json` (and `cargo llvm-cov nextest --json` when `nextest` is configured), LLVM JSON and LCOV diff line coverage enforcement by risk tier, and `git archive` integration-test base probe (`cargo test --no-fail-fast --test <stem>`).
-  - **Gate 2**: Pure-stdlib Rust lexer and syntax-aware mutator (`rust_lexer.py`, `rust_mutator.py`, excluding `#[cfg(test)]`/`#[test]` blocks and attributes) running in isolated temporary mirrors with per-worker `CARGO_TARGET_DIR` isolation and unviable compiler-error handling.
+  - Gate 0 runs `cargo check --message-format=json`, `cargo clippy --all-targets --message-format=json -- -D warnings`, changed-line tamper rules (`#[allow(...)]`, `#[cfg_attr(..., allow(...))]`, `#[ignore]`), and protected config globs (`clippy.toml`, `rust-toolchain*`, `.cargo/config*`).
+  - Gate 1 runs `cargo llvm-cov --json`, or `cargo llvm-cov nextest --json` when `nextest` is configured, enforces LLVM JSON and LCOV diff line coverage by risk tier, and runs a `git archive` integration-test base probe (`cargo test --no-fail-fast --test <stem>`).
+  - Gate 2 runs a standard-library Rust lexer and syntax-aware mutator (`rust_lexer.py`, `rust_mutator.py`, excluding `#[cfg(test)]` and `#[test]` blocks and attributes) in isolated temporary mirrors with per-worker `CARGO_TARGET_DIR` isolation and unviable compiler-error handling.
 - **Core protected-path enforcement for non-Python repos and live Ubuntu toolchain CI smoke jobs.**
   - Enforces `contract.integrity.protected_paths` (including `.invaris/contract.toml`) even when Python is not active in a repository (`check_core_protected_paths`).
   - Added non-skipping live smoke tests (`tests/test_v2_0_toolchain_smoke.py`, gated via `INVARIS_RUN_TOOLCHAIN_SMOKE`) and dedicated Ubuntu CI jobs (`wave3-ts-smoke` on Node 22 with `tsc`/`vitest`/`@vitest/coverage-v8`/`biome` and `wave3-rust-smoke` on stable Rust with `clippy`/`llvm-tools-preview`/`cargo-llvm-cov`).
@@ -56,7 +56,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- **M6 and M5 benchmark harness telemetry (`90af081`).**
+- **M6 and M5 benchmark runner telemetry (`90af081`).**
   - Auto-enables Track A model routing without requiring `--ladder`, validates mirror `HEAD` before evaluation, and records exact integer Gate 2 `killed`/`survived`/`timeout` counts directly from `.invaris/runs/<run_id>/gate2.mutants.json`.
 
 ### Fixed
@@ -80,7 +80,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Always keeps the newest run, the newest `PASS` run, and the newest `PASS` run that ran through Gate 2.
 - **`invaris status [--require-final] [--base REF] [--json]`.** A strictly read-only Stop-hook gate: exits 0 for a clean tree or when an exact-match `PASS` run through Gate 2 exists for the current `candidate_hash`, and exits 2 (fail-closed) otherwise.
 - **Stop-hook wiring in `invaris sync`.** The `claude` target merges a `Stop` hook, the `cursor` target adds `.cursor/hooks.json` plus `.cursor/hooks/invaris-stop.sh`, and the new `opencode` target writes `.opencode/plugins/invaris-stop.js`.
-- **OIDC PyPI publishing, self-dogfooding contract, and Milestone 6 harness plumbing.**
+- **OIDC PyPI publishing, self-dogfooding contract, and Milestone 6 runner plumbing.**
   - Added two-job `.github/workflows/publish.yml` (`build` with zero-dep wheel + MCP smoke test and `publish` using PyPI/TestPyPI OIDC trusted publishing with zero stored credentials).
   - Checked in Invaris's own `.invaris/contract.toml` (protecting `.invaris/contract.toml`, `tach.toml`, `pyproject.toml`, and `.github/workflows/**`) and added `experiments/v1_m6/run_m6.py` for Milestone 6 budget-ladder and advisor evaluations.
 
@@ -128,7 +128,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - Added a `next_step` hint to compact JSON verdicts, the MCP `verify_patch` output schema, and CLI text output. Passing `--phase iterate` runs remind the agent to run `--phase final` when code and tests are ready, and failing Gate 2 runs instruct the agent to update tests for all uncaught (surviving) mutants in one batch before re-running `--phase final`.
 - **`claude-md` (`CLAUDE.md`) sync target in `invaris sync`.**
   - Added `claude-md` to `src/invaris/harness_sync.py` (`ALL_TARGETS`), auto-detected when `CLAUDE.md` exists in the repository root and selectable explicitly via `--targets claude-md`. Updated synced instructions in `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/invaris.mdc` to the 3-step two-phase workflow (`iterate`, `final`, and batched mutant fixing).
-- **Milestone 5.1 ablation and paired two-phase evaluation (`docs/v1/m5-results.md` §10).**
+- **Milestone 5.1 ablation and paired two-phase evaluation (`docs/v1/m5-results.md`, Section 10).**
   - Completed an 11-task `v1.1.1` Treatment-only ablation (`1ce9610`) and a full 11-task paired M5.1 retest (`83b278c`, 22 runs on `anthropic/claude-sonnet-5-5` across `werkzeug`, `starlette`, and `attrs`).
   - Across `v1.1.0` (uncached), `v1.1.1` (with `mutant_cache`), and `v1.2.0` (two-phase + batched output), Gate 2 mutation runs dropped from 27 to 27 to 16 (`-40.7%`, retries down `68.8%` from 16 to 5), time in Gate 2 dropped from 424.1 s to 323.2 s to 177.2 s (`-58.2%`), total `invaris verify` time dropped from 612.7 s to 493.3 s to 341.2 s (`-44.3%`), and total agent session time dropped from 1,165.2 s to 1,066.0 s to 896.8 s (`-23.0%`).
   - In the paired M5.1 retest, Invaris tied the baseline at 11 of 11 hidden acceptance passes (0 existing-suite regressions, 0 weak tests passing without the fix, 0 runs hitting the turn or time limit, 0 of 40 `INCONCLUSIVE` crashes, 0 extra `query`/`repro` lookups, and 7.08x log compression from 133,986 to 18,913 est. tokens).
@@ -191,7 +191,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- **Direct SQLite `.coverage` context extraction (`205×` faster on large suites).** `src/invaris/adapters/pytest_cov.py` runs `coverage json` without `--show-contexts`, reads per-test contexts directly from `.coverage` via stdlib `sqlite3` (cutting export time from 55.4 s to 0.27 s on `attrs`'s 1,404-test suite), and fails closed as `INCONCLUSIVE` on export errors or timeouts.
+- **Direct SQLite `.coverage` context extraction (`205x` faster on large suites).** `src/invaris/adapters/pytest_cov.py` runs `coverage json` without `--show-contexts`, reads per-test contexts directly from `.coverage` via stdlib `sqlite3` (cutting export time from 55.4 s to 0.27 s on `attrs`'s 1,404-test suite), and fails closed as `INCONCLUSIVE` on export errors or timeouts.
 - **Reduced Gate 0 per-run overhead.** Gate 0 adapters reuse the cached `tool_version` from `funnel.py`, and `is_contract_newly_added()` runs once per verification instead of repeating across checks.
 
 ### Fixed
