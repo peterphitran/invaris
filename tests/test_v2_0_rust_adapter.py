@@ -359,7 +359,7 @@ def test_mutator_source_roundtrip_is_single_edit() -> None:
 
 
 def test_mutator_handles_multibyte_text_before_target() -> None:
-    source = 'pub fn f(a: i32) -> bool {\n    let _s = "héllo wörld";\n    a == 1\n}\n'
+    source = 'pub fn f(a: i32) -> bool {\n    let _s = "h\u00e9llo w\u00f6rld";\n    a == 1\n}\n'
     mutants = _mutants(source)
     assert len(mutants) == 1
     assert mutants[0].mutated_source == source.replace("a == 1", "a != 1")
@@ -615,8 +615,7 @@ def test_rust_modules_respect_gate_boundaries() -> None:
 
 def test_tach_check_exact_passes_with_rust_modules() -> None:
     exe = shutil.which("tach", path=str(REPO_ROOT / ".venv" / "bin")) or shutil.which("tach")
-    if not exe:
-        pytest.skip("tach binary not installed in this environment")
+    assert exe is not None, "tach binary must be installed in dev environment"
     proc = subprocess.run(
         [exe, "check", "--exact"], cwd=REPO_ROOT, capture_output=True, text=True, check=False
     )

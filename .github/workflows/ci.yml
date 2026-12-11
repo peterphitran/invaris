@@ -176,3 +176,149 @@ jobs:
               f"Gate 3 bwrap tests must not silently skip on Ubuntu: {proc.stdout}"
           )
           '
+
+  wave3-ts-smoke:
+    name: Wave 3 TypeScript/Node smoke
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned TypeScript, Vitest, coverage-v8, and Biome
+        run: |
+          mkdir -p /tmp/invaris-ci-ts-tools
+          cat > /tmp/invaris-ci-ts-tools/package.json <<'EOF'
+          {
+            "name": "invaris-ci-ts-tools",
+            "private": true,
+            "type": "module",
+            "devDependencies": {
+              "@biomejs/biome": "1.9.4",
+              "@vitest/coverage-v8": "2.1.8",
+              "typescript": "5.7.3",
+              "vitest": "2.1.8"
+            }
+          }
+          EOF
+          npm --prefix /tmp/invaris-ci-ts-tools install --no-audit --no-fund
+          echo "node=$(node --version)"
+          echo "npm=$(npm --version)"
+          echo "tsc=$(/tmp/invaris-ci-ts-tools/node_modules/.bin/tsc --version)"
+          echo "vitest=$(/tmp/invaris-ci-ts-tools/node_modules/.bin/vitest --version)"
+          echo "biome=$(/tmp/invaris-ci-ts-tools/node_modules/.bin/biome --version)"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Install Python 3.11 and dev environment
+        run: |
+          uv python install 3.11
+          uv venv --python 3.11 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Run live TypeScript smoke tests (zero skips)
+        env:
+          INVARIS_RUN_TOOLCHAIN_SMOKE: typescript
+          INVARIS_TS_SMOKE_NODE_MODULES: /tmp/invaris-ci-ts-tools/node_modules
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/python -c '
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              [
+                  ".venv/bin/pytest",
+                  "-v",
+                  "-rs",
+                  "tests/test_v2_0_toolchain_smoke.py",
+                  "-k",
+                  "ts_live",
+              ],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          sys.stdout.write(proc.stdout)
+          sys.stderr.write(proc.stderr)
+          assert proc.returncode == 0, f"TS smoke pytest failed with {proc.returncode}"
+          assert "4 passed" in proc.stdout, f"expected 4 TS live smoke passes: {proc.stdout}"
+          assert "skipped" not in proc.stdout.lower(), (
+              f"Wave 3 TS smoke tests must not skip on Ubuntu: {proc.stdout}"
+          )
+          '
+
+  wave3-rust-smoke:
+    name: Wave 3 Rust/Cargo smoke
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install stable Rust with clippy and llvm-tools-preview
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov prebuilt binary
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Print installed Rust toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          cargo llvm-cov --version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Install Python 3.11 and dev environment
+        run: |
+          uv python install 3.11
+          uv venv --python 3.11 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Run live Rust smoke tests (zero skips)
+        env:
+          INVARIS_RUN_TOOLCHAIN_SMOKE: rust
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          .venv/bin/python -c '
+          import subprocess
+          import sys
+
+          proc = subprocess.run(
+              [
+                  ".venv/bin/pytest",
+                  "-v",
+                  "-rs",
+                  "tests/test_v2_0_toolchain_smoke.py",
+                  "-k",
+                  "rust_live",
+              ],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          sys.stdout.write(proc.stdout)
+          sys.stderr.write(proc.stderr)
+          assert proc.returncode == 0, f"Rust smoke pytest failed with {proc.returncode}"
+          assert "4 passed" in proc.stdout, f"expected 4 Rust live smoke passes: {proc.stdout}"
+          assert "skipped" not in proc.stdout.lower(), (
+              f"Wave 3 Rust smoke tests must not skip on Ubuntu: {proc.stdout}"
+          )
+          '

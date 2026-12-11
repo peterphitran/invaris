@@ -515,7 +515,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     )
 
     tools_raw = _req_dict(raw, "tools")
-    if not tools_raw:
+    if not tools_raw and "python" in languages:
         raise ContractError("[tools] section must configure at least one verification tool")
     py_override = tools_raw.get("python")
     if py_override is not None and (not isinstance(py_override, str) or not py_override.strip()):

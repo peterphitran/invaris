@@ -12,6 +12,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -97,12 +98,12 @@ FAKE_LINES = 10
 FAKE_SOURCE = "".join(f"const v{i} = {i};\n" for i in range(1, FAKE_LINES + 1))
 
 
-def _contract(**overrides: object) -> Contract:
+def _contract(**overrides: Any) -> Contract:
     base = parse_contract(
         '[project]\nname = "demo"\n\n[tools]\ntest = ["pytest"]\n\n'
         '[risk_tiers]\nhigh = ["web/**"]\nmedium = ["src/**"]\n'
     )
-    return replace(base, **overrides)  # type: ignore[arg-type]
+    return replace(base, **overrides)
 
 
 def _change(path: str, content: str | None, base: str | None = None) -> FileChange:
@@ -304,8 +305,7 @@ def _internal_imports(module_file: Path) -> set[str]:
 def test_tach_check_exact_has_zero_cycles_and_cross_gate_leaks() -> None:
     tach_bin = Path(sys.executable).parent / "tach"
     exe = str(tach_bin) if tach_bin.is_file() else shutil.which("tach")
-    if not exe:
-        pytest.skip("tach binary not installed in this environment")
+    assert exe is not None, "tach binary must be installed in dev environment"
     proc = subprocess.run(
         [exe, "check", "--exact"], cwd=REPO_ROOT, capture_output=True, text=True, check=False
     )
@@ -1108,3 +1108,17 @@ def test_non_python_repo_still_blocks_protected_contract_edits(tmp_path: Path) -
     with override_adapters(FakeAdapter()):
         allowed = verify_patch(repo, max_gate=2, allow_protected_edits=True)
     assert allowed["verdict"] == PASS, allowed
+
+
+def test_non_python_contract_allows_omitting_python_tools() -> None:
+    for langs in ('["typescript"]', '["rust"]', '["typescript", "rust"]', '["auto"]'):
+        raw = f'[project]\nname = "poly"\nlanguages = {langs}\n'
+        contract = parse_contract(raw)
+        round_tripped = parse_contract(contract.to_toml())
+        assert round_tripped.project.languages == contract.project.languages
+        assert round_tripped.tools.test is None
+
+    with pytest.raises(ContractError, match=r"\[tools\]"):
+        parse_contract('[project]\nname = "py-only"\n')
+    with pytest.raises(ContractError, match=r"\[tools\]"):
+        parse_contract('[project]\nname = "py-explicit"\nlanguages = ["python", "rust"]\n')

@@ -708,7 +708,8 @@ class TypeScriptMutationBackend:
                 return MutantOutcome(mutant, "error", None, elapsed_ms, "the runner ran no tests")
             return MutantOutcome(mutant, "survived", None, elapsed_ms)
         if results is not None and results.failed > 0:
-            return MutantOutcome(mutant, "killed", results.failing_tests[0], elapsed_ms)
+            killer = results.failing_tests[0] if results.failing_tests else None
+            return MutantOutcome(mutant, "killed", killer, elapsed_ms)
         if results is not None and results.suite_errors > 0:
             return MutantOutcome(
                 mutant, "error", None, elapsed_ms, f"mutant broke the test suite: {_tail(result)}"

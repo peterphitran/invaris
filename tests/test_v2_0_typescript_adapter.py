@@ -12,6 +12,7 @@ import sys
 import tokenize
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -330,14 +331,14 @@ POLY_PY = (
 POLY_PY_EDITED = POLY_PY.replace("x + 1", "1 + x")
 
 
-def contract_with(tools: str = "", **overrides: object) -> Contract:
+def contract_with(tools: str = "", **overrides: Any) -> Contract:
     text = (
         '[project]\nname = "demo"\n\n[tools]\ntest = ["pytest"]\n\n'
         '[risk_tiers]\nhigh = ["web/**"]\nmedium = ["src/**"]\n'
     )
     if tools:
         text += f"\n[languages.typescript.tools]\n{tools}\n"
-    return replace(parse_contract(text), **overrides)  # type: ignore[arg-type]
+    return replace(parse_contract(text), **overrides)
 
 
 def change(path: str, content: str | None, base: str | None = None) -> FileChange:
@@ -1419,8 +1420,8 @@ def test_runner_respects_configured_jest_command(tmp_path: Path) -> None:
     assert any(a.startswith("--coverageDirectory=") for a in argv)
 
 
-def run_funnel(rig: Rig, max_gate: int, **kwargs: object) -> dict:
-    return verify_patch(rig.repo, max_gate=max_gate, no_cache=True, **kwargs)  # type: ignore[arg-type]
+def run_funnel(rig: Rig, max_gate: int, **kwargs: Any) -> dict:
+    return verify_patch(rig.repo, max_gate=max_gate, no_cache=True, **kwargs)
 
 
 def test_verify_patch_gate1_passes_with_high_diff_coverage(tmp_path: Path) -> None:
@@ -1787,3 +1788,50 @@ def test_typescript_modules_use_only_the_standard_library() -> None:
             else:
                 continue
             assert roots <= stdlib | {"invaris"}, (name, roots)
+
+
+def test_run_mutant_text_summary_fallback_handles_empty_failing_tests(tmp_path: Path) -> None:
+    from invaris.languages.protocol import GenericMutant
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "node_modules" / ".bin").mkdir(parents=True)
+    src_file = repo / "src" / "calc.ts"
+    src_file.write_text("export const ok = (x: number) => x > 1;\n", encoding="utf-8")
+    (repo / "tests" / "calc.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+    fake_vitest = repo / "node_modules" / ".bin" / "vitest"
+    fake_vitest.write_text(
+        "#!/bin/sh\necho 'Tests  1 failed | 1 passed (2)'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake_vitest.chmod(0o755)
+    contract = parse_contract('[project]\nname = "ts-fallback"\nlanguages = ["typescript"]\n')
+    mutant = GenericMutant(
+        mutant_id="m_fallback",
+        rel_path="src/calc.ts",
+        line=1,
+        col_offset=35,
+        operator="boundary_gt_to_ge",
+        original=">",
+        mutated=">=",
+        mutated_source="export const ok = (x: number) => x >= 1;\n",
+    )
+    outcome = TypeScriptMutationBackend().run_mutant(repo, mutant, ["tests/calc.test.ts"], contract)
+    assert outcome.status == "killed"
+    assert outcome.killing_test is None
+
+
+def test_copy_repo_to_mirror_skips_unignored_node_modules(tmp_path: Path) -> None:
+    from invaris.gate2.planning import copy_repo_to_mirror
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    pkg_index = repo / "node_modules" / "pkg" / "index.js"
+    pkg_index.write_text("module.exports = 1;\n", encoding="utf-8")
+    mirror = tmp_path / "mirror"
+    copy_repo_to_mirror(repo, mirror)
+    assert (mirror / "src" / "a.ts").is_file()
+    assert not (mirror / "node_modules").exists()

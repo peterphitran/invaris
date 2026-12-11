@@ -73,6 +73,7 @@ _MIRROR_IGNORE_NAMES = frozenset(
         ".eggs",
         "build",
         "dist",
+        "node_modules",
     }
 )
 
