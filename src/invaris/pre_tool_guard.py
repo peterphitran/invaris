@@ -33,13 +33,18 @@ from invaris.contract import (
 from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
 from invaris.paths import strip_dot_slash, to_repo_rel_posix
 
-_MUTATING_BASH_RE = re.compile(
-    r"(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\btruncate\b|\btouch\b|"
-    r"\bchmod\b|\bperl\s+-i|\bpython[3]?\s+-c|\bgit\s+(?:checkout|restore|rm)\b)",
-    re.IGNORECASE,
+_OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
+_GIT_MUTATORS = frozenset({"checkout", "restore", "rm", "mv"})
+_INLINE_WRITE_RE = re.compile(
+    r"(?:\.(?:write(?:_text|_bytes|lines)?|unlink|truncate)\s*\("
+    r"|\bopen\s*\([^,)]+,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+][^'\"]*['\"]"
+    r"|\b(?:os|shutil)\.(?:remove|unlink|rename|replace|copy|move)\s*\("
+    r"|\b(?:writeFile(?:Sync)?|appendFileSync|unlinkSync|rmSync)\s*\("
+    r"|\bFile\.(?:write|delete|unlink)\b|\bunlink\b)"
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_REDIR_OP_RE = re.compile(r"^\d*(?:>>?|<<?|<&|>&|<>|&>>?)")
+_REDIR_OP_RE = re.compile(r"^\d*(?:>>?|>\||<<?|<&|>&|<>|&>>?)")
 _SHORT_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 
 _SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n", "(", ")"})
@@ -220,7 +225,7 @@ def _extract_substitutions(text: str) -> list[str]:
 
 def _split_shell_segments(command: str) -> list[list[str]]:
     """Split a shell command string on unquoted control operators using `shlex`."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
     lexer.whitespace = " \t\r"
     lexer.commenters = "#"
     lexer.wordchars += "$+^%@,{}[]~!=:/.-"
@@ -250,7 +255,7 @@ def _strip_redirections(tokens: Sequence[str]) -> list[str]:
     while i < n:
         tok = tokens[i]
         if _REDIR_OP_RE.match(tok):
-            if re.fullmatch(r"\d*(?:>>?|<<?|<&|>&|<>|&>>?)", tok) and i + 1 < n:
+            if _REDIR_OP_RE.fullmatch(tok) and i + 1 < n:
                 i += 2
             else:
                 i += 1
@@ -677,15 +682,95 @@ def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
     return to_repo_rel_posix(raw_path, repo_root, strip_fallback_slash=True)
 
 
-def _bash_targets_protected(command: str, protected_globs: Sequence[str]) -> str | None:
-    if not _MUTATING_BASH_RE.search(command):
+def _match_protected_token(
+    raw: str, protected_globs: Sequence[str], repo_root: Path | None = None
+) -> str | None:
+    if not raw or raw in ("-", "/dev/null"):
         return None
-    for tok in re.findall(r"""[^\s'"`;&|><()]+""", command):
-        cleaned = strip_dot_slash(tok)
-        if matches_any_glob(cleaned, protected_globs):
-            return cleaned
-        if ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs):
-            return cleaned
+    if raw.startswith("/"):
+        cleaned = to_repo_rel_posix(raw, repo_root) if repo_root else ""
+        if not cleaned or cleaned.startswith("/"):
+            return None
+    else:
+        cleaned = strip_dot_slash(raw)
+    if matches_any_glob(cleaned, protected_globs) or (
+        ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs)
+    ):
+        return cleaned
+    return None
+
+
+def _segment_mutator_hit(
+    argv: Sequence[str], protected_globs: Sequence[str], repo_root: Path | None
+) -> str | None:
+    def _first(tokens: Sequence[str], *, skip_flags: bool = True) -> str | None:
+        for tok in tokens:
+            if not (skip_flags and tok.startswith("-")) and (
+                hit := _match_protected_token(tok, protected_globs, repo_root)
+            ):
+                return hit
+        return None
+
+    head, args = _bin_name(argv[0]), argv[1:]
+    if head in _SIMPLE_MUTATORS:
+        return _first(args)
+    if head == "cp":
+        pos = [tok for tok in args if not tok.startswith("-")]
+        if len(pos) < 2:
+            return None
+        dst = pos[-1]
+        cands = [dst]
+        if dst.endswith("/") or dst == ".":
+            cands.extend(f"{dst.rstrip('/')}/{src.rsplit('/', 1)[-1]}" for src in pos[:-1])
+        return _first(cands, skip_flags=False)
+    if head in ("sed", "perl", "ruby") and any(
+        tok == "--in-place"
+        or tok.startswith("--in-place=")
+        or (tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:])
+        for tok in args
+    ):
+        if hit := _first(args):
+            return hit
+    if head == "git":
+        sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))
+        return _first(argv[sub_idx + 1 :]) if sub in _GIT_MUTATORS else None
+    if _is_python_bin(head) or head in ("node", "ruby", "perl"):
+        for i, tok in enumerate(args):
+            if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
+                if _INLINE_WRITE_RE.search(args[i + 1]):
+                    return _first(
+                        re.findall(r"""[^\s'"`;&|><(),=:+]+""", args[i + 1]), skip_flags=False
+                    )
+                break
+    return None
+
+
+def _bash_targets_protected(
+    command: str,
+    protected_globs: Sequence[str],
+    repo_root: Path | None = None,
+    _depth: int = 0,
+) -> str | None:
+    if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
+        return None
+    for sub in _extract_substitutions(command):
+        if hit := _bash_targets_protected(sub, protected_globs, repo_root, _depth + 1):
+            return hit
+    for segment in _split_shell_segments(command):
+        for i, tok in enumerate(segment):
+            if (
+                tok in _OUTPUT_REDIR_OPS
+                and i + 1 < len(segment)
+                and (hit := _match_protected_token(segment[i + 1], protected_globs, repo_root))
+            ):
+                return hit
+        argv, nested = _unwrap_segment(segment)
+        if nested is not None:
+            hit = _bash_targets_protected(nested, protected_globs, repo_root, _depth + 1)
+        else:
+            hit = _segment_mutator_hit(argv, protected_globs, repo_root) if argv else None
+        if hit is not None:
+            return hit
     return None
 
 
@@ -739,7 +824,7 @@ def evaluate_claude_pre_tool_use(
     elif tool_name == "Bash":
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-        blocked_path = _bash_targets_protected(cmd, protected)
+        blocked_path = _bash_targets_protected(cmd, protected, contract_root)
         if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)

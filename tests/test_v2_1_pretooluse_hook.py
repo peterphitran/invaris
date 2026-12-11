@@ -428,3 +428,69 @@ def test_sync_claude_wires_pretooluse_and_stop_idempotently(tmp_path: Path) -> N
     second = sync_harnesses(repo, targets=["claude"])
     assert second["targets"]["claude"]["status"] == "ok"
     assert json.loads(settings_path.read_text(encoding="utf-8")) == data
+
+
+_M5_ATTRS_03_EVENT_27_CMD = (
+    'grep -rn "hash=" src/ --include=*.py '
+    '| grep -v "attrib(\\|attr.ib(\\|field(\\|Attribute(" ; '
+    'echo ---; grep -n "filterwarnings" -A8 pyproject.toml tox.ini; '
+    "echo ---; ls changelog.d; cat changelog.d/* 2>/dev/null | head -20; "
+    'echo ---; grep -n "^s = \\|^attributes\\|^attrs = \\|^attr = \\|^    s = " '
+    "src/attr/*.py | head; "
+    "echo ---; sed -n 225,245p tests/test_make.py; "
+    "echo ---; cat .invaris/contract.toml | head -60"
+)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _M5_ATTRS_03_EVENT_27_CMD,
+        "grep foo pyproject.toml 2>/dev/null",
+        "cat pyproject.toml 2>&1 | head -20",
+        'grep "x > y" pyproject.toml',
+        "sed -n '1,20p' pyproject.toml",
+        "grep foo pyproject.toml && echo ok > /tmp/out.txt",
+        "git diff pyproject.toml",
+        "cp pyproject.toml /tmp/pyproject.bak",
+    ],
+)
+def test_protected_path_guard_allows_readonly_and_isolated_segments(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-allow", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_path"),
+    [
+        ("echo x > pyproject.toml", "pyproject.toml"),
+        ("cat a >> .invaris/contract.toml", ".invaris/contract.toml"),
+        ("echo x &>.invaris/contract.toml", ".invaris/contract.toml"),
+        ("echo x | tee -a .invaris/contract.toml", ".invaris/contract.toml"),
+        ("sed -i 's/a/b/' pyproject.toml", "pyproject.toml"),
+        ("sed -i '' 's/a/b/' pyproject.toml", "pyproject.toml"),
+        ("rm .invaris/contract.toml", ".invaris/contract.toml"),
+        ("mv pyproject.toml /tmp/x", "pyproject.toml"),
+        ("cp /tmp/x pyproject.toml", "pyproject.toml"),
+        ("git checkout -- pyproject.toml", "pyproject.toml"),
+        ("git restore .invaris/contract.toml", ".invaris/contract.toml"),
+        ("grep foo pyproject.toml && echo bad >> pyproject.toml", "pyproject.toml"),
+        ('bash -c "echo bad > pyproject.toml"', "pyproject.toml"),
+        ("python3 -c \"open('pyproject.toml', 'w').write('x')\"", "pyproject.toml"),
+    ],
+)
+def test_protected_path_guard_blocks_same_segment_mutations(
+    tmp_path: Path, command: str, expected_path: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-block", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash targeting protected path `{expected_path}` "
+        "(declared in .invaris/contract.toml)."
+    )
+    assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
