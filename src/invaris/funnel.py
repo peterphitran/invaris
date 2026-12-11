@@ -20,7 +20,7 @@ from invaris.gate3 import Gate3Result, run_gate3
 from invaris.head_baseline import run_head_static_baseline
 from invaris.import_graph import build_import_graph
 from invaris.languages.detect import narrow_snapshot, resolve_active_languages
-from invaris.languages.gate0_generic import run_generic_gate0
+from invaris.languages.gate0_generic import check_core_protected_paths, run_generic_gate0
 from invaris.languages.ids import LanguageId, language_for_path, namespaced_check_id
 from invaris.languages.protocol import LanguageAdapter
 from invaris.languages.registry import get_adapter
@@ -435,8 +435,16 @@ def verify_patch(
                     g0.outcomes, gate0_verdict, g0.elapsed_s
                 )
             else:
-                g0 = Gate0Result(outcomes=[])
-                gate0_verdict = PASS
+                core_outcome = check_core_protected_paths(
+                    snapshot, contract, allow_protected_edits=allow_protected_edits
+                )
+                if core_outcome is not None:
+                    g0 = Gate0Result(outcomes=[core_outcome])
+                    gate0_verdict, _g0_reason = aggregate_verdict(g0.outcomes)
+                    gates["gate0_core_integrity"] = f"{gate0_verdict} ({core_outcome.reason})"
+                else:
+                    g0 = Gate0Result(outcomes=[])
+                    gate0_verdict = PASS
             stopped_at_gate = 0
             all_outcomes: list[CheckOutcome] = list(g0.outcomes)
             pre_existing_objs: list[Finding] = []
@@ -541,16 +549,19 @@ def verify_patch(
                     raw_bytes_suppressed += g2_result.raw_bytes_suppressed
                     raw_tokens_suppressed += g2_result.raw_tokens_est
 
-            lang_run = _run_other_languages(
-                active_languages,
-                snapshot,
-                contract,
-                run_id,
-                max_gate=effective_max_gate,
-                all_gates=all_gates,
-                allow_protected_edits=allow_protected_edits,
-                env=exec_env,
-            )
+            if run_python or gate0_verdict == PASS or all_gates:
+                lang_run = _run_other_languages(
+                    active_languages,
+                    snapshot,
+                    contract,
+                    run_id,
+                    max_gate=effective_max_gate,
+                    all_gates=all_gates,
+                    allow_protected_edits=allow_protected_edits,
+                    env=exec_env,
+                )
+            else:
+                lang_run = LanguageRun()
             all_outcomes.extend(lang_run.outcomes)
             gates.update(lang_run.gates)
             gaps.extend(lang_run.gaps)

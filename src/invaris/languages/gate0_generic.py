@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from invaris.contract import Contract
+from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
 from invaris.languages.ids import namespaced_check_id
 from invaris.languages.protocol import LanguageAdapter, SuppressionRule
 from invaris.languages.selection import integrity_changes, is_test_path, owned_changes
@@ -127,3 +127,48 @@ def run_generic_gate0(
         )
     )
     return outcomes
+
+
+def check_core_protected_paths(
+    snapshot: Snapshot,
+    contract: Contract,
+    *,
+    allow_protected_edits: bool = False,
+) -> CheckOutcome | None:
+    if allow_protected_edits:
+        return None
+    patterns = contract.integrity.protected_paths
+    if not patterns:
+        return None
+    contract_posix = CONTRACT_REL_PATH.as_posix()
+    findings: list[Finding] = []
+    for change in snapshot.changes:
+        if not matches_any_glob(change.path, patterns):
+            continue
+        if (
+            change.path == contract_posix
+            and change.status in {"A", "?"}
+            and change.base_sha256 is None
+        ):
+            continue
+        findings.append(
+            _tamper(
+                change.path,
+                None,
+                "protected_path_modified",
+                (
+                    f"Protected path `{change.path}` was modified. "
+                    "Pass --allow-protected-edits to permit intentional changes."
+                ),
+            )
+        )
+    if not findings:
+        return None
+    return CheckOutcome(
+        check_id="core_integrity",
+        gate=GATE,
+        status=CHECK_FAIL,
+        elapsed_ms=0,
+        reason=f"{len(findings)} protected path edit(s)",
+        findings=findings,
+    )

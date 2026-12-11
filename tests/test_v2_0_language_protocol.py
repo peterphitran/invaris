@@ -1089,3 +1089,22 @@ def test_funnel_gate0_integrity_failure_halts_language_gate1(tmp_path: Path) -> 
     assert verdict["gates"]["typescript:gate0_static_integrity"].startswith(FAIL)
     assert "typescript:gate1_behavior_coverage" not in verdict["gates"]
     assert verdict["stopped_at_gate"] == 0
+
+
+def test_non_python_repo_still_blocks_protected_contract_edits(tmp_path: Path) -> None:
+    repo = _polyglot_repo(tmp_path, languages='["typescript"]')
+    contract_path = repo / ".invaris" / "contract.toml"
+    contract_path.write_text(
+        contract_path.read_text(encoding="utf-8") + "\n",
+        encoding="utf-8",
+    )
+    (repo / FAKE_PATH).write_text(FAKE_SOURCE, encoding="utf-8")
+    with override_adapters(FakeAdapter()):
+        blocked = verify_patch(repo, max_gate=2)
+    assert blocked["verdict"] == FAIL
+    assert any(f["rule"] == "protected_path_modified" for f in blocked["findings"])
+    assert "typescript:gate1_behavior_coverage" not in blocked["gates"]
+
+    with override_adapters(FakeAdapter()):
+        allowed = verify_patch(repo, max_gate=2, allow_protected_edits=True)
+    assert allowed["verdict"] == PASS, allowed

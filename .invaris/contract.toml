@@ -38,6 +38,6 @@ architecture = ["tach", "check", "--exact"]
 test = ["pytest", "-q"]
 
 [risk_tiers]
-high = ["src/invaris/funnel.py", "src/invaris/verdict.py", "src/invaris/verdict_assembly.py", "src/invaris/integrity.py", "src/invaris/contract.py", "src/invaris/gate0.py", "src/invaris/snapshot.py", "src/invaris/staged_worktree.py", "src/invaris/gate1/**", "src/invaris/gate2/**", "src/invaris/evidence/**", "src/invaris/adapters/**"]
+high = ["src/invaris/funnel.py", "src/invaris/verdict.py", "src/invaris/verdict_assembly.py", "src/invaris/integrity.py", "src/invaris/contract.py", "src/invaris/gate0.py", "src/invaris/snapshot.py", "src/invaris/staged_worktree.py", "src/invaris/layout.py", "src/invaris/final_status.py", "src/invaris/gate1/**", "src/invaris/gate2/**", "src/invaris/gate3/**", "src/invaris/languages/**", "src/invaris/evidence/**", "src/invaris/adapters/**"]
 medium = ["src/invaris/**"]
 low = ["tests/**", "docs/**", "experiments/**"]

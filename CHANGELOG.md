@@ -5,6 +5,16 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Multi-language verification protocol and adapters (`v2.0`).**
+  - Added language-neutral `LanguageAdapter`, `StaticCheckRunner`, `LanguageRunner`, and `MutationBackend` protocols (`src/invaris/languages/`), static registry (`languages/registry.py`), shared generic Gate 0/1/2 drivers (`languages/gate0_generic.py`, `gate1/generic.py`, `gate2/generic.py`), polyglot funnel partitioning, and Python reference parity tests.
+  - Added the TypeScript/JavaScript adapter (`tsc`, `biome`/`eslint`, `@ts-ignore`/`@ts-expect-error`/`eslint-disable`/`.skip`/`.only` tamper rules, `vitest`/`jest` + V8/Istanbul diff coverage + base probe, stdlib TS/JS lexer/mutator with `MirrorPreparer` `node_modules` linking).
+  - Added the Rust adapter (`cargo check`/`clippy` JSON diagnostics, `#[allow]`/`#[ignore]` tamper rules, `cargo test`/`llvm-cov` JSON and LCOV diff coverage + base probe, stdlib Rust lexer/mutator with worker-scoped `CARGO_TARGET_DIR`).
+  - Core `contract.integrity.protected_paths` checks stay enforced even in non-Python repositories.
+
 ## [1.5.1] - 2026-12-06
 
 ### Fixed
