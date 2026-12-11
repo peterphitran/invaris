@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from invaris.adapters.base import CommandResult, run_command
@@ -56,6 +56,7 @@ def run_gate2(
     known_counts_by_file: Mapping[str, int] | None = None,
     pytest_version: str = "",
     line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
+    cached_test_files: Collection[str] | None = None,
     run_cmd: Callable[..., CommandResult] = run_command,
 ) -> Gate2Result:
     """Run diff-scoped AST mutation on eligible changed hunks in an isolated working-tree copy."""
@@ -158,6 +159,7 @@ def run_gate2(
         importers_of,
         uncovered_by_file,
         line_covering_tests=line_covering_tests,
+        cached_test_files=cached_test_files,
     )
     if not plan:
         reason = (

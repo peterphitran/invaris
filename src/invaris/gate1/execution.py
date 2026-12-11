@@ -370,7 +370,11 @@ def execute_pytest_with_coverage(
                     cov_files_norm[to_rel_path(raw_p, root)] = (
                         FileCoverage.from_coverage_json_entry(fdata)
                     )
-            db.update_impact_map(impact_map, snapshot.base_sha)
+            db.update_impact_map(
+                impact_map,
+                snapshot.base_sha,
+                executed_node_ids=reported_nodes,
+            )
             if sqlite_ok:
                 for tfile in ran_by_file:
                     fresh_cov_payload_by_file[tfile] = build_test_file_coverage_payload(

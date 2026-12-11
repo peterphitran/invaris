@@ -530,6 +530,7 @@ def run_gate1(
                 python_exe=python_exe,
                 tool_version=tool_ver,
                 covering_tests_by_line=covering_tests_by_line,
+                cached_test_files=frozenset(cached_cov_by_file),
             )
     except GateInconclusive as exc:
         return inconclusive_gate1(

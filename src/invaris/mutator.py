@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from invaris.adapters.base import run_command
 from invaris.ast_mutator import generate_mutants
@@ -50,6 +50,7 @@ def run_gate2(
     known_counts_by_file: Mapping[str, int] | None = None,
     pytest_version: str = "",
     line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
+    cached_test_files: Collection[str] | None = None,
 ) -> Gate2Result:
     """Execute Gate 2 via `invaris.gate2.runner`, preserving module monkeypatch hooks."""
     return _run_gate2(
@@ -65,5 +66,6 @@ def run_gate2(
         known_counts_by_file=known_counts_by_file,
         pytest_version=pytest_version,
         line_covering_tests=line_covering_tests,
+        cached_test_files=cached_test_files,
         run_cmd=run_command,
     )

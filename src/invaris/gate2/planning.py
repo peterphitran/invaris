@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -483,6 +483,7 @@ def plan_file_mutations(
     uncovered_by_file: Mapping[str, set[int]],
     *,
     line_covering_tests: Mapping[tuple[str, int], Sequence[str]] | None = None,
+    cached_test_files: Collection[str] | None = None,
 ) -> list[FileMutationPlan]:
     fresh_by_file: dict[str, dict[int, set[str]]] = {}
     if line_covering_tests:
@@ -495,6 +496,11 @@ def plan_file_mutations(
             for nid in nodes:
                 if nid and normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set:
                     bucket.add(nid)
+    cached_tfiles = (
+        frozenset(normalize_posix_path(tf) for tf in cached_test_files if tf)
+        if cached_test_files
+        else frozenset()
+    )
 
     plan: list[FileMutationPlan] = []
     for ch, tier, blocking in eligible:
@@ -513,20 +519,35 @@ def plan_file_mutations(
             from_ast_fallback = True
         impacted_set = set(impacted_nodes)
 
+        fresh_for_file = fresh_by_file.get(ch.path, {})
         merged_line_cov: dict[int, set[str]] = {}
-        db_line_cov = db.covering_tests_for_file(ch.path)
-        for ln, nodes in db_line_cov.items():
-            valid = [
-                nid
-                for nid in nodes
-                if normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set
-                and (from_ast_fallback or not impacted_set or nid in impacted_set)
-            ]
-            if valid:
-                merged_line_cov.setdefault(ln, set()).update(valid)
-        for ln, fresh_nodes in fresh_by_file.get(ch.path, {}).items():
-            if fresh_nodes:
-                merged_line_cov.setdefault(ln, set()).update(fresh_nodes)
+        if fresh_for_file:
+            for ln, fresh_nodes in fresh_for_file.items():
+                if fresh_nodes:
+                    merged_line_cov.setdefault(ln, set()).update(fresh_nodes)
+            if cached_tfiles:
+                db_line_cov = db.covering_tests_for_file(ch.path)
+                for ln, nodes in db_line_cov.items():
+                    valid = [
+                        nid
+                        for nid in nodes
+                        if normalize_posix_path(nid.split("::", 1)[0]) in cached_tfiles
+                        and normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set
+                        and (from_ast_fallback or not impacted_set or nid in impacted_set)
+                    ]
+                    if valid:
+                        merged_line_cov.setdefault(ln, set()).update(valid)
+        else:
+            db_line_cov = db.covering_tests_for_file(ch.path)
+            for ln, nodes in db_line_cov.items():
+                valid = [
+                    nid
+                    for nid in nodes
+                    if normalize_posix_path(nid.split("::", 1)[0]) in repo_file_set
+                    and (from_ast_fallback or not impacted_set or nid in impacted_set)
+                ]
+                if valid:
+                    merged_line_cov.setdefault(ln, set()).update(valid)
 
         per_line_tuples = {
             ln: tuple(sorted(nodes)) for ln, nodes in sorted(merged_line_cov.items()) if nodes

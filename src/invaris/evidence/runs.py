@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from invaris.evidence.schema import SQLITE_IN_CHUNK, existing_tables, has_column, utc_now
@@ -245,12 +245,14 @@ class EvidenceRunsMixin:
         self,
         mapping: dict[str, dict[str, list[int]]],
         sha: str,
+        *,
+        executed_node_ids: Iterable[str] | None = None,
     ) -> None:
-        """Replace coverage rows for each executed `test_node_id` in `mapping`."""
-        if not mapping:
+        """Replace coverage rows for every node ID in `mapping` or `executed_node_ids`."""
+        node_ids = sorted(set(mapping.keys()) | {str(n) for n in (executed_node_ids or ()) if n})
+        if not node_ids:
             return
         with self._conn:
-            node_ids = list(mapping.keys())
             for i in range(0, len(node_ids), SQLITE_IN_CHUNK):
                 chunk = node_ids[i : i + SQLITE_IN_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)

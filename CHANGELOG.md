@@ -5,6 +5,17 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-06
+
+### Fixed
+
+- **Exact per-line covering-test resolution and affinity-ranked `sample_tests` in Gate 2.**
+  - Decodes `arc` and `line_bits` tables from Gate 1's `.coverage` SQLite database via stdlib `sqlite3` (`extract_covering_tests_from_sqlite`, `normalize_coverage_context`) and reads persisted `covered_lines_json` from `.invaris/evidence.db` (`test_impact_map`), ignoring empty, cached-sentinel, `|setup`, and `|teardown` contexts and stripping `|run` suffixes.
+  - Replaces Gate 2's alphabetically-first reverse-import-graph `sample_tests` pointer with up to 3 concise covering-test node IDs per surviving mutant, deduplicating parametrized variants of the same test function first so variants do not crowd out other covering tests, and falling back deterministically to module/stem/path affinity ranking when per-line coverage contexts are absent.
+  - Narrows Gate 2 mutant execution and mirror baseline to exact line-covering tests when available while falling back safely to the full impacted test set whenever a line has zero recorded contexts, preferring fresh Gate 1 line mappings over stale shifted `test_impact_map` rows across `--phase iterate` to `--phase final` edits. On the Starlette `formparsers.py` smoke benchmark (`45e51dcf99`), this reduced `affected_tests` from `956` to `12`, pointed `sample_tests` directly to `tests/test_formparsers.py::...`, and cut Gate 2 runtime from `8.17s` to `0.80s` (`10.2x` faster) with `0 ms` incremental Gate 1 overhead.
+- **Monorepo sub-file selector matching when pytest shifts `rootdir`.**
+  - `src/invaris/_plugins/invaris_gate1_plugin.py` now rebases `item.nodeid` against `INVARIS_REPO_ROOT` (`_repo_rel_nodeid`) during `pytest_collection_modifyitems` so sub-file `INVARIS_NODEIDS_FILE` filters still match when pytest resolves `rootdir` to a workspace member's `pyproject.toml`.
+
 ## [1.5.0] - 2026-12-06
 
 ### Added

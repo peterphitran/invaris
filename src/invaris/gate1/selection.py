@@ -61,6 +61,7 @@ class Gate1Result:
     tool_version: str = ""
     base_probe_summary: str = ""
     covering_tests_by_line: dict[tuple[str, int], list[str]] = field(default_factory=dict)
+    cached_test_files: frozenset[str] = frozenset()
 
     @property
     def tests_skipped_by_impact_or_cache(self) -> int:

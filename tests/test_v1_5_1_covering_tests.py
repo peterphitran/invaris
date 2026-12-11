@@ -19,13 +19,14 @@ from invaris.evidence.store import EvidenceDB
 from invaris.funnel import verify_patch
 from invaris.gate2.planning import (
     MAX_SAMPLE_TESTS,
+    plan_file_mutations,
     rank_tests_by_affinity,
     resolve_mutant_tests,
     select_sample_tests,
 )
 from invaris.gate2.reporting import mutant_finding
 from invaris.gate2.runner import run_gate2
-from invaris.snapshot import capture_snapshot
+from invaris.snapshot import FileChange, capture_snapshot
 from invaris.verdict import FAIL, PASS
 
 
@@ -388,3 +389,143 @@ def test_gate2_affinity_fallback_end_to_end_without_coverage_contexts(tmp_path: 
         assert len(finding.sample_tests) <= MAX_SAMPLE_TESTS
         assert finding.sample_tests[0] == "tests/test_formparsers.py"
         assert finding.affected_tests == 2
+
+
+def test_plan_file_mutations_does_not_merge_stale_shifted_db_lines(tmp_path: Path) -> None:
+    repo = _make_multifile_formparser_repo(tmp_path, "stale_line_unit")
+    contract = load_contract(repo)
+    ch = FileChange(
+        path="src/pkg/formparsers.py",
+        status="M",
+        base_sha256="base_sha",
+        working_sha256="work_sha",
+        base_content="def parse_form(name: str, value: str, max_size: int = 10) -> int:\n"
+        "    return len(name) + len(value)\n",
+        working_content=(
+            "# shifted header 1\n"
+            "# shifted header 2\n"
+            "def parse_form(name: str, value: str, max_size: int = 10) -> int:\n"
+            "    total = len(name) + len(value)\n"
+            "    return -1 if total > max_size else total\n"
+        ),
+    )
+    repo_files = {
+        "src/pkg/formparsers.py",
+        "tests/test_formparsers.py",
+        "tests/test_cached.py",
+    }
+    with EvidenceDB(repo) as db:
+        # Stale shifted lines stored in test_impact_map from an earlier --phase iterate run.
+        db.update_impact_map(
+            {
+                "tests/test_formparsers.py::test_old": {"src/pkg/formparsers.py": [2, 5]},
+                "tests/test_cached.py::test_cached_case": {"src/pkg/formparsers.py": [4]},
+            },
+            sha="base123",
+        )
+        # Fresh Gate 1 run executed tests against the shifted file; stale line 2 must NOT merge.
+        plan_fresh_only = plan_file_mutations(
+            [(ch, "high", True)],
+            contract,
+            db,
+            repo_files,
+            importers_of={},
+            uncovered_by_file={},
+            line_covering_tests={
+                ("src/pkg/formparsers.py", 5): ["tests/test_formparsers.py::test_new"],
+            },
+            cached_test_files=frozenset(),
+        )
+        assert len(plan_fresh_only) == 1
+        assert dict(plan_fresh_only[0].line_covering_tests) == {
+            5: ("tests/test_formparsers.py::test_new",),
+        }
+
+        # When a test file was genuinely served from Gate 1 cache (unchanged prod hash),
+        # its DB lines are preserved alongside fresh lines while uncached stale lines stay out.
+        plan_with_cached = plan_file_mutations(
+            [(ch, "high", True)],
+            contract,
+            db,
+            repo_files,
+            importers_of={},
+            uncovered_by_file={},
+            line_covering_tests={
+                ("src/pkg/formparsers.py", 5): ["tests/test_formparsers.py::test_new"],
+            },
+            cached_test_files=frozenset({"tests/test_cached.py"}),
+        )
+        assert len(plan_with_cached) == 1
+        assert dict(plan_with_cached[0].line_covering_tests) == {
+            4: ("tests/test_cached.py::test_cached_case",),
+            5: ("tests/test_formparsers.py::test_new",),
+        }
+
+
+def test_iterate_to_final_shifted_lines_use_fresh_covering_tests(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path, "iterate_final_shift")
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "pkg"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n\n'
+        "[tool.ruff]\nline-length = 100\n\n"
+        '[tool.ruff.lint]\nselect = ["E", "F", "I"]\n\n'
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\npythonpath = ["src"]\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "rules.py").write_text(
+        "def alpha(x: int) -> int:\n"
+        "    return -1 if x > 10 else x\n\n\n"
+        "def beta(y: int) -> int:\n"
+        "    return y + 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_rules.py").write_text(
+        "from pkg.rules import alpha, beta\n\n\n"
+        "def test_alpha_only() -> None:\n"
+        "    assert alpha(1) == 1\n"
+        "    assert alpha(20) == -1\n\n\n"
+        "def test_beta_only() -> None:\n"
+        "    assert beta(2) == 3\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    init_repo(repo, scaffold_tach=False)
+    cpath = repo / ".invaris" / "contract.toml"
+    ctext = cpath.read_text(encoding="utf-8")
+    ctext = ctext.replace("high = []", 'high = ["src/pkg/**"]')
+    ctext = ctext.replace('new_test_base_probe = "advisory"', 'new_test_base_probe = "off"')
+    cpath.write_text(ctext, encoding="utf-8")
+    _git(repo, "add", ".invaris")
+    _git(repo, "commit", "-m", "contract")
+
+    # Phase 1 (--phase iterate): beta's body is at line 6 (covered ONLY by test_beta_only).
+    assert verify_patch(repo, phase="iterate")["verdict"] == PASS
+
+    # Shift alpha down and edit its threshold so alpha's boundary check now lands on line 6
+    # (where beta's body lived during --phase iterate).
+    (repo / "src" / "pkg" / "rules.py").write_text(
+        "# shift line 1\n"
+        "# shift line 2\n"
+        "# shift line 3\n"
+        "# shift line 4\n"
+        "def alpha(x: int) -> int:\n"
+        "    return -1 if x > 11 else x\n\n\n"
+        "def beta(y: int) -> int:\n"
+        "    return y + 1\n",
+        encoding="utf-8",
+    )
+
+    # Phase 2 (--phase final): surviving boundary mutant on line 6 must report ONLY
+    # test_alpha_only (fresh line 6), never stale test_beta_only from pre-shift line 6.
+    final_payload = verify_patch(repo, phase="final")
+    assert final_payload["verdict"] == FAIL
+    mut_findings = [f for f in final_payload["findings"] if f["kind"] == "surviving_mutant"]
+    assert mut_findings
+    line6 = [f for f in mut_findings if f["location"] == "src/pkg/rules.py:6"]
+    assert line6
+    for finding in line6:
+        assert finding["affected_tests"] == 1
+        assert finding["sample_tests"] == ["tests/test_rules.py::test_alpha_only"]
