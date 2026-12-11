@@ -5,6 +5,18 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-11
+
+### Added
+
+- **Fast polyglot `PreToolUse` raw-verify guard (`src/invaris/pre_tool_guard.py`).**
+  - Dispatches `invaris guard --hook claude-pre-tool-use` on a pure-stdlib fast path in `src/invaris/cli.py` (~30 ms median cold start, zero subprocesses, and zero `sqlite3`, `argparse`, `funnel`, or `mutator` imports on the hot path).
+  - Blocks raw verification bypasses scoped to the repository's active `[project] languages`: Python (`pytest`, `ruff`, `mypy`, `pyright`, `flake8`, `coverage run`), TypeScript and JavaScript (`tsc`, `vitest`, `jest`, `eslint`, `biome check`/`lint`/`format`, and `npm`/`pnpm`/`yarn`/`bun test`), and Rust (`cargo test`, `cargo check`, `cargo clippy`, `cargo llvm-cov`, `cargo nextest`).
+  - Parses shell chains (`&&`, `||`, `;`, `|`, newlines), command substitutions (`$(...)`, backticks), subshell wrappers (`bash -c`, `sh -c`), leading environment assignments, path-prefixed binaries (`.venv/bin/pytest`, `./node_modules/.bin/vitest`), and runner wrappers (`python -m`, `uv run`, `poetry run`, `pdm run`, `pipenv run`, `npx`, `pnpx`, `bunx`, `npm exec`), while allowing `invaris`, `--help` and `--version` queries, quoted strings, non-verify commands, and repositories without `.invaris/contract.toml`.
+  - Warns against un-scoped formatting churn outside the diff when blocking raw mutating formatters (`ruff format`, `biome format`) and redirects agents directly to `invaris verify --phase iterate --json` or `invaris verify --phase final --json`.
+  - Adds optional `[hooks.pre_tool_use]` contract configuration (`enabled`, `extra_blocked_commands`, `allowed_commands`) in `src/invaris/contract.py` with zero agent-accessible environment-variable bypasses.
+  - Preserves unified `Edit|Write|MultiEdit|Bash` hook wiring in `invaris sync --targets claude` alongside existing user hooks and the `Stop` hook, backed by 106 unit and subprocess tests in `tests/test_v2_1_pretooluse_hook.py`.
+
 ## [2.0.0] - 2026-12-11
 
 ### Added

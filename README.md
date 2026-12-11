@@ -2,7 +2,7 @@
 
 Invaris verifies Python, TypeScript, JavaScript, and Rust patches locally for coding agents. It runs three ordered gates and stops on the first failure. Raw tool logs stay on disk under `.invaris/runs/`, and the agent receives one compact JSON verdict: `PASS`, `FAIL`, or `INCONCLUSIVE`.
 
-Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies. The repository includes 615 unit and integration tests, 8 live Ubuntu toolchain smoke tests for Node 22 and stable Rust, and 10 Linux `bwrap` sandbox tests.
+Invaris requires Python 3.11 or newer, Git, and zero third-party runtime dependencies. The repository includes 721 unit and integration tests, 8 live Ubuntu toolchain smoke tests for Node 22 and stable Rust, and 10 Linux `bwrap` sandbox tests.
 
 ## Quick start
 

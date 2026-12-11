@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "invaris"
-version = "2.0.0"
+version = "2.1.0"
 description = "Local-first deterministic behavioral verification gateway for Python, TypeScript/JavaScript, and Rust coding agents."
 readme = "README.md"
 license = { text = "MIT" }

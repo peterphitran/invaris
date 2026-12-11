@@ -27,7 +27,7 @@ jobs:
 
       - name: Invaris verify against the PR merge-base
         id: invaris
-        uses: peterphitran/invaris@v2.0.0
+        uses: peterphitran/invaris@v2.1.0
         with:
           base-ref: origin/${{ github.base_ref }}
           phase: final
