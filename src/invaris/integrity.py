@@ -637,13 +637,11 @@ def _is_initial_contract_onboarding(
 ) -> bool:
     if unborn_head and change.status == "A" and change.working_sha256 is not None:
         return True
-    if not contract_newly_added:
+    if change.status not in ("A", "?") or change.working_sha256 is None:
         return False
-    if (
-        change.path not in _ONBOARDING_ALLOWED_PATHS
-        or change.status not in ("A", "?")
-        or change.working_sha256 is None
-    ):
+    if change.path == ".invaris/.gitignore" and change.base_sha256 is None:
+        return _path_exists_at_head(repo_root, change.path) is False
+    if not contract_newly_added or change.path not in _ONBOARDING_ALLOWED_PATHS:
         return False
     return _path_exists_at_head(repo_root, change.path) is False
 

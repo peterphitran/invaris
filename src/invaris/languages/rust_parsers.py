@@ -8,6 +8,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from invaris.languages.lcov import parse_lcov, resolve_reported_path
 from invaris.languages.protocol import CoverageReport
 from invaris.paths import normalize_posix_path
 from invaris.verdict import Attribution, Finding, FindingKind
@@ -48,19 +49,6 @@ class TestSummary:
 class CargoDiagnostics:
     findings: list[Finding] = field(default_factory=list)
     messages_seen: int = 0
-
-
-def resolve_reported_path(raw: str, base_dir: Path, repo_root: Path) -> str | None:
-    if not raw:
-        return None
-    path = Path(raw)
-    if not path.is_absolute():
-        base = base_dir.resolve()
-        path = next((d / raw for d in (base, *base.parents) if (d / raw).exists()), base / raw)
-    try:
-        return path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except (OSError, ValueError):
-        return None
 
 
 def _primary_span(spans: object) -> Mapping[str, object] | None:
@@ -260,46 +248,6 @@ def parse_llvm_cov_json(
                         file_arcs.add((line, 0))
                     if int(branch[5]) > 0:
                         file_arcs.add((line, 1))
-    return CoverageReport(covered, executable, arcs, {})
-
-
-def parse_lcov(payload: str, repo_root: Path, base_dir: Path | None = None) -> CoverageReport:
-    base = base_dir or repo_root
-    covered: dict[str, set[int]] = {}
-    executable: dict[str, set[int]] = {}
-    arcs: dict[str, set[tuple[int, int]]] = {}
-    current: str | None = None
-    seen_record = False
-    for raw in payload.splitlines():
-        line = raw.strip()
-        if line.startswith("SF:"):
-            seen_record = True
-            current = _repo_relative(line[3:], base, repo_root)
-            if current is not None:
-                covered.setdefault(current, set())
-                executable.setdefault(current, set())
-                arcs.setdefault(current, set())
-        elif line == "end_of_record":
-            current = None
-        elif current is None:
-            continue
-        elif line.startswith("DA:"):
-            fields = line[3:].split(",")
-            if len(fields) < 2:
-                raise ValueError(f"malformed LCOV DA record: {line!r}")
-            number, hits = int(fields[0]), int(float(fields[1]))
-            executable[current].add(number)
-            if hits > 0:
-                covered[current].add(number)
-        elif line.startswith("BRDA:"):
-            fields = line[5:].split(",")
-            if len(fields) == 4:
-                number = int(fields[0])
-                taken = fields[3]
-                if taken != "-" and int(taken) > 0:
-                    arcs[current].add((number, int(fields[2])))
-    if not seen_record:
-        raise ValueError("LCOV payload has no SF records")
     return CoverageReport(covered, executable, arcs, {})
 
 

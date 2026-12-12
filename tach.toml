@@ -568,6 +568,10 @@ path = "invaris.languages.ts_diagnostics"
 depends_on = ["invaris.languages.ts_tools", "invaris.paths", "invaris.verdict"]
 
 [[modules]]
+path = "invaris.languages.lcov"
+depends_on = ["invaris.languages.protocol"]
+
+[[modules]]
 path = "invaris.languages.ts_coverage"
 depends_on = [
     "invaris.languages.protocol",
@@ -582,6 +586,7 @@ depends_on = [
     "invaris.adapters.base",
     "invaris.contract",
     "invaris.languages.ids",
+    "invaris.languages.lcov",
     "invaris.languages.protocol",
     "invaris.languages.toolchain",
     "invaris.languages.ts_coverage",
@@ -606,6 +611,7 @@ depends_on = [
 [[modules]]
 path = "invaris.languages.rust_parsers"
 depends_on = [
+    "invaris.languages.lcov",
     "invaris.languages.protocol",
     "invaris.paths",
     "invaris.verdict",

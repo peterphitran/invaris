@@ -7,7 +7,12 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
-from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob
+from invaris.contract import (
+    CONTRACT_REL_PATH,
+    INVARIS_GITIGNORE_REL_PATH,
+    Contract,
+    matches_any_glob,
+)
 from invaris.languages.ids import namespaced_check_id
 from invaris.languages.protocol import LanguageAdapter, SuppressionRule
 from invaris.languages.selection import integrity_changes, is_test_path, owned_changes
@@ -140,13 +145,13 @@ def check_core_protected_paths(
     patterns = contract.integrity.protected_paths
     if not patterns:
         return None
-    contract_posix = CONTRACT_REL_PATH.as_posix()
+    onboarding_paths = {CONTRACT_REL_PATH.as_posix(), INVARIS_GITIGNORE_REL_PATH.as_posix()}
     findings: list[Finding] = []
     for change in snapshot.changes:
         if not matches_any_glob(change.path, patterns):
             continue
         if (
-            change.path == contract_posix
+            change.path in onboarding_paths
             and change.status in {"A", "?"}
             and change.base_sha256 is None
         ):

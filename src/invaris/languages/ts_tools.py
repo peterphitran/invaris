@@ -13,10 +13,12 @@ from typing import Final, Literal
 from invaris.contract import Contract, resolve_repo_tool
 from invaris.snapshot import list_repo_files
 
-RunnerKind = Literal["vitest", "jest"]
+RunnerKind = Literal["vitest", "jest", "bun"]
 LintKind = Literal["biome", "eslint"]
 
 RUNNER_KINDS: Final[tuple[RunnerKind, ...]] = ("vitest", "jest")
+BUN_LOCKFILES: Final = ("bun.lock", "bun.lockb")
+_BUN_X_TOOLS: Final = frozenset({"tsc", "biome", "eslint"})
 LANGUAGE_KEY: Final = "typescript"
 DEFAULT_TYPECHECK: Final = ("tsc", "--noEmit", "--pretty", "false")
 BIOME_CONFIGS: Final = ("biome.json", "biome.jsonc")
@@ -83,6 +85,47 @@ def resolve_node_tool(
     return resolve_repo_tool(name, repo_roots[0] if repo_roots else None, env=env)
 
 
+def _requires_node_runtime(binary_path: str) -> bool:
+    try:
+        with open(binary_path, "rb") as fh:
+            first_line = fh.readline(128)
+    except OSError:
+        return False
+    return first_line.startswith(b"#!") and b"node" in first_line
+
+
+def is_bun_repo(repo_root: Path) -> bool:
+    if any((repo_root / lock).is_file() for lock in BUN_LOCKFILES):
+        return True
+    package = read_package_json(repo_root)
+    pm = package.get("packageManager")
+    if isinstance(pm, str) and pm.lower().startswith("bun"):
+        return True
+    if "@types/bun" in _declared_dependencies(package):
+        return True
+    scripts = package.get("scripts")
+    test_script = scripts.get("test", "") if isinstance(scripts, dict) else ""
+    if isinstance(test_script, str) and test_script.strip().startswith("bun"):
+        return True
+    return False
+
+
+def _has_bun_test_imports(repo_root: Path) -> bool:
+    for rel in list_repo_files(repo_root):
+        if not (
+            rel.endswith((".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.tsx"))
+            or "/__tests__/" in f"/{rel}"
+        ):
+            continue
+        try:
+            text = (repo_root / rel).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "bun:test" in text:
+            return True
+    return False
+
+
 def resolve_argv(
     argv: Sequence[str],
     repo_roots: Sequence[Path],
@@ -95,7 +138,16 @@ def resolve_argv(
         path = Path(head) if os.path.isabs(head) else repo_roots[0] / head
         return [str(path), *argv[1:]] if path.is_file() else None
     resolved = resolve_node_tool(head, repo_roots, env)
-    return None if resolved is None else [resolved, *argv[1:]]
+    if resolved is None:
+        return None
+    primary = repo_roots[0] if repo_roots else None
+    if head in _BUN_X_TOOLS and _requires_node_runtime(resolved):
+        has_node = resolve_repo_tool("node", primary, env=env) is not None
+        if not has_node or (primary is not None and is_bun_repo(primary)):
+            bun = resolve_repo_tool("bun", primary, env=env)
+            if bun is not None:
+                return [bun, "x", head, *argv[1:]]
+    return [resolved, *argv[1:]]
 
 
 def _tool_name(token: str) -> str:
@@ -106,12 +158,14 @@ def _tool_name(token: str) -> str:
 
 
 def runner_kind(argv: Sequence[str]) -> RunnerKind | None:
-    for token in argv:
+    for i, token in enumerate(argv):
         name = _tool_name(token)
         if name == "vitest":
             return "vitest"
         if name == "jest":
             return "jest"
+        if name == "bun" and (len(argv) == 1 or "test" in argv[i + 1 :]):
+            return "bun"
     return None
 
 
@@ -142,23 +196,34 @@ def _declared_dependencies(package: Mapping[str, object]) -> set[str]:
     return names
 
 
-def detect_test_command(repo_roots: Sequence[Path], contract: Contract) -> TestCommand:
+def detect_test_command(
+    repo_roots: Sequence[Path],
+    contract: Contract,
+    env: Mapping[str, str] | None = None,
+) -> TestCommand:
     configured = configured_command(contract, "test")
     if configured is not None:
         return TestCommand(runner_kind(configured), configured, "configured")
-    package = read_package_json(repo_roots[0])
+    primary = repo_roots[0]
+    package = read_package_json(primary)
     declared = _declared_dependencies(package)
     for kind in RUNNER_KINDS:
         if kind in declared:
             return TestCommand(kind, (kind,), "package.json")
     for kind in RUNNER_KINDS:
-        if (repo_roots[0] / NODE_MODULES / ".bin" / kind).is_file():
+        if (primary / NODE_MODULES / ".bin" / kind).is_file():
             return TestCommand(kind, (kind,), "node_modules")
     scripts = package.get("scripts")
     script = scripts.get("test", "") if isinstance(scripts, dict) else ""
     kind_from_script = runner_kind(shlex.split(script)) if isinstance(script, str) else None
+    if kind_from_script == "bun":
+        return TestCommand("bun", ("bun", "test"), "package.json scripts")
     if kind_from_script is not None:
         return TestCommand(kind_from_script, (kind_from_script,), "package.json scripts")
+    if is_bun_repo(primary):
+        return TestCommand("bun", ("bun", "test"), "bun repo")
+    if resolve_repo_tool("bun", primary, env=env) is not None and _has_bun_test_imports(primary):
+        return TestCommand("bun", ("bun", "test"), "bun:test")
     return TestCommand(None, (), "undetected")
 
 
@@ -203,6 +268,14 @@ def build_test_argv(
                 "--coverage.reporter=json",
                 f"--coverage.reportsDirectory={coverage_dir}",
             ]
+        argv += list(targets)
+        return argv
+    if kind == "bun":
+        if "test" not in argv[1:]:
+            argv.append("test")
+        argv += ["--reporter=junit", f"--reporter-outfile={results_file}"]
+        if coverage_dir is not None:
+            argv += ["--coverage", "--coverage-reporter=lcov", f"--coverage-dir={coverage_dir}"]
         argv += list(targets)
         return argv
     argv += ["--ci", "--json", f"--outputFile={results_file}"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import json
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,12 @@ _VITEST_TOTALS_RE: Final = re.compile(r"^\s*Tests\s+(?P<body>.+)$", re.MULTILINE
 _JEST_TOTALS_RE: Final = re.compile(r"^\s*Tests:\s+(?P<body>.+)$", re.MULTILINE)
 _COUNT_RE: Final = re.compile(r"(?P<n>\d+)\s+(?P<label>failed|passed|skipped|todo|total)")
 _PARENTHESISED_TOTAL_RE: Final = re.compile(r"\((?P<n>\d+)\)\s*$")
+_BUN_PASS_RE: Final = re.compile(r"^\s*(?P<n>\d+)\s+pass\s*$", re.MULTILINE)
+_BUN_FAIL_RE: Final = re.compile(r"^\s*(?P<n>\d+)\s+fail\s*$", re.MULTILINE)
+_BUN_ERROR_RE: Final = re.compile(r"^\s*(?P<n>\d+)\s+error\s*$", re.MULTILINE)
+_BUN_FAIL_LINE_RE: Final = re.compile(
+    r"^\(fail\)\s+(?P<name>.+?)(?:\s+\[[^\]]+\])?\s*$", re.MULTILINE
+)
 
 
 class CoverageFormatError(ValueError):
@@ -290,6 +297,41 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
     return TestResults(total, passed, failed, suite_errors, findings, failing_files, failing_tests)
 
 
+def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError as exc:
+        raise CoverageFormatError(f"JUnit test results are not valid XML: {exc}") from exc
+    findings: list[Finding] = []
+    failing_files: list[str] = []
+    failing_tests: list[str] = []
+    total = passed = failed = 0
+    for testcase in root.iter("testcase"):
+        if testcase.find("skipped") is not None:
+            continue
+        total += 1
+        raw_file = testcase.attrib.get("file") or ""
+        rel = to_repo_rel_posix(raw_file, repo_root) if raw_file else ""
+        classname = (testcase.attrib.get("classname") or "").strip()
+        tc_name = (testcase.attrib.get("name") or "test").strip()
+        name = f"{classname} > {tc_name}" if classname and classname != rel else tc_name
+        problem = testcase.find("failure")
+        if problem is None:
+            problem = testcase.find("error")
+        if problem is None:
+            passed += 1
+            continue
+        failed += 1
+        label = f"{rel}::{name}" if rel else name
+        failing_tests.append(label)
+        if rel and rel not in failing_files:
+            failing_files.append(rel)
+        if len(findings) < MAX_FAILURE_FINDINGS:
+            detail = _first_line(problem.attrib.get("message") or problem.text or "")
+            findings.append(_test_failure(rel or "tests", name, detail, "test", "test_failure"))
+    return TestResults(total, passed, failed, 0, findings, failing_files, failing_tests)
+
+
 def parse_test_summary_text(output: str) -> TestResults | None:
     for pattern in (_JEST_TOTALS_RE, _VITEST_TOTALS_RE):
         match = pattern.search(output)
@@ -306,4 +348,24 @@ def parse_test_summary_text(output: str) -> TestResults | None:
             paren = _PARENTHESISED_TOTAL_RE.search(body.strip())
             total = int(paren.group("n")) if paren else passed + failed
         return TestResults(total, passed, failed, 0)
+    pass_m = _BUN_PASS_RE.search(output)
+    fail_m = _BUN_FAIL_RE.search(output)
+    if pass_m is not None or fail_m is not None:
+        passed = int(pass_m.group("n")) if pass_m else 0
+        failed = int(fail_m.group("n")) if fail_m else 0
+        err_m = _BUN_ERROR_RE.search(output)
+        errors = int(err_m.group("n")) if err_m else 0
+        failing_tests = [m.group("name").strip() for m in _BUN_FAIL_LINE_RE.finditer(output)]
+        suite_errors = errors if errors > 0 and not failing_tests else 0
+        test_failures = max(0, failed - suite_errors) if suite_errors else failed
+        findings: list[Finding] = [
+            _test_failure("tests", name, "", "test", "test_failure")
+            for name in failing_tests[:MAX_FAILURE_FINDINGS]
+        ]
+        if suite_errors and not findings:
+            findings.append(
+                _test_failure("tests", "test suite failed to run", "", "suite", "collection_error")
+            )
+        total = passed + test_failures + suite_errors
+        return TestResults(total, passed, test_failures, suite_errors, findings, [], failing_tests)
     return None

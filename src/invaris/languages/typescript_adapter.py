@@ -20,6 +20,7 @@ from invaris.adapters.base import (
 )
 from invaris.contract import Contract, matches_any_glob
 from invaris.languages.ids import EXTENSIONS_BY_LANGUAGE, LanguageId, namespaced_check_id
+from invaris.languages.lcov import parse_lcov
 from invaris.languages.protocol import (
     CoverageReport,
     GenericMutant,
@@ -36,6 +37,7 @@ from invaris.languages.ts_coverage import (
     CoverageFormatError,
     TestResults,
     parse_istanbul_coverage_json,
+    parse_junit_results_xml,
     parse_test_results_json,
     parse_test_summary_text,
     parse_v8_coverage_json,
@@ -70,6 +72,7 @@ ARCHIVE_TIMEOUT_S: Final = 60.0
 AMBIGUOUS_STEMS: Final = frozenset({"index", "main"})
 V8_REPORT_PATTERN: Final = "coverage-*.json"
 ISTANBUL_REPORT: Final = "coverage-final.json"
+LCOV_REPORT: Final = "lcov.info"
 
 EXTENSIONS: Final = EXTENSIONS_BY_LANGUAGE[LANGUAGE]
 TEST_GLOBS: Final = (
@@ -186,6 +189,12 @@ def _read_coverage(coverage_dir: Path, repo_root: Path) -> CoverageReport | None
     istanbul = next(iter(sorted(coverage_dir.rglob(ISTANBUL_REPORT))), None)
     if istanbul is not None:
         return parse_istanbul_coverage_json(istanbul.read_text(encoding="utf-8"), repo_root)
+    lcov = next(iter(sorted(coverage_dir.rglob(LCOV_REPORT))), None)
+    if lcov is not None:
+        try:
+            return parse_lcov(lcov.read_text(encoding="utf-8"), repo_root)
+        except ValueError as exc:
+            raise CoverageFormatError(str(exc)) from exc
     v8_reports = [
         parse_v8_coverage_json(path.read_text(encoding="utf-8"), repo_root)
         for path in sorted(coverage_dir.rglob(V8_REPORT_PATTERN))
@@ -196,7 +205,10 @@ def _read_coverage(coverage_dir: Path, repo_root: Path) -> CoverageReport | None
 def _read_results(results_file: Path, result: CommandResult, repo_root: Path) -> TestResults | None:
     if results_file.is_file():
         try:
-            return parse_test_results_json(results_file.read_text(encoding="utf-8"), repo_root)
+            text = results_file.read_text(encoding="utf-8")
+            if results_file.suffix == ".xml" or text.lstrip().startswith("<"):
+                return parse_junit_results_xml(text, repo_root)
+            return parse_test_results_json(text, repo_root)
         except (OSError, CoverageFormatError):
             pass
     return parse_test_summary_text(result.combined_output)
@@ -434,13 +446,17 @@ def resolve_runner(
     contract: Contract,
     env: Mapping[str, str] | None,
 ) -> ResolvedRunner | str:
-    command = detect_test_command([repo_root], contract)
+    command = detect_test_command([repo_root], contract, env=env)
     if command.kind is None:
-        return "no supported test runner (vitest or jest) is configured"
+        return "no supported test runner (vitest, jest, or bun) is configured"
     argv = resolve_argv(command.argv, roots, env)
     if argv is None:
         return _missing_tool_reason(command.argv[0])
     return ResolvedRunner(command.kind, argv, command.argv[0])
+
+
+def _results_filename(kind: RunnerKind) -> str:
+    return "results.xml" if kind == "bun" else "results.json"
 
 
 @dataclass(frozen=True)
@@ -451,13 +467,13 @@ class TypeScriptLanguageRunner:
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        command = detect_test_command([repo_root], contract)
+        command = detect_test_command([repo_root], contract, env=env)
         if command.kind is None:
             name = command.argv[0] if command.argv else "vitest"
             reason = (
-                f"unsupported test runner `{name}`; configure vitest or jest"
+                f"unsupported test runner `{name}`; configure vitest, jest, or bun"
                 if command.argv
-                else "no vitest or jest runner detected in package.json or node_modules/.bin"
+                else "no vitest or jest (or bun) test runner detected"
             )
             return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
         argv = resolve_argv(command.argv, [repo_root], env)
@@ -497,7 +513,7 @@ class TypeScriptLanguageRunner:
         if isinstance(runner, str):
             return _inconclusive_run(runner)
         with tempfile.TemporaryDirectory(prefix="invaris-ts-gate1-") as scratch:
-            results_file = Path(scratch) / "results.json"
+            results_file = Path(scratch) / _results_filename(runner.kind)
             coverage_dir = Path(scratch) / "coverage"
             result = run_command(
                 build_test_argv(runner.argv, runner.kind, targets, results_file, coverage_dir),
@@ -583,7 +599,7 @@ class TypeScriptLanguageRunner:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(change.working_content, encoding="utf-8")
             link_node_modules(snapshot.git_root, base_root)
-            results_file = Path(scratch) / "results.json"
+            results_file = Path(scratch) / _results_filename(runner.kind)
             result = run_command(
                 build_test_argv(runner.argv, runner.kind, new_tests, results_file, None),
                 cwd=base_root,
@@ -627,7 +643,11 @@ class TypeScriptLanguageRunner:
             file_path=new_tests[0],
             affected_tests=len(new_tests),
             sample_tests=new_tests[:10],
-            minimal_cmd=f"{runner.display} run {new_tests[0]}",
+            minimal_cmd=(
+                f"{runner.display} test {new_tests[0]}"
+                if runner.kind == "bun"
+                else f"{runner.display} run {new_tests[0]}"
+            ),
         )
         return CheckOutcome(
             check_id=check_id,
@@ -687,7 +707,7 @@ class TypeScriptMutationBackend:
             if original.decode("utf-8") != mutant.mutated_source:
                 file_path.write_text(mutant.mutated_source, encoding="utf-8")
             with tempfile.TemporaryDirectory(prefix="invaris-ts-mutant-") as scratch:
-                results_file = Path(scratch) / "results.json"
+                results_file = Path(scratch) / _results_filename(runner.kind)
                 result = run_command(
                     build_test_argv(runner.argv, runner.kind, targets, results_file, None),
                     cwd=repo_root,

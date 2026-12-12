@@ -2,48 +2,27 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from invaris.languages.ids import (
     AUTO_LANGUAGES,
+    LANGUAGE_MARKERS,
     SUPPORTED_LANGUAGES,
     LanguageId,
+    detect_repo_languages,
     language_for_path,
 )
 from invaris.snapshot import FileChange, Snapshot
 
-LANGUAGE_MARKERS: dict[LanguageId, tuple[str, ...]] = {
-    "python": ("pyproject.toml", "setup.py", "setup.cfg"),
-    "typescript": ("tsconfig.json", "package.json"),
-    "rust": ("Cargo.toml",),
-}
-
-_SKIPPED_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "target", "__pycache__"})
-
-
-def _marker_languages(directory: Path) -> set[LanguageId]:
-    found: set[LanguageId] = set()
-    for language, markers in LANGUAGE_MARKERS.items():
-        if any((directory / marker).is_file() for marker in markers):
-            found.add(language)
-    return found
-
-
-def detect_repo_languages(repo_root: Path) -> tuple[LanguageId, ...]:
-    found = _marker_languages(repo_root)
-    try:
-        children = sorted(os.scandir(repo_root), key=lambda entry: entry.name)
-    except OSError:
-        children = []
-    for entry in children:
-        if entry.name in _SKIPPED_DIRS or entry.name.startswith("."):
-            continue
-        if entry.is_dir(follow_symlinks=False):
-            found |= _marker_languages(Path(entry.path))
-    return tuple(lang for lang in SUPPORTED_LANGUAGES if lang in found)
+__all__ = [
+    "LANGUAGE_MARKERS",
+    "detect_repo_languages",
+    "narrow_snapshot",
+    "partition_changes_by_language",
+    "resolve_active_languages",
+]
 
 
 def partition_changes_by_language(

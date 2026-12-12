@@ -302,9 +302,18 @@ def make_rig(
     init_repo(repo, scaffold_tach=False)
     cpath = repo / ".invaris" / "contract.toml"
     text = cpath.read_text(encoding="utf-8")
-    text = text.replace(
-        'ecosystem = "python"\n', f'ecosystem = "python"\nlanguages = {languages}\n'
-    )
+    if "languages = " in text:
+        text = (
+            "\n".join(
+                f"languages = {languages}" if line.startswith("languages = ") else line
+                for line in text.splitlines()
+            )
+            + "\n"
+        )
+    else:
+        text = text.replace(
+            'ecosystem = "python"\n', f'ecosystem = "python"\nlanguages = {languages}\n'
+        )
     text = text.replace("high = []", 'high = ["web/**"]')
     text = text.replace(
         'typecheck = ["pyright", "--outputjson"]',

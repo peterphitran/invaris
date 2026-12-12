@@ -1279,9 +1279,10 @@ def _polyglot_repo(tmp_path: Path) -> Path:
     init_repo(repo, scaffold_tach=False)
     cpath = repo / ".invaris" / "contract.toml"
     text = cpath.read_text(encoding="utf-8")
-    text = text.replace(
-        'ecosystem = "python"\n', 'ecosystem = "python"\nlanguages = ["python", "rust"]\n'
-    )
+    if "languages = " not in text:
+        text = text.replace(
+            'ecosystem = "python"\n', 'ecosystem = "python"\nlanguages = ["python", "rust"]\n'
+        )
     text = text.replace("high = []", 'high = ["crate/src/**"]')
     text = text.replace(
         'typecheck = ["pyright", "--outputjson"]',

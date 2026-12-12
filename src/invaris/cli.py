@@ -30,34 +30,39 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(json.dumps(info, indent=2))
     else:
         print(f"Initialized Invaris contract for `{info['project']}` in {info['repo_root']}")
+        languages = info.get("languages") or ["python"]
+        print(f"  languages: {', '.join(languages)}")
         for path in info["created"]:
             print(f"  created: {path}")
-        print(f"  typecheck: {' '.join(info['typecheck_command'])}")
-        has_tach = (
+        has_python = "python" in languages
+        has_tach = has_python and (
             bool(info.get("tach_configured")) or (Path(info["repo_root"]) / "tach.toml").exists()
         )
-        detected = info["detected_tools"]
-        tc_tool = info["typecheck_command"][0] if info["typecheck_command"] else "pyright"
-        missing_required: list[str] = []
-        if not detected.get("ruff", False):
-            missing_required.append("ruff")
-        if not detected.get(tc_tool, False):
-            if tc_tool == "pyright" and not detected.get("mypy", False):
-                missing_required.append("pyright (or mypy)")
-            else:
-                missing_required.append(tc_tool)
-        if has_tach and not detected.get("tach", False):
-            missing_required.append("tach")
-        if not detected.get("pytest", False):
-            missing_required.append("pytest")
-        if missing_required:
-            print(
-                f"  missing tools (not found in repo venv or PATH): {', '.join(missing_required)}"
-            )
-            print(
-                "  note: install the missing tool(s) (in `.venv` or on PATH) "
-                "before running `invaris verify`."
-            )
+        if has_python:
+            print(f"  typecheck: {' '.join(info['typecheck_command'])}")
+            detected = info["detected_tools"]
+            tc_tool = info["typecheck_command"][0] if info["typecheck_command"] else "pyright"
+            missing_required: list[str] = []
+            if not detected.get("ruff", False):
+                missing_required.append("ruff")
+            if not detected.get(tc_tool, False):
+                if tc_tool == "pyright" and not detected.get("mypy", False):
+                    missing_required.append("pyright (or mypy)")
+                else:
+                    missing_required.append(tc_tool)
+            if has_tach and not detected.get("tach", False):
+                missing_required.append("tach")
+            if not detected.get("pytest", False):
+                missing_required.append("pytest")
+            if missing_required:
+                print(
+                    "  missing tools (not found in repo venv or PATH): "
+                    f"{', '.join(missing_required)}"
+                )
+                print(
+                    "  note: install the missing tool(s) (in `.venv` or on PATH) "
+                    "before running `invaris verify`."
+                )
         if has_tach:
             print(
                 "Commit `.invaris/contract.toml` (and `tach.toml`) before running `invaris verify`."

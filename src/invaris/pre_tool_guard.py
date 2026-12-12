@@ -70,6 +70,10 @@ _RUN_WRAPPERS = frozenset({"poetry", "pdm", "pipenv", "hatch", "rye"})
 _NODE_EXEC_RUNNERS = frozenset({"npx", "pnpx", "bunx"})
 _JS_PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
 _JS_DIRECT_TOOLS = frozenset({"tsc", "vitest", "jest", "eslint", "biome"})
+_JS_BLOCKED_SCRIPTS = frozenset(
+    {"test", "lint", "typecheck", "type-check", "check", "format", "fmt"}
+)
+_JS_FORMAT_SCRIPTS = frozenset({"format", "fmt"})
 _RUFF_NON_VERIFY_SUBCMDS = frozenset(
     {"rule", "linter", "clean", "version", "help", "server", "analyze", "config"}
 )
@@ -602,8 +606,16 @@ def _match_builtin_block(
                 return BlockedCommand(f"{head} test")
             if sub == "run":
                 next_sub, _ = _first_subcommand(argv[sub_idx:])
-                if next_sub == "test":
-                    return BlockedCommand(f"{head} run test")
+                if next_sub in _JS_BLOCKED_SCRIPTS:
+                    return BlockedCommand(
+                        f"{head} run {next_sub}",
+                        is_formatter=next_sub in _JS_FORMAT_SCRIPTS,
+                    )
+            if head in ("yarn", "pnpm", "bun") and sub in _JS_BLOCKED_SCRIPTS:
+                return BlockedCommand(
+                    f"{head} {sub}",
+                    is_formatter=sub in _JS_FORMAT_SCRIPTS,
+                )
 
     if "rust" in active_languages and head == "cargo":
         sub, _ = _first_subcommand(
