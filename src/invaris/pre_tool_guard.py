@@ -16,6 +16,7 @@ Claude Code PreToolUse hook semantics:
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from collections.abc import Sequence
@@ -93,6 +94,9 @@ _AUTO_MARKERS: dict[str, tuple[str, ...]] = {
     ),
     "rust": ("Cargo.toml",),
 }
+_DIR_CHANGE_UNRESOLVABLE = frozenset({"popd", "source", ".", "eval"})
+_CD_UNRESOLVABLE_CHARS = frozenset("$`~*?[{\\")
+_NEW_LIST = (0, False, False, False)
 _MAX_UNWRAP_DEPTH = 12
 _MAX_RECURSION_DEPTH = 6
 
@@ -227,8 +231,7 @@ def _extract_substitutions(text: str) -> list[str]:
     return found
 
 
-def _split_shell_segments(command: str) -> list[list[str]]:
-    """Split a shell command string on unquoted control operators using `shlex`."""
+def _split_shell_items(command: str) -> list[list[str] | str]:
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
     lexer.whitespace = " \t\r"
     lexer.commenters = "#"
@@ -238,18 +241,33 @@ def _split_shell_segments(command: str) -> list[list[str]]:
     except ValueError:
         return []
 
-    segments: list[list[str]] = []
+    items: list[list[str] | str] = []
     current: list[str] = []
     for tok in tokens:
         if tok in _SHELL_SEPARATORS or (tok and set(tok) <= set(";&|()\n")):
             if current:
-                segments.append(current)
+                items.append(current)
                 current = []
+            # shlex glues adjacent operators (e.g. `)&&`); split them back apart.
+            i = 0
+            while i < len(tok):
+                pair = tok[i : i + 2]
+                if pair in ("&&", "||", ";;", "|&"):
+                    items.append(pair[0] if pair in (";;", "|&") else pair)
+                    i += 2
+                else:
+                    items.append(tok[i])
+                    i += 1
             continue
         current.append(tok)
     if current:
-        segments.append(current)
-    return segments
+        items.append(current)
+    return items
+
+
+def _split_shell_segments(command: str) -> list[list[str]]:
+    """Split a shell command string on unquoted control operators using `shlex`."""
+    return [item for item in _split_shell_items(command) if isinstance(item, list)]
 
 
 def _strip_redirections(tokens: Sequence[str]) -> list[str]:
@@ -695,12 +713,16 @@ def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
 
 
 def _match_protected_token(
-    raw: str, protected_globs: Sequence[str], repo_root: Path | None = None
+    raw: str,
+    protected_globs: Sequence[str],
+    repo_root: Path | None = None,
+    cwd: Path | None = None,
 ) -> str | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
-    if raw.startswith("/"):
-        cleaned = to_repo_rel_posix(raw, repo_root) if repo_root else ""
+    if raw.startswith("/") or cwd is not None:
+        target = raw if raw.startswith("/") else os.path.join(cwd or "", raw)
+        cleaned = to_repo_rel_posix(target, repo_root) if repo_root else ""
         if not cleaned or cleaned.startswith("/"):
             return None
     else:
@@ -713,12 +735,15 @@ def _match_protected_token(
 
 
 def _segment_mutator_hit(
-    argv: Sequence[str], protected_globs: Sequence[str], repo_root: Path | None
+    argv: Sequence[str],
+    protected_globs: Sequence[str],
+    repo_root: Path | None,
+    cwd: Path | None = None,
 ) -> str | None:
     def _first(tokens: Sequence[str], *, skip_flags: bool = True) -> str | None:
         for tok in tokens:
             if not (skip_flags and tok.startswith("-")) and (
-                hit := _match_protected_token(tok, protected_globs, repo_root)
+                hit := _match_protected_token(tok, protected_globs, repo_root, cwd)
             ):
                 return hit
         return None
@@ -757,32 +782,118 @@ def _segment_mutator_hit(
     return None
 
 
+def _segment_dir_change(segment: Sequence[str], base: Path | None) -> tuple[bool, Path | None]:
+    # shlex splits `2>file` into `2`, `>`, `file`; drop the fd so it is not read as an operand.
+    argv = _strip_redirections(
+        [
+            tok
+            for i, tok in enumerate(segment)
+            if not (tok.isdigit() and i + 1 < len(segment) and _REDIR_OP_RE.match(segment[i + 1]))
+        ]
+    )
+    conditional = False
+    while argv and (argv[0] in _SHELL_KEYWORDS or argv[0] == "{" or _ENV_ASSIGN_RE.match(argv[0])):
+        conditional = conditional or argv[0] in _SHELL_KEYWORDS - {"builtin", "command"}
+        argv = argv[1:]
+    if not argv or argv[0] not in _DIR_CHANGE_UNRESOLVABLE | {"cd", "pushd"}:
+        return False, None
+    operands = argv[2:] if argv[1:2] == ["--"] else argv[1:]
+    if argv[0] in _DIR_CHANGE_UNRESOLVABLE or conditional or len(operands) != 1:
+        return True, None
+    operand = operands[0]
+    if not operand or operand[0] in "-+" or not _CD_UNRESOLVABLE_CHARS.isdisjoint(operand):
+        return True, None
+    if operand.startswith("/"):
+        return True, Path(os.path.normpath(operand))
+    if base is None:
+        return True, None
+    # `cd` is logical (`..` drops the last path component) and searches CDPATH for bare names.
+    target = Path(os.path.normpath(os.path.join(base, operand)))
+    if operand.split("/", 1)[0] not in (".", "..") and (
+        os.environ.get("CDPATH") or not target.is_dir()
+    ):
+        return True, None
+    return True, target
+
+
 def _bash_targets_protected(
     command: str,
     protected_globs: Sequence[str],
     repo_root: Path | None = None,
     _depth: int = 0,
+    *,
+    cwd: Path | None = None,
+    cd_base: Path | None = None,
 ) -> str | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
     for sub in _extract_substitutions(command):
         if hit := _bash_targets_protected(sub, protected_globs, repo_root, _depth + 1):
             return hit
-    for segment in _split_shell_segments(command):
+
+    list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+    last_changed = False
+    stack: list[
+        tuple[Path | None, Path | None, tuple[Path | None, Path | None], int, bool, bool, bool]
+    ]
+    stack = []
+    prev_op = ";"
+    for item in _split_shell_items(command):
+        if isinstance(item, str):
+            if item == "(":
+                stack.append((cwd, cd_base, list_start, list_pos, list_changed, list_or, uncertain))
+                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+            elif item == ")":
+                if stack:
+                    cwd, cd_base, list_start, list_pos, list_changed, list_or, uncertain = (
+                        stack.pop()
+                    )
+                else:
+                    cwd = cd_base = None
+            elif item == "&":
+                # A backgrounded and-or list runs in a subshell: its `cd` never applies here.
+                cwd, cd_base = list_start
+                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+            elif item in (";", "\n"):
+                if uncertain:
+                    cwd = cd_base = None
+                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+            else:
+                list_pos += 1
+                list_or = list_or or item == "||"
+                if (item == "||" and list_changed) or (item == "|" and last_changed):
+                    cwd = cd_base = None
+            prev_op = item
+            continue
+
+        segment = item
         for i, tok in enumerate(segment):
             if (
                 tok in _OUTPUT_REDIR_OPS
                 and i + 1 < len(segment)
-                and (hit := _match_protected_token(segment[i + 1], protected_globs, repo_root))
+                and (hit := _match_protected_token(segment[i + 1], protected_globs, repo_root, cwd))
             ):
                 return hit
         argv, nested = _unwrap_segment(segment)
         if nested is not None:
-            hit = _bash_targets_protected(nested, protected_globs, repo_root, _depth + 1)
+            hit = _bash_targets_protected(
+                nested, protected_globs, repo_root, _depth + 1, cwd=cwd, cd_base=cd_base
+            )
         else:
-            hit = _segment_mutator_hit(argv, protected_globs, repo_root) if argv else None
+            hit = _segment_mutator_hit(argv, protected_globs, repo_root, cwd) if argv else None
         if hit is not None:
             return hit
+
+        last_changed, new_dir = _segment_dir_change(segment, cd_base)
+        if last_changed:
+            list_changed = True
+            # In `a || cd x && b`, `b` also runs when `a` succeeds and `cd` is skipped.
+            if new_dir is None or prev_op == "|" or list_or:
+                cwd = cd_base = None
+            else:
+                cwd = cd_base = new_dir
+                if list_pos > 0 or not (new_dir.is_dir() and os.access(new_dir, os.X_OK)):
+                    uncertain = True
     return None
 
 
@@ -794,11 +905,13 @@ def evaluate_claude_pre_tool_use(
 ) -> tuple[bool, str, dict]:
     """Return `(allowed, reason, hook_response_json)` for Claude Code `PreToolUse` hooks."""
     start_dir = repo_root
-    if not repo_explicit:
-        payload_cwd = hook_payload.get("cwd")
-        if isinstance(payload_cwd, str) and payload_cwd.strip():
-            candidate = Path(payload_cwd)
-            if candidate.exists():
+    shell_cwd: Path | None = None
+    payload_cwd = hook_payload.get("cwd")
+    if isinstance(payload_cwd, str) and payload_cwd.strip():
+        candidate = Path(payload_cwd)
+        if candidate.exists():
+            shell_cwd = candidate if candidate.is_absolute() else None
+            if not repo_explicit:
                 start_dir = candidate
 
     contract_root = find_contract_root(start_dir)
@@ -836,7 +949,9 @@ def evaluate_claude_pre_tool_use(
     elif tool_name == "Bash":
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-        blocked_path = _bash_targets_protected(cmd, protected, contract_root)
+        blocked_path = _bash_targets_protected(
+            cmd, protected, contract_root, cd_base=shell_cwd or contract_root.resolve()
+        )
         if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
