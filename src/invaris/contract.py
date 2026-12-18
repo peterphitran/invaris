@@ -77,7 +77,7 @@ def matches_any_glob(rel_path: str, patterns: Sequence[str]) -> bool:
 class ProjectConfig:
     name: str
     ecosystem: str = "python"
-    python_version: str = "3.12"
+    python_version: str | None = "3.12"
     languages: tuple[str, ...] = DEFAULT_LANGUAGES
 
 
@@ -217,7 +217,11 @@ class Contract:
             "[project]",
             f"name = {_q(self.project.name)}",
             f"ecosystem = {_q(self.project.ecosystem)}",
-            f"python_version = {_q(self.project.python_version)}",
+            *(
+                [f"python_version = {_q(self.project.python_version)}"]
+                if self.project.python_version is not None
+                else []
+            ),
             *(
                 [f"languages = {_arr(self.project.languages)}"]
                 if self.project.languages != DEFAULT_LANGUAGES
@@ -352,6 +356,9 @@ def _opt_cmd(tbl: dict, key: str) -> tuple[str, ...] | None:
 
 
 _TOOL_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+ECOSYSTEMS = (*SUPPORTED_LANGUAGES, "polyglot")
 
 
 def _parse_languages(proj: dict) -> tuple[str, ...]:
@@ -512,12 +519,16 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     if not isinstance(name, str) or not name.strip():
         raise ContractError("[project].name must be a non-empty string")
     ecosystem = proj.get("ecosystem", "python")
-    if ecosystem != "python":
-        raise ContractError(f"unsupported [project].ecosystem {ecosystem!r}; v1 supports 'python'")
-    pyver = proj.get("python_version", "3.12")
-    if not isinstance(pyver, str) or not pyver.strip():
-        raise ContractError("[project].python_version must be a non-empty string")
+    if ecosystem not in ECOSYSTEMS:
+        supported = ", ".join(repr(x) for x in ECOSYSTEMS)
+        raise ContractError(
+            f"unsupported [project].ecosystem {ecosystem!r}; supported: {supported}"
+        )
     languages = _parse_languages(proj)
+    may_use_python = "python" in languages or AUTO_LANGUAGES in languages
+    pyver = proj.get("python_version", "3.12" if may_use_python else None)
+    if pyver is not None and (not isinstance(pyver, str) or not pyver.strip()):
+        raise ContractError("[project].python_version must be a non-empty string")
 
     bud = _req_dict(raw, "budgets")
     budgets = BudgetsConfig(
@@ -598,7 +609,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         project=ProjectConfig(
             name=name.strip(),
             ecosystem=ecosystem,
-            python_version=pyver.strip(),
+            python_version=pyver.strip() if pyver is not None else None,
             languages=languages,
         ),
         budgets=budgets,
@@ -913,8 +924,8 @@ def init_repo(
     contract = Contract(
         project=ProjectConfig(
             name=name,
-            ecosystem="python",
-            python_version=pyver,
+            ecosystem=languages[0] if len(languages) == 1 else "polyglot",
+            python_version=pyver if has_python else None,
             languages=languages,
         ),
         integrity=IntegrityConfig(

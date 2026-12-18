@@ -24,6 +24,7 @@ from invaris.evidence.store import EvidenceDB
 from invaris.evidence_query import query_evidence
 from invaris.harness_sync import (
     ALL_TARGETS,
+    CLAUDE_STOP_CMD,
     CURSOR_HOOKS_REL,
     CURSOR_RULE_REL,
     CURSOR_STOP_SCRIPT_REL,
@@ -559,7 +560,7 @@ def test_sync_claude_merges_stop_hook_idempotently_and_preserves_user_hooks(
     assert data["hooks"]["Stop"][0] == user_stop
     assert data["hooks"]["PreToolUse"][0] == user_pre
     stop_cmds = [h["command"] for e in data["hooks"]["Stop"] for h in e["hooks"]]
-    assert stop_cmds == ["echo user-stop", STOP_GATE_CMD]
+    assert stop_cmds == ["echo user-stop", CLAUDE_STOP_CMD]
     assert STOP_GATE_CMD == "invaris status --require-final --json"
     assert len(data["hooks"]["PreToolUse"]) == 2
 

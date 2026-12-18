@@ -462,6 +462,31 @@ def _run_claude_guard(repo: Path, *, repo_explicit: bool) -> int:
     return 0
 
 
+def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get("stop_hook_active"):
+        return 0
+    cwd = payload.get("cwd")
+    if not repo_explicit and isinstance(cwd, str) and cwd.strip():
+        repo = Path(cwd)
+    from invaris.final_status import evaluate_final_status
+    from invaris.pre_tool_guard import find_contract_root
+
+    status = evaluate_final_status(find_contract_root(repo) or repo)
+    if status["ok"]:
+        return 0
+    print(" ".join(f"invaris: {status['reason']}. {status['next_step']}".split()), file=sys.stderr)
+    return 2
+
+
+_GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}
+
+
 def _fast_guard(argv: Sequence[str]) -> int | None:
     if not argv or argv[0] != "guard":
         return None
@@ -489,16 +514,14 @@ def _fast_guard(argv: Sequence[str]) -> int | None:
             i += 1
         else:
             return None
-    if hook != "claude-pre-tool-use":
+    run_hook = _GUARD_HOOKS.get(hook)
+    if run_hook is None:
         return None
-    return _run_claude_guard(Path(repo), repo_explicit=repo_explicit)
+    return run_hook(Path(repo), repo_explicit=repo_explicit)
 
 
 def _cmd_guard(args: argparse.Namespace) -> int:
-    if args.hook != "claude-pre-tool-use":
-        print(f"error: unsupported hook {args.hook!r}", file=sys.stderr)
-        return 2
-    return _run_claude_guard(Path(args.repo or "."), repo_explicit=args.repo is not None)
+    return _GUARD_HOOKS[args.hook](Path(args.repo or "."), repo_explicit=args.repo is not None)
 
 
 def _cmd_query(args: argparse.Namespace) -> int:
@@ -717,8 +740,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="emit JSON output")
     p.set_defaults(func=_cmd_gc)
 
-    p = sub.add_parser("guard", help="run an agent PreToolUse protection hook reading stdin JSON")
-    p.add_argument("--hook", required=True, choices=["claude-pre-tool-use"])
+    p = sub.add_parser(
+        "guard", help="run an agent hook (PreToolUse protection or loop-safe Stop gate) from stdin"
+    )
+    p.add_argument("--hook", required=True, choices=list(_GUARD_HOOKS))
     p.add_argument("--repo", default=None, help="repository root (default: payload cwd or .)")
     p.set_defaults(func=_cmd_guard)
 

@@ -569,11 +569,9 @@ def test_repeat_run_and_unrelated_docs_edit_reuse_gate1_cache(
     assert p2["telemetry"]["tests_skipped_by_impact_or_cache"] == 4
     assert p2["telemetry"]["cache_hits"] >= 7  # 5 Gate 0 + 2 Gate 1 test files
 
-    # Run 3: edit ONLY docs/README.md -> Python Gate 1 cache STILL reused (0 tests re-executed)!
+    # Run 3: edit ONLY docs/README.md -> PASS at Gate 0 without running any tool or test.
     (repo / "docs" / "README.md").write_text("# pkg\n\nUpdated docs.\n", encoding="utf-8")
     rc3, p3 = _run_cli_json(["verify", "--repo", str(repo), "--max-gate", "1", "--json"], capsys)
     assert rc3 == 0 and p3["verdict"] == PASS
-    assert "ran: 0/4 tests, cached: 4" in p3["gates"]["gate1_behavior_coverage"]
-    assert p3["telemetry"]["tests_skipped_by_impact_or_cache"] == 4
-    assert p3["telemetry"]["cache_hits"] >= 6  # 4 static Gate 0 + 2 Gate 1 test files
+    assert p3["gates"] == {"gate0_core_integrity": "PASS (no verifiable code changes)"}
     assert os.path.isfile(repo / ".invaris" / "runs" / p3["run_id"] / "verdict.json")

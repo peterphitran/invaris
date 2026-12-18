@@ -103,3 +103,38 @@ def is_dot_artifact_path(
         if clean and (norm == clean or norm.startswith(f"{clean}/")):
             return True
     return False
+
+
+_PURE_DOC_SUFFIXES = frozenset({".md", ".rst", ".adoc"})
+_PURE_DOC_NAMES = frozenset(
+    {
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "COPYING",
+        "NOTICE",
+        "CHANGELOG",
+        "CHANGELOG.md",
+        "README",
+        "README.md",
+        "README.rst",
+        "README.txt",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+        "AGENTS.md",
+        "CLAUDE.md",
+    }
+)
+
+
+def is_pure_doc_or_meta_file(rel_path: str) -> bool:
+    norm = strip_dot_slash(rel_path)
+    if is_dot_artifact_path(norm):
+        return True
+    p = Path(norm)
+    if p.suffix.lower() in _PURE_DOC_SUFFIXES:
+        return True
+    if p.name in _PURE_DOC_NAMES:
+        return True
+    return norm.startswith("docs/") and p.suffix.lower() == ".txt"
