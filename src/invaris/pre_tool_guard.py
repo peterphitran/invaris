@@ -94,6 +94,12 @@ _AUTO_MARKERS: dict[str, tuple[str, ...]] = {
     ),
     "rust": ("Cargo.toml",),
 }
+# Commands that may run a heredoc body as code; their bodies are scanned like the command line.
+_HEREDOC_RUNNERS = (
+    _SHELL_BINARIES | _PYTHON_BINARIES | {"node", "deno", "bun", "ruby", "perl", "php"}
+) | {"eval", "xargs", "/dev/stdin"}
+_HEREDOC_WORD_SPLIT_RE = re.compile(r"[\s;&|()<>`$\"']+")
+_HEREDOC_WORD_END = frozenset(" \t\n;&|()<>")
 _DIR_CHANGE_UNRESOLVABLE = frozenset({"popd", "source", ".", "eval"})
 _CD_UNRESOLVABLE_CHARS = frozenset("$`~*?[{\\")
 # Fresh and-or list state: (position, changed dir, saw `||`, dir uncertain past `;`).
@@ -165,8 +171,11 @@ def _is_python_bin(name: str) -> bool:
     return bool(re.fullmatch(r"python3(?:\.\d+)?", name))
 
 
-def _extract_substitutions(text: str) -> list[str]:
-    """Extract inner command strings from unquoted/double-quoted `$(...)` and backticks."""
+def _extract_substitutions(text: str, *, literal_quotes: bool = False) -> list[str]:
+    """Extract inner command strings from unquoted/double-quoted `$(...)` and backticks.
+
+    `literal_quotes` reads `text` as an unquoted heredoc body, where quotes are plain text.
+    """
     found: list[str] = []
     in_single = False
     in_double = False
@@ -176,6 +185,9 @@ def _extract_substitutions(text: str) -> list[str]:
         ch = text[i]
         if ch == "\\" and not in_single and i + 1 < n:
             i += 2
+            continue
+        if literal_quotes and ch in "'\"":
+            i += 1
             continue
         if ch == "'" and not in_double:
             in_single = not in_single
@@ -230,6 +242,129 @@ def _extract_substitutions(text: str) -> list[str]:
                 continue
         i += 1
     return found
+
+
+def _read_heredoc_word(command: str, i: int) -> tuple[str, bool, int] | None:
+    """Read the delimiter word at `i`; return `(delimiter, quoted, end)`."""
+    n = len(command)
+    while i < n and command[i] in " \t":
+        i += 1
+    word: list[str] = []
+    quoted = False
+    while i < n and command[i] not in _HEREDOC_WORD_END:
+        ch = command[i]
+        if ch in "'\"":
+            close = command.find(ch, i + 1)
+            if close == -1:
+                return None
+            word.append(command[i + 1 : close])
+            quoted, i = True, close + 1
+        elif ch == "\\" and i + 1 < n:
+            word.append(command[i + 1])
+            quoted, i = True, i + 2
+        else:
+            word.append(ch)
+            i += 1
+    return ("".join(word), quoted, i) if word else None
+
+
+def _cut_heredoc_bodies(command: str) -> tuple[str, list[str]] | None:
+    """Return `command` without heredoc bodies, plus the bodies whose `$(...)` still run.
+
+    Returns None for shell syntax this scanner does not model, so callers scan it all.
+    """
+    out: list[str] = []
+    live_bodies: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []  # (delimiter, strip_tabs, quoted)
+    stack: list[str] = []  # '"' for a double quote, ")" for `(` or `$(`
+    start = i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if stack and stack[-1] == '"':
+            if ch == "`" or command.startswith("$((", i):
+                return None
+            if ch == '"':
+                stack.pop()
+            elif command.startswith("$(", i):
+                stack.append(")")
+                i += 1
+            i += 1
+            continue
+        if ch == "'" or command.startswith("$'", i):
+            j = i + 1 if ch == "'" else i + 2
+            while j < n and command[j] != "'":
+                j += 2 if ch == "$" and command[j] == "\\" else 1
+            if j >= n:
+                return None
+            i = j + 1
+            continue
+        if ch == "`" or command.startswith(("((", "$(("), i):
+            return None
+        if ch == '"' or ch == "(":
+            stack.append('"' if ch == '"' else ")")
+        elif ch == ")" and stack:
+            stack.pop()
+        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            newline = command.find("\n", i)
+            i = n if newline == -1 else newline
+            continue
+        elif command.startswith("<<<", i):
+            i += 3
+            continue
+        elif command.startswith("<<", i):
+            strip_tabs = command.startswith("<<-", i)
+            word = _read_heredoc_word(command, i + 3 if strip_tabs else i + 2)
+            if word is None:
+                return None
+            delimiter, quoted, i = word
+            pending.append((delimiter, strip_tabs, quoted))
+            continue
+        elif ch == "\n" and pending:
+            out.append(command[start : i + 1])
+            pos = i + 1
+            for delimiter, strip_tabs, quoted in pending:
+                body_start = pos
+                while True:
+                    if pos >= n:
+                        return None
+                    end = command.find("\n", pos)
+                    end = n if end == -1 else end
+                    line = command[pos:end]
+                    pos = end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                        break
+                if not quoted:
+                    live_bodies.append(command[body_start:pos])
+            pending.clear()
+            start = i = pos
+            continue
+        i += 1
+    out.append(command[start:])
+    return "".join(out), live_bodies
+
+
+def _without_heredoc_bodies(command: str) -> tuple[str, list[str]]:
+    """Return `(command, substitutions)` with heredoc bodies cut out as data.
+
+    A body is kept as command text, the fail-closed default, when the scanner cannot
+    model the command or something in it may run the body (a shell, `eval`, `xargs`).
+    """
+    cut = _cut_heredoc_bodies(command) if "<<" in command else None
+    if cut is None or cut[0] == command or re.search(r"\besac\b", command):
+        return command, _extract_substitutions(command)
+    text, live_bodies = cut
+    for word in _HEREDOC_WORD_SPLIT_RE.split(text):
+        name = _bin_name(word)
+        if word in _HEREDOC_RUNNERS or name in _HEREDOC_RUNNERS or _is_python_bin(name):
+            return command, _extract_substitutions(command)
+    subs = _extract_substitutions(text)
+    for body in live_bodies:
+        subs.extend(_extract_substitutions(body, literal_quotes=True))
+    return text, subs
 
 
 def _split_shell_items(command: str) -> list[list[str] | str]:
@@ -663,7 +798,8 @@ def find_blocked_command(
     if not command.strip() or _depth >= _MAX_RECURSION_DEPTH:
         return None
 
-    for sub_script in _extract_substitutions(command):
+    command, substitutions = _without_heredoc_bodies(command)
+    for sub_script in substitutions:
         hit = find_blocked_command(sub_script, active_languages, hook_config, _depth=_depth + 1)
         if hit is not None:
             return hit
@@ -836,7 +972,8 @@ def _bash_targets_protected(
     """
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
-    for sub in _extract_substitutions(command):
+    command, substitutions = _without_heredoc_bodies(command)
+    for sub in substitutions:
         if hit := _bash_targets_protected(sub, protected_globs, repo_root, _depth + 1):
             return hit
 
