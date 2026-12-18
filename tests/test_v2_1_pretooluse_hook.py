@@ -513,3 +513,86 @@ def test_protected_path_guard_blocks_same_segment_mutations(
         "(declared in .invaris/contract.toml)."
     )
     assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def _make_cd_layout(tmp_path: Path) -> tuple[Path, Path]:
+    repo = _make_repo(tmp_path, "py-cd", PY_CONTRACT)
+    (repo / "sub").mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return repo, scratch
+
+
+def _eval_bash_from_cwd(repo: Path, command: str) -> tuple[bool, str, dict]:
+    payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
+    return evaluate_claude_pre_tool_use(payload, Path("."), repo_explicit=False)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {scratch} && echo '{{}}' > pyproject.toml",
+        "cd {scratch}; echo x > pyproject.toml",
+        "cd {scratch}\necho x >> pyproject.toml",
+        "cd {scratch} && sed -i 's/a/b/' pyproject.toml && rm .invaris/contract.toml",
+        "cd ../scratch && echo x > pyproject.toml",
+        "cd sub && echo x > pyproject.toml",
+        "cd {scratch} && cd sub2 2>/dev/null && echo x > pyproject.toml",
+        "cd {missing} && echo x > pyproject.toml",
+        "cd {scratch} && bash -c 'echo x > pyproject.toml'",
+        "cd {scratch} && cat a | tee pyproject.toml",
+    ],
+)
+def test_protected_path_guard_resolves_relative_writes_after_cd(
+    tmp_path: Path, command: str
+) -> None:
+    repo, scratch = _make_cd_layout(tmp_path)
+    (scratch / "sub2").mkdir()
+    cmd = command.format(scratch=scratch, missing=tmp_path / "missing")
+    for evaluate in (_eval_bash, _eval_bash_from_cwd):
+        allowed, reason, response = evaluate(repo, cmd)
+        assert allowed is True, f"unexpectedly blocked {cmd!r}: {reason}"
+        assert response == {}
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_path"),
+    [
+        ('cd "$SCRATCH" && echo x > pyproject.toml', "pyproject.toml"),
+        ("cd $(mktemp -d) && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd ~/scratch && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd - && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && cd {repo} && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && pushd {repo} && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && cd ../py-cd && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && echo x > {repo}/pyproject.toml", "pyproject.toml"),
+        ("cd {repo}/sub && echo x > ../pyproject.toml", "pyproject.toml"),
+        ("cd sub && rm ../.invaris/contract.toml", ".invaris/contract.toml"),
+        ("(cd {scratch}) && echo x > pyproject.toml", "pyproject.toml"),
+        ("(cd {scratch} && true); echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} & echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} || echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} | cat; echo x > pyproject.toml", "pyproject.toml"),
+        ("false && cd {scratch}; echo x > pyproject.toml", "pyproject.toml"),
+        ("true || cd {scratch} && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {missing}; echo x > pyproject.toml", "pyproject.toml"),
+        ("if cd {scratch}; then true; fi; echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && source env.sh && echo x > pyproject.toml", "pyproject.toml"),
+        ("cd {scratch} && eval 'cd {repo}' && echo x > pyproject.toml", "pyproject.toml"),
+        ("echo $(cd {scratch}) > pyproject.toml", "pyproject.toml"),
+    ],
+)
+def test_protected_path_guard_fails_closed_for_unresolved_or_inside_cd(
+    tmp_path: Path, command: str, expected_path: str
+) -> None:
+    repo, scratch = _make_cd_layout(tmp_path)
+    cmd = command.format(scratch=scratch, repo=repo, missing=tmp_path / "missing")
+    for evaluate in (_eval_bash, _eval_bash_from_cwd):
+        allowed, reason, response = evaluate(repo, cmd)
+        assert allowed is False, f"expected block for {cmd!r}"
+        assert reason == (
+            f"Invaris guard: blocked Bash targeting protected path `{expected_path}` "
+            "(declared in .invaris/contract.toml)."
+        )
+        assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
