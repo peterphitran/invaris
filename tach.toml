@@ -157,9 +157,11 @@ depends_on = [
 [[modules]]
 path = "invaris.final_status"
 depends_on = [
+    "invaris.contract",
     "invaris.evidence.runs",
     "invaris.evidence.schema",
     "invaris.evidence.store",
+    "invaris.languages.gate0_generic",
     "invaris.snapshot",
     "invaris.verdict",
 ]
@@ -272,10 +274,14 @@ depends_on = []
 path = "invaris.languages.gate0_generic"
 depends_on = [
     "invaris.contract",
+    "invaris.integrity",
+    "invaris.languages.detect",
     "invaris.languages.ids",
     "invaris.languages.protocol",
+    "invaris.languages.registry",
     "invaris.languages.selection",
     "invaris.languages.toolchain",
+    "invaris.paths",
     "invaris.snapshot",
     "invaris.verdict",
 ]

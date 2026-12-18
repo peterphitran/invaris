@@ -20,7 +20,11 @@ from invaris.gate3 import Gate3Result, run_gate3
 from invaris.head_baseline import run_head_static_baseline
 from invaris.import_graph import build_import_graph
 from invaris.languages.detect import narrow_snapshot, resolve_active_languages
-from invaris.languages.gate0_generic import check_core_protected_paths, run_generic_gate0
+from invaris.languages.gate0_generic import (
+    check_core_protected_paths,
+    non_code_gate0,
+    run_generic_gate0,
+)
 from invaris.languages.ids import LanguageId, language_for_path, namespaced_check_id
 from invaris.languages.protocol import LanguageAdapter
 from invaris.languages.registry import get_adapter
@@ -415,6 +419,8 @@ def verify_patch(
             contract.project.languages, exec_root, snapshot.changes
         )
         py_snapshot, run_python = _python_scope(snapshot, active_languages)
+        non_code = non_code_gate0(snapshot, contract, allow_protected_edits=allow_protected_edits)
+        run_python = run_python and non_code is None
         with db:
             gates: dict[str, str] = {}
             if run_python:
@@ -435,7 +441,7 @@ def verify_patch(
                     g0.outcomes, gate0_verdict, g0.elapsed_s
                 )
             else:
-                core_outcome = check_core_protected_paths(
+                core_outcome = non_code or check_core_protected_paths(
                     snapshot, contract, allow_protected_edits=allow_protected_edits
                 )
                 if core_outcome is not None:

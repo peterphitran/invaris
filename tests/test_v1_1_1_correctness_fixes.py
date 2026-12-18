@@ -241,11 +241,10 @@ def test_finding2_non_python_only_patch_invalidates_cache_and_runs_tests(
     p_warm = verify_patch(repo, max_gate=1)
     assert p_warm["verdict"] == PASS
 
-    # Pure doc edit preserves cache hits.
     (repo / "README.md").write_text("# Demo updated\n", encoding="utf-8")
     p_doc = verify_patch(repo, max_gate=1)
     assert p_doc["verdict"] == PASS
-    assert "ran: 0/1 tests, cached: 1" in p_doc["gates"]["gate1_behavior_coverage"]
+    assert p_doc["gates"] == {"gate0_core_integrity": "PASS (no verifiable code changes)"}
 
     # Non-Python runtime data edit MUST bypass empty-py shortcut, invalidate cache, and FAIL.
     (repo / "pkg" / "data.json").write_text('{"rate": 3}\n', encoding="utf-8")

@@ -4,7 +4,7 @@ Compiles `.invaris/contract.toml` into:
   - `git`:       executable `.git/hooks/pre-commit` (`# managed-by: invaris`)
   - `agents-md`: idempotent <=8-line fenced block in `AGENTS.md`
   - `claude-md`: idempotent <=8-line fenced block in `CLAUDE.md`
-  - `claude`:    idempotent `PreToolUse` guard and `Stop` gate entries merged into
+  - `claude`:    idempotent `PreToolUse` guard and loop-safe `Stop` guard entries merged into
                  `.claude/settings.json`
   - `cursor`:    `.cursor/rules/invaris.mdc`, `.cursor/hooks/invaris-stop.sh`
                  (`# managed-by: invaris`), and a `stop` entry merged into `.cursor/hooks.json`
@@ -32,6 +32,7 @@ AGENTS_START = "<!-- invaris:start -->"
 AGENTS_END = "<!-- invaris:end -->"
 OPENCODE_MARKER = "// managed-by: invaris"
 CLAUDE_GUARD_CMD = "invaris guard --hook claude-pre-tool-use"
+CLAUDE_STOP_CMD = "invaris guard --hook claude-stop"
 STOP_GATE_CMD = "invaris status --require-final --json"
 CURSOR_STOP_SCRIPT_REL = ".cursor/hooks/invaris-stop.sh"
 CURSOR_STOP_CMD = f"sh {CURSOR_STOP_SCRIPT_REL}"
@@ -49,6 +50,7 @@ __all__ = [
     "AGENTS_END",
     "AGENTS_START",
     "CLAUDE_GUARD_CMD",
+    "CLAUDE_STOP_CMD",
     "CURSOR_HOOKS_REL",
     "CURSOR_RULE_REL",
     "CURSOR_STOP_CMD",
@@ -226,8 +228,8 @@ def merge_claude_settings(existing_text: str | None) -> str:
     _upsert_hook_entry(
         hooks,
         "Stop",
-        {"hooks": [{"type": "command", "command": STOP_GATE_CMD, "_managed_by": "invaris"}]},
-        lambda e: _is_invaris_hook_entry(e, (STOP_GATE_CMD,)),
+        {"hooks": [{"type": "command", "command": CLAUDE_STOP_CMD, "_managed_by": "invaris"}]},
+        lambda e: _is_invaris_hook_entry(e, (CLAUDE_STOP_CMD, STOP_GATE_CMD)),
         label,
     )
     data["hooks"] = hooks

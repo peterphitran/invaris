@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from invaris.contract import ContractError, load_contract
 from invaris.evidence.runs import FINAL_GATE
 from invaris.evidence.schema import DB_REL_PATH, EvidenceDBError
 from invaris.evidence.store import EvidenceDB
-from invaris.snapshot import SnapshotError, capture_snapshot
-from invaris.verdict import PASS
+from invaris.languages.gate0_generic import NO_VERIFIABLE_CHANGES, non_code_gate0
+from invaris.snapshot import Snapshot, SnapshotError, capture_snapshot
+from invaris.verdict import CHECK_PASS, PASS
 
 FINAL_NEXT_STEP = "Run invaris verify --phase final --json before finishing."
 
@@ -53,6 +55,15 @@ def _unverified_reason(attempt: dict | None) -> str:
     )
 
 
+def _non_code_passes(root: Path, snapshot: Snapshot) -> bool:
+    try:
+        contract = load_contract(root)
+    except ContractError:
+        return False
+    outcome = non_code_gate0(snapshot, contract)
+    return outcome is not None and outcome.status == CHECK_PASS
+
+
 def evaluate_final_status(repo_root: Path, *, base_ref: str = "HEAD") -> dict:
     """Return the Stop-hook verdict for `repo_root` without writing anywhere on disk."""
     root = repo_root.resolve()
@@ -87,6 +98,14 @@ def evaluate_final_status(repo_root: Path, *, base_ref: str = "HEAD") -> dict:
             STATUS_CLEAN,
             base_ref,
             f"no working-tree changes versus {base_ref}; nothing to verify",
+            latest_run=latest,
+            **common,
+        )
+    if matched is None and _non_code_passes(root, snapshot):
+        return _payload(
+            STATUS_VERIFIED,
+            base_ref,
+            f"{NO_VERIFIABLE_CHANGES} and no protected-path edits; nothing to verify",
             latest_run=latest,
             **common,
         )

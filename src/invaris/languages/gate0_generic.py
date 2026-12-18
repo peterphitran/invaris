@@ -13,14 +13,19 @@ from invaris.contract import (
     Contract,
     matches_any_glob,
 )
-from invaris.languages.ids import namespaced_check_id
+from invaris.integrity import check_integrity
+from invaris.languages.detect import resolve_active_languages
+from invaris.languages.ids import LanguageId, language_for_path, namespaced_check_id
 from invaris.languages.protocol import LanguageAdapter, SuppressionRule
+from invaris.languages.registry import get_adapter
 from invaris.languages.selection import integrity_changes, is_test_path, owned_changes
 from invaris.languages.toolchain import fail_closed_outcome
+from invaris.paths import is_pure_doc_or_meta_file
 from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 GATE = 0
+NO_VERIFIABLE_CHANGES = "no verifiable code changes"
 
 
 def _tamper(path: str, line: int | None, rule: str, summary: str) -> Finding:
@@ -143,12 +148,12 @@ def check_core_protected_paths(
     if allow_protected_edits:
         return None
     patterns = contract.integrity.protected_paths
-    if not patterns:
-        return None
-    onboarding_paths = {CONTRACT_REL_PATH.as_posix(), INVARIS_GITIGNORE_REL_PATH.as_posix()}
+    contract_path = CONTRACT_REL_PATH.as_posix()
+    onboarding_paths = {contract_path, INVARIS_GITIGNORE_REL_PATH.as_posix()}
     findings: list[Finding] = []
     for change in snapshot.changes:
-        if not matches_any_glob(change.path, patterns):
+        committed_contract = change.path == contract_path and change.base_sha256 is not None
+        if not committed_contract and not matches_any_glob(change.path, patterns):
             continue
         if (
             change.path in onboarding_paths
@@ -176,4 +181,44 @@ def check_core_protected_paths(
         elapsed_ms=0,
         reason=f"{len(findings)} protected path edit(s)",
         findings=findings,
+    )
+
+
+def _verifiable(change: FileChange, active: Sequence[LanguageId]) -> bool:
+    rel_path = change.path
+    if rel_path == CONTRACT_REL_PATH.as_posix() and change.base_sha256 is not None:
+        return True
+    if is_pure_doc_or_meta_file(rel_path):
+        return False
+    if "python" in active:
+        return True
+    for language in active:
+        adapter = get_adapter(language)
+        if adapter is None:
+            if language_for_path(rel_path) == language:
+                return True
+        elif rel_path.endswith(adapter.extensions) or matches_any_glob(
+            rel_path, adapter.integrity_globs
+        ):
+            return True
+    return False
+
+
+def non_code_gate0(
+    snapshot: Snapshot,
+    contract: Contract,
+    *,
+    allow_protected_edits: bool = False,
+) -> CheckOutcome | None:
+    """Gate 0 for a diff no active language verifies (docs, agent config); None otherwise."""
+    if not snapshot.changes:
+        return None
+    active = resolve_active_languages(
+        contract.project.languages, snapshot.repo_root, snapshot.changes
+    )
+    if any(_verifiable(c, active) for c in snapshot.changes):
+        return None
+    outcome = check_integrity(snapshot, contract, allow_protected_edits=allow_protected_edits)
+    return (
+        outcome if outcome.status != CHECK_PASS else replace(outcome, reason=NO_VERIFIABLE_CHANGES)
     )
