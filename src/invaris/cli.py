@@ -477,7 +477,11 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     from invaris.final_status import evaluate_final_status
     from invaris.pre_tool_guard import find_contract_root
 
-    status = evaluate_final_status(find_contract_root(repo) or repo)
+    contract_root = find_contract_root(repo)
+    if contract_root is None:
+        # Not an Invaris repo: a session started in one keeps this hook after it cd's away.
+        return 0
+    status = evaluate_final_status(contract_root)
     if status["ok"]:
         return 0
     print(" ".join(f"invaris: {status['reason']}. {status['next_step']}".split()), file=sys.stderr)
