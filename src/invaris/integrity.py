@@ -496,10 +496,15 @@ def _check_test_file(
             )
         )
         work_marks = _extract_skip_markers(work_tree, is_conftest=is_conftest)
+        work_lines = change.working_content.splitlines()
+        allowed_skips = contract.integrity.allowed_skips
         seen_work: Counter[tuple[str, str]] = Counter()
         for scope, mark, lineno in work_marks:
             key = (scope, mark)
             seen_work[key] += 1
+            line = work_lines[lineno - 1] if 0 < lineno <= len(work_lines) else ""
+            if any(snippet in line for snippet in allowed_skips):
+                continue
             if seen_work[key] > base_skips[key]:
                 findings.append(
                     Finding(
