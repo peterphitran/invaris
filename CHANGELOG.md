@@ -5,6 +5,14 @@ All notable changes to Invaris are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`[integrity] allowed_skips` for skips a project accepts on purpose.**
+  - `forbid_new_skips` treated every new skip as tamper, even a skip that runs a database suite only when a test database is configured. Projects can now list the exact text of such skip lines, e.g. `allowed_skips = ["describe.skipIf(!hasTestDatabase)"]`.
+  - A changed skip line that contains a listed snippet passes. Every other new skip, and every focused test (`.only`, `fit`), is still reported. Applies to the Python, TypeScript and Rust scans. Blank entries are rejected, because they would match every line.
+
 ## [2.1.0] - 2026-12-11
 
 ### Added

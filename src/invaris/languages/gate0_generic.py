@@ -44,6 +44,7 @@ def _tamper(path: str, line: int | None, rule: str, summary: str) -> Finding:
 def _scan_changed_lines(
     change: FileChange,
     rules: Sequence[tuple[SuppressionRule, re.Pattern[str]]],
+    allowed_skips: Sequence[str] = (),
 ) -> list[Finding]:
     if change.working_content is None or not rules:
         return []
@@ -53,6 +54,8 @@ def _scan_changed_lines(
         if number not in changed:
             continue
         for rule, pattern in rules:
+            if rule.rule == "skipped_test" and any(snippet in text for snippet in allowed_skips):
+                continue
             if pattern.search(text):
                 findings.append(
                     _tamper(
@@ -82,7 +85,7 @@ def scan_integrity(
     for change in owned_changes(adapter, snapshot):
         findings.extend(_scan_changed_lines(change, suppressions))
         if is_test_path(adapter, contract, change.path):
-            findings.extend(_scan_changed_lines(change, skips))
+            findings.extend(_scan_changed_lines(change, skips, contract.integrity.allowed_skips))
     if not allow_protected_edits:
         for change in integrity_changes(adapter, snapshot):
             findings.append(
