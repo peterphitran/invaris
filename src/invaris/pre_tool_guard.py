@@ -379,7 +379,16 @@ def _split_shell_items(command: str) -> list[list[str] | str]:
     try:
         tokens = list(lexer)
     except ValueError:
-        return []
+        # Bash accepts quoting shlex cannot close (`$'it\'s'`). Re-split with quotes,
+        # escapes and `#` as plain text, so no command hides inside an unclosed quote,
+        # and backtick pairs as the subshells they are.
+        parts = command.split("`")
+        command = "".join(p + "()"[i % 2] for i, p in enumerate(parts[:-1])) + parts[-1]
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.commenters = lexer.quotes = lexer.escape = ""
+        lexer.wordchars += "$+^%@,{}[]~!=:/.-'\"\\#"
+        tokens = [tok for raw in lexer if (tok := raw.strip("'\""))]
 
     items: list[list[str] | str] = []
     current: list[str] = []

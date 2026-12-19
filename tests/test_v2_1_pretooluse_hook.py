@@ -706,3 +706,47 @@ def test_raw_verify_guard_still_blocks_around_heredocs(tmp_path: Path, command: 
     allowed, reason, _ = _eval_bash(repo, command)
     assert allowed is False, f"expected block for {command!r}"
     assert "`pytest`" in reason
+
+
+# Bash accepts these quotes but shlex raises "No closing quotation" on them.
+@pytest.mark.parametrize(
+    ("command", "expected_path"),
+    [
+        ("echo $'\\'' && rm pyproject.toml", "pyproject.toml"),
+        ("echo $'it\\'s' > .invaris/contract.toml", ".invaris/contract.toml"),
+        ("echo $'\\''; sed -i 's/a/b/' pyproject.toml", "pyproject.toml"),
+        ("echo `date`; cat <<'EOF'\nit's\nEOF\nrm pyproject.toml", "pyproject.toml"),
+        ("bash -c \"echo \\$'\\\\'' && rm pyproject.toml\"", "pyproject.toml"),
+        ("echo $'\\'' && echo `rm pyproject.toml`", "pyproject.toml"),
+        ("echo $'\\'' `cd /tmp` && echo x > pyproject.toml", "pyproject.toml"),
+    ],
+)
+def test_protected_path_guard_blocks_when_shlex_cannot_parse_quotes(
+    tmp_path: Path, command: str, expected_path: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-quote-block", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash targeting protected path `{expected_path}` "
+        "(declared in .invaris/contract.toml)."
+    )
+    assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_raw_verify_guard_blocks_when_shlex_cannot_parse_quotes(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "py-quote-verify", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, "echo $'\\'' && pytest -q")
+    assert allowed is False
+    assert "`pytest`" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["echo $'it\\'s here'", "printf $'a\\'b\\n' && cat pyproject.toml"],
+)
+def test_guard_allows_harmless_commands_shlex_cannot_parse(tmp_path: Path, command: str) -> None:
+    repo = _make_repo(tmp_path, "py-quote-allow", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
