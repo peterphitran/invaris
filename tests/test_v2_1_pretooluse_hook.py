@@ -624,6 +624,8 @@ def test_heredoc_body_naming_protected_path_is_data(tmp_path: Path) -> None:
         "cat <<'EOF'\n$(rm pyproject.toml)\nEOF",
         "cat <<EOF > /tmp/out\necho x > pyproject.toml\nEOF",
         "cat <<'EOF'\nit's echo x > pyproject.toml\nEOF",
+        "python3 - <<'EOF'\nprint(open('pyproject.toml').read())\nEOF",
+        "python3 - <<'EOF'\nopen('/tmp/out', 'w').write('x')\nEOF\ncat pyproject.toml",
     ],
 )
 def test_protected_path_guard_skips_heredoc_bodies(tmp_path: Path, command: str) -> None:
@@ -646,6 +648,22 @@ def test_protected_path_guard_skips_heredoc_bodies(tmp_path: Path, command: str)
         ("cat <<EOF\nit's '$(rm pyproject.toml)'\nEOF", "pyproject.toml"),
         ("bash <<'EOF'\necho x > pyproject.toml\nEOF", "pyproject.toml"),
         ("cat <<'EOF' | sh\nrm pyproject.toml\nEOF", "pyproject.toml"),
+        ("python3 - <<'EOF'\nimport os\nos.remove('pyproject.toml')\nEOF", "pyproject.toml"),
+        ("python <<EOF\nopen('pyproject.toml', 'w').write('x')\nEOF", "pyproject.toml"),
+        (
+            "uv run python - <<'EOF'\nfrom pathlib import Path\n"
+            "Path('.invaris/contract.toml').write_text('')\nEOF",
+            ".invaris/contract.toml",
+        ),
+        (
+            "cat <<'EOF' | python3 -\nimport shutil; shutil.move('pyproject.toml', 'x')\nEOF",
+            "pyproject.toml",
+        ),
+        ("python3 - <<EOF\nopen('pyproject.toml', 'w')", "pyproject.toml"),
+        (
+            "node <<'EOF'\nrequire('fs').writeFileSync('pyproject.toml', '')\nEOF",
+            "pyproject.toml",
+        ),
         ("cat <<EOF\nx\necho x > pyproject.toml", "pyproject.toml"),
         ("echo $((1<<2))\necho x > pyproject.toml\n2", "pyproject.toml"),
         ("echo $'\\'' '<<X' \\'\necho x > pyproject.toml\nX", "pyproject.toml"),

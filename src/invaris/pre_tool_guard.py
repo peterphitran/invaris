@@ -268,13 +268,13 @@ def _read_heredoc_word(command: str, i: int) -> tuple[str, bool, int] | None:
     return ("".join(word), quoted, i) if word else None
 
 
-def _cut_heredoc_bodies(command: str) -> tuple[str, list[str]] | None:
-    """Return `command` without heredoc bodies, plus the bodies whose `$(...)` still run.
+def _cut_heredoc_bodies(command: str) -> tuple[str, list[tuple[str, bool]]] | None:
+    """Return `command` without heredoc bodies, plus each body and whether its `$(...)` run.
 
     Returns None for shell syntax this scanner does not model, so callers scan it all.
     """
     out: list[str] = []
-    live_bodies: list[str] = []
+    bodies: list[tuple[str, bool]] = []
     pending: list[tuple[str, bool, bool]] = []  # (delimiter, strip_tabs, quoted)
     stack: list[str] = []  # '"' for a double quote, ")" for `(` or `$(`
     start = i = 0
@@ -337,34 +337,37 @@ def _cut_heredoc_bodies(command: str) -> tuple[str, list[str]] | None:
                     pos = end + 1
                     if (line.lstrip("\t") if strip_tabs else line) == delimiter:
                         break
-                if not quoted:
-                    live_bodies.append(command[body_start:pos])
+                bodies.append((command[body_start:pos], not quoted))
             pending.clear()
             start = i = pos
             continue
         i += 1
     out.append(command[start:])
-    return "".join(out), live_bodies
+    return "".join(out), bodies
 
 
-def _without_heredoc_bodies(command: str) -> tuple[str, list[str]]:
-    """Return `(command, substitutions)` with heredoc bodies cut out as data.
+def _without_heredoc_bodies(command: str) -> tuple[str, list[str], list[str]]:
+    """Return `(command, substitutions, scripts)` with heredoc bodies cut out as data.
 
     A body is kept as command text, the fail-closed default, when the scanner cannot
     model the command or something in it may run the body (a shell, `eval`, `xargs`).
+    In the second case `scripts` also holds the bodies, to scan like `python -c` code.
     """
-    cut = _cut_heredoc_bodies(command) if "<<" in command else None
-    if cut is None or cut[0] == command or re.search(r"\besac\b", command):
-        return command, _extract_substitutions(command)
-    text, live_bodies = cut
+    if "<<" not in command:
+        return command, _extract_substitutions(command), []
+    cut = None if re.search(r"\besac\b", command) else _cut_heredoc_bodies(command)
+    text, bodies = cut if cut is not None else (command, [(command, True)])
     for word in _HEREDOC_WORD_SPLIT_RE.split(text):
         name = _bin_name(word)
         if word in _HEREDOC_RUNNERS or name in _HEREDOC_RUNNERS or _is_python_bin(name):
-            return command, _extract_substitutions(command)
+            return command, _extract_substitutions(command), [body for body, _ in bodies]
+    if cut is None:
+        return command, _extract_substitutions(command), []
     subs = _extract_substitutions(text)
-    for body in live_bodies:
-        subs.extend(_extract_substitutions(body, literal_quotes=True))
-    return text, subs
+    for body, live in bodies:
+        if live:
+            subs.extend(_extract_substitutions(body, literal_quotes=True))
+    return text, subs, []
 
 
 def _split_shell_items(command: str) -> list[list[str] | str]:
@@ -798,7 +801,7 @@ def find_blocked_command(
     if not command.strip() or _depth >= _MAX_RECURSION_DEPTH:
         return None
 
-    command, substitutions = _without_heredoc_bodies(command)
+    command, substitutions, _ = _without_heredoc_bodies(command)
     for sub_script in substitutions:
         hit = find_blocked_command(sub_script, active_languages, hook_config, _depth=_depth + 1)
         if hit is not None:
@@ -912,11 +915,22 @@ def _segment_mutator_hit(
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
-                if _INLINE_WRITE_RE.search(args[i + 1]):
-                    return _first(
-                        re.findall(r"""[^\s'"`;&|><(),=:+]+""", args[i + 1]), skip_flags=False
-                    )
-                break
+                return _inline_script_hit(args[i + 1], protected_globs, repo_root, cwd)
+    return None
+
+
+def _inline_script_hit(
+    script: str,
+    protected_globs: Sequence[str],
+    repo_root: Path | None,
+    cwd: Path | None = None,
+) -> str | None:
+    """Return a protected path named in an interpreter script that writes files."""
+    if not _INLINE_WRITE_RE.search(script):
+        return None
+    for tok in re.findall(r"""[^\s'"`;&|><(),=:+]+""", script):
+        if hit := _match_protected_token(tok, protected_globs, repo_root, cwd):
+            return hit
     return None
 
 
@@ -972,9 +986,12 @@ def _bash_targets_protected(
     """
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
-    command, substitutions = _without_heredoc_bodies(command)
+    command, substitutions, scripts = _without_heredoc_bodies(command)
     for sub in substitutions:
         if hit := _bash_targets_protected(sub, protected_globs, repo_root, _depth + 1):
+            return hit
+    for script in scripts:
+        if hit := _inline_script_hit(script, protected_globs, repo_root):
             return hit
 
     list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
