@@ -120,6 +120,24 @@ def test_claude_stop_hook_never_loops_and_blocks_unverified_code(
     assert err.startswith("invaris: ") and "invaris verify --phase final --json" in err
 
 
+def test_claude_stop_hook_ignores_repos_without_a_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = init_git_repo(tmp_path, "paper")
+    (other / "model.py").write_text("x = 1\n", encoding="utf-8")
+    git(other, "add", ".")
+    git(other, "commit", "-m", "initial")
+    (other / "model.py").write_text("x = 2\n", encoding="utf-8")
+    (other / "sub").mkdir()
+    plain_dir = tmp_path / "not-a-repo"
+    plain_dir.mkdir()
+    capsys.readouterr()
+
+    for cwd in (other, other / "sub", plain_dir):
+        assert _guard_stop(None, {"stop_hook_active": False, "cwd": str(cwd)}, monkeypatch) == 0
+        assert capsys.readouterr() == ("", "")
+
+
 def test_sync_claude_emits_stop_guard_and_replaces_legacy_entry(tmp_path: Path) -> None:
     repo = _ts_repo(tmp_path, commit_contract=True)
     settings = repo / ".claude" / "settings.json"
