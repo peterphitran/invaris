@@ -12,12 +12,14 @@ import pytest
 
 from invaris.contract import init_repo, load_contract, parse_contract
 from invaris.funnel import verify_patch
+from invaris.gate1.generic import execute_generic_gate1
 from invaris.integrity import check_integrity
 from invaris.languages.gate0_generic import check_core_protected_paths
+from invaris.languages.registry import get_adapter
 from invaris.languages.ts_coverage import parse_junit_results_xml, parse_test_summary_text
 from invaris.languages.ts_tools import detect_test_command, resolve_argv
-from invaris.snapshot import FileChange, Snapshot
-from invaris.verdict import CHECK_FAIL, CHECK_PASS, PASS
+from invaris.snapshot import FileChange, Snapshot, capture_snapshot
+from invaris.verdict import CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_PASS, PASS
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -330,3 +332,84 @@ def test_live_bun_gate1_and_gate2_end_to_end(tmp_path: Path) -> None:
     assert payload["stopped_at_gate"] == 2
     assert any("gate1" in k for k in payload["gates"]), payload["gates"]
     assert any("gate2" in k for k in payload["gates"]), payload["gates"]
+
+
+def _live_bun_ts_repo(tmp_path: Path) -> Path:
+    repo = _init_git(tmp_path, "live-bun-ts")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "package.json").write_text(
+        '{"name": "live-bun-ts", "type": "module", "scripts": {"test": "bun test"}}\n',
+        encoding="utf-8",
+    )
+    (repo / "bun.lock").write_text("{}\n", encoding="utf-8")
+    (repo / "src" / "types.ts").write_text(
+        "export interface Shape {\n  readonly side: number;\n}\n", encoding="utf-8"
+    )
+    (repo / "src" / "area.ts").write_text(
+        'import type { Shape } from "./types.ts";\n\n'
+        "export function area(s: Shape): number {\n  return s.side * s.side;\n}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "main.ts").write_text(
+        'import { area } from "./area.ts";\n\nconsole.log(area({ side: 1 }));\n',
+        encoding="utf-8",
+    )
+    (repo / "tests" / "area.test.ts").write_text(
+        'import { expect, test } from "bun:test";\n'
+        'import { area } from "../src/area.ts";\n'
+        'test("area", () => {\n  expect(area({ side: 2 })).toBe(4);\n});\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    init_repo(repo, scaffold_tach=False)
+    _git(repo, "add", ".invaris")
+    _git(repo, "commit", "-m", "invaris contract")
+    # A covered code change, so tests are selected and coverage is collected.
+    (repo / "src" / "area.ts").write_text(
+        'import type { Shape } from "./types.ts";\n\n'
+        "export function area(s: Shape): number {\n"
+        "  const side = Math.abs(s.side);\n  return side * side;\n}\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def _live_gate1(repo: Path) -> tuple[str, list[str]]:
+    run = execute_generic_gate1(
+        get_adapter("typescript"), capture_snapshot(repo), load_contract(repo), "run_live"
+    )
+    [outcome] = run.outcomes
+    return outcome.status, [f"{f.rule}: {f.summary}" for f in outcome.findings]
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="bun binary not available on PATH")
+def test_live_bun_gate1_passes_type_only_changes_bun_reports_no_coverage_for(
+    tmp_path: Path,
+) -> None:
+    repo = _live_bun_ts_repo(tmp_path)
+    # Bun runs nothing from a file that only declares types, so its lcov omits the file.
+    (repo / "src" / "types.ts").write_text(
+        "import type { Logger } from './logger.ts';\n\n"
+        "export interface Shape {\n  readonly side: number;\n"
+        "  // Display name; area() ignores it.\n  readonly label?: string;\n"
+        "  log?(logger: Logger): void;\n}\n\nexport type Side = Shape['side'];\n",
+        encoding="utf-8",
+    )
+    status, findings = _live_gate1(repo)
+    assert (status, findings) == (CHECK_PASS, [])
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="bun binary not available on PATH")
+def test_live_bun_gate1_still_flags_runtime_code_no_test_loads(tmp_path: Path) -> None:
+    repo = _live_bun_ts_repo(tmp_path)
+    (repo / "src" / "main.ts").write_text(
+        'import { area } from "./area.ts";\n\nconsole.log(area({ side: 2 }));\n',
+        encoding="utf-8",
+    )
+    status, findings = _live_gate1(repo)
+    assert (status, findings) == (
+        CHECK_INCONCLUSIVE,
+        ["no_coverage_data: no coverage data for changed file(s): src/main.ts"],
+    )

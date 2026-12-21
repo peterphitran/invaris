@@ -202,6 +202,41 @@ def _read_coverage(coverage_dir: Path, repo_root: Path) -> CoverageReport | None
     return _merge_reports(v8_reports) if v8_reports else None
 
 
+def _with_type_only_files(
+    runner: ResolvedRunner,
+    snapshot: Snapshot,
+    contract: Contract,
+    coverage: CoverageReport,
+    env: Mapping[str, str] | None,
+) -> CoverageReport:
+    """Record changed files Bun's transpiler empties as measured with nothing to execute.
+
+    Bun's lcov omits a file that only declares types, which would read as missing coverage.
+    """
+    if PurePosixPath(runner.argv[0]).name != "bun":
+        return coverage
+    executable = dict(coverage.executable_lines)
+    covered = dict(coverage.covered_lines)
+    for change in snapshot.changes:
+        if (
+            change.path in executable
+            or change.path in covered
+            or not change.path.endswith(TS_SOURCE_SUFFIXES)
+            or not _is_production_file(change, contract)
+        ):
+            continue
+        result = run_command(
+            [runner.argv[0], "build", "--no-bundle", change.path],
+            cwd=snapshot.repo_root,
+            timeout_s=contract.budgets.gate1_timeout_s,
+            env=run_environment(env),
+        )
+        if result.returncode == 0 and not result.stdout.strip():
+            executable[change.path] = set()
+            covered[change.path] = set()
+    return CoverageReport(covered, executable, coverage.branch_arcs, coverage.test_impact)
+
+
 def _read_results(results_file: Path, result: CommandResult, repo_root: Path) -> TestResults | None:
     if results_file.is_file():
         try:
@@ -556,6 +591,8 @@ class TypeScriptLanguageRunner:
             return _inconclusive_run("the runner executed no tests", result.elapsed_ms)
         if coverage is None:
             return _inconclusive_run("no coverage report was produced", result.elapsed_ms)
+        if runner.kind == "bun":
+            coverage = _with_type_only_files(runner, snapshot, contract, coverage, env)
         return TestRunOutcome(
             passed=True,
             inconclusive=False,
