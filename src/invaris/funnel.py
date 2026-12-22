@@ -11,6 +11,7 @@ from pathlib import Path
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
+from invaris.env_file import read_env_file, with_env_file
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
 from invaris.gate0 import Gate0Result, gate0_summary_line, run_gate0
@@ -94,9 +95,18 @@ def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
     return aggregate_verdict(live)[0] if live else PASS
 
 
-def _gate_line(outcomes: Sequence[CheckOutcome], started: float) -> str:
+def _gate_line(
+    outcomes: Sequence[CheckOutcome], started: float, *, with_reasons: bool = False
+) -> str:
+    live = [o for o in outcomes if o.status != CHECK_NA]
+    if outcomes and not live:
+        # A gate with nothing to check must not read as a pass the agent can rely on.
+        return f"SKIPPED ({outcomes[0].reason})"
+    reasons = "; ".join(o.reason for o in live if o.reason) if with_reasons else ""
+    detail = f"{reasons}; " if reasons else ""
     return (
-        f"{_gate_verdict(outcomes)} ({len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
+        f"{_gate_verdict(outcomes)} "
+        f"({detail}{len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
     )
 
 
@@ -143,7 +153,9 @@ def _run_language_adapter(
         run.outcomes.extend(g1.outcomes)
         run.gaps.extend(g1.gaps)
         g1_verdict = _gate_verdict(g1.outcomes)
-        run.gates[f"{language}:gate1_behavior_coverage"] = _gate_line(g1.outcomes, t1)
+        run.gates[f"{language}:gate1_behavior_coverage"] = _gate_line(
+            g1.outcomes, t1, with_reasons=True
+        )
 
         if max_gate < 2 or not ((g0_verdict == PASS and g1_verdict == PASS) or all_gates):
             return run
@@ -401,6 +413,24 @@ def verify_patch(
                 elapsed_ms=int((time.monotonic() - t_start) * 1000),
             )
 
+        if contract.tools.env_file is not None:
+            env_values = read_env_file(root / contract.tools.env_file)
+            if env_values is None:
+                # Running without it would let tests that need these settings skip and pass.
+                return _error_verdict_with_optional_db(
+                    root,
+                    run_id=run_id,
+                    base_sha=snapshot.base_sha,
+                    candidate_hash=snapshot.candidate_hash,
+                    rule="env_file_missing",
+                    summary=(
+                        f"[tools] env_file `{contract.tools.env_file}` does not exist; "
+                        "create it or remove the setting from .invaris/contract.toml"
+                    ),
+                    elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                )
+            exec_env = with_env_file(exec_env, env_values)
+
         try:
             db = EvidenceDB(root)
         except EvidenceDBError as exc:
@@ -622,6 +652,7 @@ def verify_patch(
                 g1_result=g1_result,
                 g2_result=g2_result,
                 g3_result=g3_result,
+                language_outcomes=lang_run.outcomes,
                 head_static_cache_hits=g0.head_static_cache_hits,
                 raw_bytes_suppressed=raw_bytes_suppressed,
                 raw_tokens_suppressed=raw_tokens_suppressed,

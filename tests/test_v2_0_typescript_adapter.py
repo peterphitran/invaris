@@ -140,6 +140,7 @@ with open(os.path.join(STATE, "runner.calls"), "a") as fh:
         "cwd": os.getcwd(),
         "node_modules_link": os.path.islink("node_modules"),
         "ci": os.environ.get("CI"),
+        "probe_env": os.environ.get("INVARIS_TEST_PROBE"),
     }) + "\\n")
 if cfg.get("crash"):
     sys.stderr.write("runner exploded\\n")

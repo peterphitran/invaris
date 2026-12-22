@@ -484,8 +484,41 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     status = evaluate_final_status(contract_root)
     if status["ok"]:
         return 0
-    print(" ".join(f"invaris: {status['reason']}. {status['next_step']}".split()), file=sys.stderr)
+    message = f"invaris: {status['reason']}. {status['next_step']}"
+    if status["attempt_verdict"] == "INCONCLUSIVE":
+        # Re-running on the same files gives the same tool error, so blocking every stop
+        # only loops the agent. A FAIL, or a tree that was never run, still always blocks.
+        ack = _stop_ack_path(contract_root)
+        if ack is not None:
+            if ack.is_file() and ack.read_text(encoding="utf-8") == status["candidate_hash"]:
+                return 0
+            ack.write_text(status["candidate_hash"], encoding="utf-8")
+            message += (
+                " Running it again on unchanged files gives the same result: fix the cause or "
+                "tell the user. This hook will not block again for these files."
+            )
+    print(" ".join(message.split()), file=sys.stderr)
     return 2
+
+
+def _stop_ack_path(repo: Path) -> Path | None:
+    """Where the Stop hook remembers the tree it already blocked: in .git, so never a change."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    git_dir = out.stdout.strip()
+    return Path(git_dir) / "invaris-stop-ack" if out.returncode == 0 and git_dir else None
 
 
 _GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}
@@ -570,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="invaris",
         description=(
             "Invaris: local-first deterministic behavioral verification gateway "
-            "for Python coding agents."
+            "for coding agents (Python, TypeScript and Rust)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -580,7 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="{init,sync,verify,query,repro,stats,status,gc,guard,mcp}",
     )
 
-    p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
+    p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Git repo")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--force", action="store_true", help="overwrite existing .invaris/contract.toml")
     p.add_argument("--no-tach", action="store_true", help="do not create tach.toml")

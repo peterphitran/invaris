@@ -226,6 +226,7 @@ def run_generic_gate2(
             gate=GATE,
             status=CHECK_FAIL,
             elapsed_ms=elapsed_ms,
+            tool_elapsed_ms=elapsed_ms,
             reason=tally,
             findings=findings,
         )
@@ -241,6 +242,7 @@ def run_generic_gate2(
         gate=GATE,
         status=CHECK_PASS,
         elapsed_ms=elapsed_ms,
+        tool_elapsed_ms=elapsed_ms,
         reason=tally,
         findings=findings,
     )

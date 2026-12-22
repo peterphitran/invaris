@@ -20,6 +20,10 @@ _BIOME_HEADER_RE: Final = re.compile(
     r"^(?P<file>[^\s:][^\n]*?):(?P<line>\d+):(?P<col>\d+)\s+(?P<rule>[A-Za-z][\w/.-]*)"
     r"(?:\s+.*)?$"
 )
+_BIOME_FORMAT_HEADER_RE: Final = re.compile(r"^(?P<file>[^\s:][^\n]*?)\s+format\s+\u2501")
+_BIOME_DIFF_ROW_RE: Final = re.compile(
+    r"^\s*(?P<first>\d+)(?:\s+(?P<second>\d+))?\s+\u2502\s(?P<sign>[-+])\s"
+)
 _GITHUB_RE: Final = re.compile(
     r"^::(?P<sev>error|warning)\s+(?P<props>[^:]*)::(?P<msg>.*)$",
 )
@@ -107,22 +111,46 @@ def parse_eslint_json(output: str, repo_root: Path) -> list[Finding] | None:
     return findings
 
 
+def _biome_format_line(lines: list[str]) -> int | None:
+    """Biome format headers carry no line, so take the first changed row of its diff."""
+    for row in lines:
+        match = _BIOME_DIFF_ROW_RE.match(row)
+        if match is not None:
+            return int(match.group("first"))
+    return None
+
+
+def _biome_summary(lines: list[str], default: str) -> str:
+    for follow in lines:
+        stripped = follow.strip()
+        if stripped and not set(stripped) <= set("\u2501\u2500-=\u2502|"):
+            return stripped
+    return default
+
+
 def _biome_text_findings(output: str, repo_root: Path) -> list[Finding]:
     lines = output.splitlines()
     findings: list[Finding] = []
     for index, raw in enumerate(lines):
         match = _BIOME_HEADER_RE.match(raw.strip())
         if match is None:
+            fmt = _BIOME_FORMAT_HEADER_RE.match(raw.strip())
+            if fmt is not None:
+                block = lines[index + 1 : index + 40]
+                findings.append(
+                    _finding(
+                        "format",
+                        to_repo_rel_posix(fmt.group("file").strip(), repo_root),
+                        _biome_format_line(block),
+                        "format",
+                        _biome_summary(block[:5], "format"),
+                    )
+                )
             continue
         rule = match.group("rule")
         if "/" not in rule and not rule.startswith(_FORMAT_RULE_PREFIXES):
             continue
-        summary = rule
-        for follow in lines[index + 1 : index + 6]:
-            stripped = follow.strip()
-            if stripped and not set(stripped) <= set("\u2501\u2500-=\u2502|"):
-                summary = stripped
-                break
+        summary = _biome_summary(lines[index + 1 : index + 6], rule)
         findings.append(
             _finding(
                 _lint_kind(rule),

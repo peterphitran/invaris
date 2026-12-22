@@ -391,6 +391,19 @@ def python_and_config_files(repo_root: Path, config_names: Sequence[str]) -> lis
     return selected
 
 
+def merge_head_sha(repo_root: Path) -> str | None:
+    """Return the commit being merged in while a merge is in progress, else None."""
+    out = _git(repo_root, "rev-parse", "-q", "--verify", "MERGE_HEAD", text=True)
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and sha else None
+
+
+def lines_at(repo_root: Path, rev: str, rel_path: str) -> frozenset[str]:
+    """Return the distinct lines of `rel_path` at `rev`, or nothing if it is absent there."""
+    out = _git(repo_root, "show", f"{rev}:{rel_path}", text=True)
+    return frozenset(out.stdout.splitlines()) if out.returncode == 0 else frozenset()
+
+
 def changed_line_numbers(change: FileChange) -> set[int]:
     """Return 1-based line numbers added or modified in `change.working_content`."""
     if change.working_content is None:

@@ -95,6 +95,8 @@ def _make_probe_repo(
         'typecheck = ["pyright", "--outputjson"]',
         'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
     )
+    # These repos have no high tier and assume Gate 2 skips, so opt out of init's default.
+    ctext = ctext.replace("mutate_medium = true", "mutate_medium = false")
     cpath.write_text(ctext, encoding="utf-8")
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "init invaris contract")

@@ -13,6 +13,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - `forbid_new_skips` treated every new skip as tamper, even a skip that runs a database suite only when a test database is configured. Projects can now list the exact text of such skip lines, e.g. `allowed_skips = ["describe.skipIf(!hasTestDatabase)"]`.
   - A changed skip line that contains a listed snippet passes. Every other new skip, and every focused test (`.only`, `fit`), is still reported. Applies to the Python, TypeScript and Rust scans. Blank entries are rejected, because they would match every line.
 
+- **`[tools] env_file` loads a project's settings file before running tools.**
+  - Database tests that need a variable such as `TEST_DATABASE_URL` skipped quietly when the agent forgot to export it. With `env_file = ".env"`, Invaris reads `KEY=VALUE` lines from that file for every tool run. Variables already set in the environment win, and values never appear in verdicts or logs.
+  - A missing file ends the run `INCONCLUSIVE` (`env_file_missing`) before any tool runs.
+
+### Changed
+
+- **A gate with nothing to check now reads `SKIPPED (reason)`, not `PASS`.** TypeScript and Rust Gate 2 printed `PASS (1 check(s), 0.00s)` when no changed file was in a mutated tier, so a repo could look mutation-tested when nothing was mutated. This matches what Python's Gate 2 already printed. The run verdict is unchanged.
+- **`invaris init` turns on `[gate2] mutate_medium = true`.** New contracts have no high tier, so Gate 2 never ran. Medium-tier code is now mutated, and surviving mutants are reported without blocking until the project picks a high tier. Existing contracts are unchanged.
+- **TypeScript and Rust Gate 1 lines show what ran**, e.g. `PASS (12 test(s) passed, diff coverage 100.0%; 2 check(s), 0.53s)`, and their tool time now counts toward `telemetry.tool_elapsed_ms`, which read 0 for those languages.
+- **The "no coverage data" finding keeps the passing test count and says how to fix it:** add tests that load the file, or list a file tests cannot reach, such as an entrypoint, under `[risk_tiers] low`.
+- **The Claude Stop hook blocks an `INCONCLUSIVE` tree once.** The message says re-running on unchanged files will not help, and later stops on the same files are allowed. A `FAIL`, a tree with no run, and a run that stopped before Gate 2 still block every time. The hook records the tree it blocked in the Git directory, so the record never shows up as a change.
+- **Lines brought in by a merge in progress are no longer new skips or suppressions.** While `MERGE_HEAD` exists, the TypeScript and Rust scans ignore changed lines that already exist on the branch being merged in. The Python scan is unchanged.
+- **Biome formatter errors are findings, not parse errors.** Biome prints them as `path format ━━━` with no line number, so a run whose only problem was formatting ended `INCONCLUSIVE` and hid the file. The parser now reads that header and takes the line from the first changed row of Biome's diff. Checked against real Biome 2.6 output.
+- The CLI help no longer describes Invaris as Python-only.
+
 ## [2.1.0] - 2026-12-11
 
 ### Added

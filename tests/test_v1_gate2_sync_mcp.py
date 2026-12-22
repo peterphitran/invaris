@@ -74,10 +74,13 @@ def _make_high_risk_repo(tmp_path: Path) -> Path:
     # Mark `src/auth/**` as high-risk in `.invaris/contract.toml`.
     cpath = repo / ".invaris" / "contract.toml"
     cpath.write_text(
-        cpath.read_text(encoding="utf-8").replace(
+        cpath.read_text(encoding="utf-8")
+        .replace(
             "high = []",
             'high = ["src/auth/**"]',
-        ),
+        )
+        # These tests cover high-tier-only mutation, so opt out of init's medium default.
+        .replace("mutate_medium = true", "mutate_medium = false"),
         encoding="utf-8",
     )
     _git(repo, "add", ".")

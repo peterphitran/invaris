@@ -411,5 +411,9 @@ def test_live_bun_gate1_still_flags_runtime_code_no_test_loads(tmp_path: Path) -
     status, findings = _live_gate1(repo)
     assert (status, findings) == (
         CHECK_INCONCLUSIVE,
-        ["no_coverage_data: no coverage data for changed file(s): src/main.ts"],
+        [
+            "no_coverage_data: 1 test(s) passed, but changed files have no coverage data. "
+            "Add tests that load them, or list files tests cannot reach (such as an "
+            "entrypoint) under [risk_tiers] low: src/main.ts"
+        ],
     )
