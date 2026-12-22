@@ -10,32 +10,10 @@ from invaris.contract import Contract, matches_any_glob
 from invaris.dedup import TestFailure
 from invaris.evidence.store import EvidenceDB
 from invaris.import_graph import PYTEST_CONFIG_FILES, bfs, under_any_dir
-from invaris.paths import is_dot_artifact_path, strip_dot_slash
+from invaris.paths import is_pure_doc_or_meta_file
 from invaris.primitives import FileCoverage
 from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
 from invaris.verdict import CheckOutcome, Finding
-
-_PURE_DOC_SUFFIXES = frozenset({".md", ".rst", ".adoc"})
-_PURE_DOC_NAMES = frozenset(
-    {
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "COPYING",
-        "NOTICE",
-        "CHANGELOG",
-        "CHANGELOG.md",
-        "README",
-        "README.md",
-        "README.rst",
-        "README.txt",
-        ".gitignore",
-        ".gitattributes",
-        ".editorconfig",
-        "AGENTS.md",
-        "CLAUDE.md",
-    }
-)
 
 
 @dataclass
@@ -80,18 +58,6 @@ class Gate1Result:
             parts.append(f"base_probe: {self.base_probe_summary}")
         parts.append(f"{sec:.2f}s")
         return f"{gate_verdict} ({', '.join(parts)})"
-
-
-def is_pure_doc_or_meta_file(rel_path: str) -> bool:
-    norm = strip_dot_slash(rel_path)
-    if is_dot_artifact_path(norm):
-        return True
-    p = Path(norm)
-    if p.suffix.lower() in _PURE_DOC_SUFFIXES:
-        return True
-    if p.name in _PURE_DOC_NAMES:
-        return True
-    return norm.startswith("docs/") and p.suffix.lower() == ".txt"
 
 
 def select_impacted_tests(

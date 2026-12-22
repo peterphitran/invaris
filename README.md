@@ -62,13 +62,13 @@ Mixed-language repos work in one verdict via `[project] languages = ["python", "
 
 All checks cache by content hash in `.invaris/evidence.db`. Missing tools, crashes, or timeouts return `INCONCLUSIVE` and are never cached.
 
-In Claude Code, `invaris sync --targets claude` installs a ~30 ms `PreToolUse` guard (blocking protected-path edits and raw test/lint/format bypasses, customizable under `[hooks.pre_tool_use]`) and a `Stop` gate (`invaris status --require-final`).
+In Claude Code, `invaris sync --targets claude` installs a ~30 ms `PreToolUse` guard (blocking protected-path edits and raw test/lint/format bypasses, customizable under `[hooks.pre_tool_use]`) and a loop-safe `Stop` gate (`invaris guard --hook claude-stop`, which exits 0 when `stop_hook_active` is set).
 
 ## Follow-up commands
 
 - `invaris repro <run_id> <finding_id> [--exec]` prints or runs the minimal reproducer for one finding.
 - `invaris query <type> --run-id <run_id>` inspects `list_runs`, `finding_detail`, `uncovered_lines`, `mutant_diff`, or `raw_log_slice`.
-- `invaris status --require-final` exits 0 on a clean tree or matching Gate 2 `PASS`, and 2 otherwise.
+- `invaris status --require-final` exits 0 on a clean tree, a docs/agent-config-only diff with no protected-path edits, or a matching Gate 2 `PASS`, and 2 otherwise.
 - `invaris stats` shows cache hits, skipped tests, and tool vs. Invaris time.
 - `invaris gc [--dry-run]` trims old runs and compacts `.invaris/evidence.db`.
 

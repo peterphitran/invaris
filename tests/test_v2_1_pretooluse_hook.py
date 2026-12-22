@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from invaris.contract import ContractError, parse_contract
-from invaris.harness_sync import CLAUDE_GUARD_CMD, STOP_GATE_CMD, sync_harnesses
+from invaris.harness_sync import CLAUDE_GUARD_CMD, CLAUDE_STOP_CMD, sync_harnesses
 from invaris.pre_tool_guard import evaluate_claude_pre_tool_use
 
 PY_CONTRACT = """\
@@ -442,7 +442,7 @@ def test_sync_claude_wires_pretooluse_and_stop_idempotently(tmp_path: Path) -> N
     assert "Bash" in pre_entries[1]["matcher"]
     assert pre_entries[1]["hooks"][0]["command"] == CLAUDE_GUARD_CMD
     stop_entries = data["hooks"]["Stop"]
-    assert stop_entries[0]["hooks"][0]["command"] == STOP_GATE_CMD
+    assert stop_entries[0]["hooks"][0]["command"] == CLAUDE_STOP_CMD
 
     second = sync_harnesses(repo, targets=["claude"])
     assert second["targets"]["claude"]["status"] == "ok"
