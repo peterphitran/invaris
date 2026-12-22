@@ -7,6 +7,7 @@ import pytest
 from _helpers import git
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
+from invaris.languages.ts_diagnostics import parse_lint_output
 from invaris.verdict import INCONCLUSIVE, PASS
 from test_v2_0_typescript_adapter import MATH_PATH, Rig, make_rig, run_funnel
 from test_v2_1_1_stop_hook_and_non_code import _ts_repo
@@ -91,3 +92,30 @@ def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> No
         cli_main(["--help"])
 
     assert "for Python coding agents" not in " ".join(capsys.readouterr().out.split())
+
+
+BIOME_CHECK = (Path(__file__).parent / "fixtures" / "biome-2.6-check.txt").read_text(
+    encoding="utf-8"
+)
+
+
+def test_biome_parser_reads_lint_import_and_format_errors(tmp_path: Path) -> None:
+    findings = parse_lint_output("biome", BIOME_CHECK, tmp_path)
+
+    assert findings is not None
+    assert [(f.location, f.rule, f.kind) for f in findings] == [
+        ("src/bad.ts:1", "assist/source/organizeImports", "format"),
+        ("src/bad.ts:4", "lint/suspicious/noDebugger", "lint"),
+        ("src/bad.ts:3", "format", "format"),
+    ]
+
+
+def test_biome_format_only_output_is_a_finding_not_a_parse_error(tmp_path: Path) -> None:
+    format_only = BIOME_CHECK[BIOME_CHECK.index("src/bad.ts format") :]
+
+    findings = parse_lint_output("biome", format_only, tmp_path)
+
+    assert findings is not None
+    assert [(f.location, f.summary) for f in findings] == [
+        ("src/bad.ts:3", "× Formatter would have printed the following content:")
+    ]

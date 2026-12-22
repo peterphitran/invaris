@@ -1,0 +1,93 @@
+src/bad.ts:1:1 assist/source/organizeImports  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some imports or exports are not organized.
+  
+  > 1 │ import { z } from "./z";
+      │ ^^^^^^^^^^^^^^^^^^^^^^^^
+  > 2 │ import { a } from "./a";
+  > 3 │ const x = {b:1,   c:2}
+  > 4 │ debugger;
+  > 5 │ export { x, a, z };
+      │ ^^^^^^^^^^^^^^^^^^^
+    6 │ 
+  
+  i Sort these imports.
+  
+  > 1 │ import { z } from "./z";
+      │ ^^^^^^^^^^^^^^^^^^^^^^^^
+  > 2 │ import { a } from "./a";
+      │ ^^^^^^^^^^^^^^^^^^^^^^^^
+    3 │ const x = {b:1,   c:2}
+    4 │ debugger;
+  
+  i This statement must be preceded by a blank line. Add a newline before this statement.
+  
+    1 │ import { z } from "./z";
+    2 │ import { a } from "./a";
+  > 3 │ const x = {b:1,   c:2}
+      │ ^^^^^^^^^^^^^^^^^^^^^^
+    4 │ debugger;
+    5 │ export { x, a, z };
+  
+  i Sort the exported names.
+  
+    3 │ const x = {b:1,   c:2}
+    4 │ debugger;
+  > 5 │ export { x, a, z };
+      │ ^^^^^^^^^^^^^^^^^^^
+    6 │ 
+  
+  i Safe fix: Organize imports and exports (Biome)
+  
+    1   │ - import·{·z·}·from·"./z";
+    2   │ - import·{·a·}·from·"./a";
+      1 │ + import·{·a·}·from·"./a";
+      2 │ + import·{·z·}·from·"./z";
+      3 │ + 
+    3 4 │   const x = {b:1,   c:2}
+    4 5 │   debugger;
+    5   │ - export·{·x,·a,·z·};
+      6 │ + 
+      7 │ + export·{·a,·x,·z·};
+    6 8 │   
+  
+
+src/bad.ts:4:1 lint/suspicious/noDebugger  FIXABLE  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × This is an unexpected use of the debugger statement.
+  
+    2 │ import { a } from "./a";
+    3 │ const x = {b:1,   c:2}
+  > 4 │ debugger;
+      │ ^^^^^^^^^
+    5 │ export { x, a, z };
+    6 │ 
+  
+  i A debugger statement pauses the program when a debugger is open. It is meant for debugging only, and it should not be left in code that is shipped.
+  
+  i Unsafe fix: Remove debugger statement
+  
+    2 2 │   import { a } from "./a";
+    3 3 │   const x = {b:1,   c:2}
+    4   │ - debugger;
+    5 4 │   export { x, a, z };
+    6 5 │   
+  
+
+src/bad.ts format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Formatter would have printed the following content:
+  
+    1 1 │   import { z } from "./z";
+    2 2 │   import { a } from "./a";
+    3   │ - const·x·=·{b:1,···c:2}
+      3 │ + const·x·=·{·b:·1,·c:·2·};
+    4 4 │   debugger;
+    5 5 │   export { x, a, z };
+  
+
+Checked 1 file in 21ms. No fixes applied.
+Found 3 errors.
+check ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  × Some errors were emitted while running checks.
