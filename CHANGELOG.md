@@ -19,6 +19,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **`invaris init` turns on `[gate2] mutate_medium = true`.** New contracts have no high tier, so Gate 2 never ran. Medium-tier code is now mutated, and surviving mutants are reported without blocking until the project picks a high tier. Existing contracts are unchanged.
 - **TypeScript and Rust Gate 1 lines show what ran**, e.g. `PASS (12 test(s) passed, diff coverage 100.0%; 2 check(s), 0.53s)`, and their tool time now counts toward `telemetry.tool_elapsed_ms`, which read 0 for those languages.
 - **The "no coverage data" finding keeps the passing test count and says how to fix it:** add tests that load the file, or list a file tests cannot reach, such as an entrypoint, under `[risk_tiers] low`.
+- **Lines brought in by a merge in progress are no longer new skips or suppressions.** While `MERGE_HEAD` exists, the TypeScript and Rust scans ignore changed lines that already exist on the branch being merged in. The Python scan is unchanged.
 - **Biome formatter errors are findings, not parse errors.** Biome prints them as `path format ━━━` with no line number, so a run whose only problem was formatting ended `INCONCLUSIVE` and hid the file. The parser now reads that header and takes the line from the first changed row of Biome's diff. Checked against real Biome 2.6 output.
 - The CLI help no longer describes Invaris as Python-only.
 
