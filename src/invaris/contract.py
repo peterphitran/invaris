@@ -140,6 +140,7 @@ class IntegrityConfig:
     protected_paths: tuple[str, ...] = (".invaris/**", "tach.toml", "pyproject.toml")
     protected_test_globs: tuple[str, ...] = ("tests/**/*.py",)
     forbid_new_skips: bool = True
+    allowed_skips: tuple[str, ...] = ()
     forbid_assertion_reduction: bool = True
     block_assertion_weakening: bool = True
     assertion_weakening_allowlist: tuple[str, ...] = ()
@@ -252,6 +253,7 @@ class Contract:
             f"protected_paths = {_arr(self.integrity.protected_paths)}",
             f"protected_test_globs = {_arr(self.integrity.protected_test_globs)}",
             f"forbid_new_skips = {'true' if self.integrity.forbid_new_skips else 'false'}",
+            f"allowed_skips = {_arr(self.integrity.allowed_skips)}",
             (
                 "forbid_assertion_reduction = "
                 f"{'true' if self.integrity.forbid_assertion_reduction else 'false'}"
@@ -342,6 +344,13 @@ def _str_list(tbl: dict, key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
         raise ContractError(f"{key} must be a list of non-empty strings")
     return tuple(val)
+
+
+def _allowed_skips(tbl: dict) -> tuple[str, ...]:
+    snippets = _str_list(tbl, "allowed_skips", ())
+    if any(not snippet.strip() for snippet in snippets):
+        raise ContractError("allowed_skips entries must contain non-whitespace text")
+    return snippets
 
 
 def _opt_cmd(tbl: dict, key: str) -> tuple[str, ...] | None:
@@ -575,6 +584,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         ),
         protected_test_globs=_str_list(integ, "protected_test_globs", ("tests/**/*.py",)),
         forbid_new_skips=_bool(integ, "forbid_new_skips", True),
+        allowed_skips=_allowed_skips(integ),
         forbid_assertion_reduction=_bool(integ, "forbid_assertion_reduction", True),
         block_assertion_weakening=_bool(integ, "block_assertion_weakening", True),
         assertion_weakening_allowlist=_str_list(integ, "assertion_weakening_allowlist", ()),

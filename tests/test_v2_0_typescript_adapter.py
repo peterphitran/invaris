@@ -1283,6 +1283,28 @@ def test_gate0_pre_existing_suppressions_are_not_flagged(tmp_path: Path) -> None
     assert relaxed.status == CHECK_PASS
 
 
+def test_gate0_allowed_skips_pass_only_listed_skip_lines(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    base = contract_with()
+    allowed = replace(
+        base,
+        integrity=replace(base.integrity, allowed_skips=("describe.skipIf(!hasTestDatabase)",)),
+    )
+
+    def integrity_for(line: str) -> CheckOutcome:
+        return outcome_by_id(
+            gate0(rig, change(MATH_TEST_PATH, f"{line}\n"), contract=allowed),
+            "typescript:integrity",
+        )
+
+    listed = integrity_for("describe.skipIf(!hasTestDatabase)('db', () => {});")
+    assert listed.status == CHECK_PASS
+    other = integrity_for("describe.skipIf(!process.env.CI)('db', () => {});")
+    assert [(f.kind, f.rule) for f in other.findings] == [("tamper", "skipped_test")]
+    focused = integrity_for("describe.only('db', () => {}); // describe.skipIf(!hasTestDatabase)")
+    assert [(f.kind, f.rule) for f in focused.findings] == [("tamper", "focused_test")]
+
+
 def test_runner_probe_reports_missing_unsupported_and_available_runners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

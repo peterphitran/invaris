@@ -110,6 +110,7 @@ max_mutants_per_run = 25
 protected_paths = [".invaris/**", "tach.toml", "pyproject.toml"]
 protected_test_globs = ["tests/**/*.py"]
 forbid_new_skips = true
+allowed_skips = []
 forbid_assertion_reduction = true
 block_assertion_weakening = true
 assertion_weakening_allowlist = []
