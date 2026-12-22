@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Sequence
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -485,11 +486,10 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
         return 0
     message = f"invaris: {status['reason']}. {status['next_step']}"
     if status["attempt_verdict"] == "INCONCLUSIVE":
-        ack = _stop_ack_path(contract_root)
-        if ack is not None:
-            if ack.is_file() and ack.read_text(encoding="utf-8") == status["candidate_hash"]:
-                return 0
-            ack.write_text(status["candidate_hash"], encoding="utf-8")
+        mark = _mark_inconclusive_tree(contract_root, status["candidate_hash"])
+        if mark is _StopMark.ALREADY_BLOCKED:
+            return 0
+        if mark is _StopMark.RECORDED:
             message += (
                 " Running it again on unchanged files gives the same result: fix the cause or "
                 "tell the user. This hook will not block again for these files."
@@ -498,7 +498,23 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     return 2
 
 
-def _stop_ack_path(repo: Path) -> Path | None:
+class _StopMark(Enum):
+    ALREADY_BLOCKED = "already_blocked"
+    RECORDED = "recorded"
+    NO_GIT_DIR = "no_git_dir"
+
+
+def _mark_inconclusive_tree(repo: Path, candidate_hash: str) -> _StopMark:
+    marker = _stop_marker_in_git_dir(repo)
+    if marker is None:
+        return _StopMark.NO_GIT_DIR
+    if marker.is_file() and marker.read_text(encoding="utf-8") == candidate_hash:
+        return _StopMark.ALREADY_BLOCKED
+    marker.write_text(candidate_hash, encoding="utf-8")
+    return _StopMark.RECORDED
+
+
+def _stop_marker_in_git_dir(repo: Path) -> Path | None:
     import subprocess
 
     try:
