@@ -13,6 +13,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - `forbid_new_skips` treated every new skip as tamper, even a skip that runs a database suite only when a test database is configured. Projects can now list text that such skip lines contain, e.g. `allowed_skips = ["describe.skipIf(!hasTestDatabase)"]`.
   - A changed skip line that contains a listed snippet passes. Every other new skip, and every focused test (`.only`, `fit`), is still reported. Applies to the Python, TypeScript and Rust scans. Blank entries are rejected, because they would match every line.
 
+### Changed
+
+- **A gate with nothing to check now reads `SKIPPED (reason)`, not `PASS`.** TypeScript and Rust Gate 2 printed `PASS (1 check(s), 0.00s)` when no changed file was in a mutated tier, so a repo could look mutation-tested when nothing was mutated. This matches what Python's Gate 2 already printed. The run verdict is unchanged.
+- **`invaris init` turns on `[gate2] mutate_medium = true`.** New contracts have no high tier, so Gate 2 never ran. Medium-tier code is now mutated, and surviving mutants are reported without blocking until the project picks a high tier. Existing contracts are unchanged.
+
 ## [2.1.0] - 2026-12-11
 
 ### Added

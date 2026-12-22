@@ -945,6 +945,7 @@ def init_repo(
         ),
         tools=tools,
         risk_tiers=RiskTiersConfig(high=(), medium=medium_globs, low=("scripts/**", "docs/**")),
+        gate2=Gate2Config(mutate_medium=True),
         source_path=contract_path,
     )
 
