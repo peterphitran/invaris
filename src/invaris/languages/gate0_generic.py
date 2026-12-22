@@ -51,14 +51,14 @@ def _scan_changed_lines(
     change: FileChange,
     rules: Sequence[tuple[SuppressionRule, re.Pattern[str]]],
     allowed_skips: Sequence[str] = (),
-    inherited: frozenset[str] = frozenset(),
+    merged_in_lines: frozenset[str] = frozenset(),
 ) -> list[Finding]:
     if change.working_content is None or not rules:
         return []
     changed = changed_line_numbers(change)
     findings: list[Finding] = []
     for number, text in enumerate(change.working_content.splitlines(), start=1):
-        if number not in changed or text in inherited:
+        if number not in changed or text in merged_in_lines:
             continue
         for rule, pattern in rules:
             if rule.rule == "skipped_test" and any(snippet in text for snippet in allowed_skips):
@@ -92,12 +92,12 @@ def scan_integrity(
     git_root = snapshot.source_repo_root or snapshot.repo_root
     merging = merge_head_sha(git_root)
     for change in owned_changes(adapter, snapshot):
-        inherited = lines_at(git_root, merging, change.path) if merging else frozenset()
-        findings.extend(_scan_changed_lines(change, suppressions, inherited=inherited))
+        merged_in = lines_at(git_root, merging, change.path) if merging else frozenset()
+        findings.extend(_scan_changed_lines(change, suppressions, merged_in_lines=merged_in))
         if is_test_path(adapter, contract, change.path):
             findings.extend(
                 _scan_changed_lines(
-                    change, skips, contract.integrity.allowed_skips, inherited=inherited
+                    change, skips, contract.integrity.allowed_skips, merged_in_lines=merged_in
                 )
             )
     if not allow_protected_edits:
@@ -156,6 +156,10 @@ def run_generic_gate0(
     return outcomes
 
 
+def _is_committed_contract_edit(change: FileChange) -> bool:
+    return change.path == CONTRACT_REL_PATH.as_posix() and change.base_sha256 is not None
+
+
 def check_core_protected_paths(
     snapshot: Snapshot,
     contract: Contract,
@@ -169,8 +173,7 @@ def check_core_protected_paths(
     onboarding_paths = {contract_path, INVARIS_GITIGNORE_REL_PATH.as_posix()}
     findings: list[Finding] = []
     for change in snapshot.changes:
-        committed_contract = change.path == contract_path and change.base_sha256 is not None
-        if not committed_contract and not matches_any_glob(change.path, patterns):
+        if not _is_committed_contract_edit(change) and not matches_any_glob(change.path, patterns):
             continue
         if (
             change.path in onboarding_paths
@@ -201,13 +204,17 @@ def check_core_protected_paths(
     )
 
 
+def _python_gates_take_unowned_files(active: Sequence[LanguageId]) -> bool:
+    return "python" in active
+
+
 def _verifiable(change: FileChange, active: Sequence[LanguageId]) -> bool:
     rel_path = change.path
-    if rel_path == CONTRACT_REL_PATH.as_posix() and change.base_sha256 is not None:
+    if _is_committed_contract_edit(change):
         return True
     if is_pure_doc_or_meta_file(rel_path):
         return False
-    if "python" in active:
+    if _python_gates_take_unowned_files(active):
         return True
     for language in active:
         adapter = get_adapter(language)
@@ -235,6 +242,14 @@ def non_code_gate0(
     )
     if any(_verifiable(c, active) for c in snapshot.changes):
         return None
+    return _integrity_check_reporting_nothing_to_verify(
+        snapshot, contract, allow_protected_edits=allow_protected_edits
+    )
+
+
+def _integrity_check_reporting_nothing_to_verify(
+    snapshot: Snapshot, contract: Contract, *, allow_protected_edits: bool
+) -> CheckOutcome:
     outcome = check_integrity(snapshot, contract, allow_protected_edits=allow_protected_edits)
     return (
         outcome if outcome.status != CHECK_PASS else replace(outcome, reason=NO_VERIFIABLE_CHANGES)

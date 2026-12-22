@@ -22,6 +22,7 @@ import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from invaris.contract import (
     CONTRACT_REL_PATH,
@@ -101,9 +102,71 @@ _HEREDOC_WORD_SPLIT_RE = re.compile(r"[\s;&|()<>`$\"']+")
 _HEREDOC_WORD_END = frozenset(" \t\n;&|()<>")
 _DIR_CHANGE_UNRESOLVABLE = frozenset({"popd", "source", ".", "eval"})
 _CD_UNRESOLVABLE_CHARS = frozenset("$`~*?[{\\")
-_NEW_LIST = (0, False, False, False)
+_IN_DOUBLE_QUOTES = '"'
+_IN_PARENS = ")"
 _MAX_UNWRAP_DEPTH = 12
 _MAX_RECURSION_DEPTH = 6
+
+
+class _UnmodeledShell(Exception):
+    pass
+
+
+class _HeredocWord(NamedTuple):
+    delimiter: str
+    quoted: bool
+    end: int
+
+
+class _PendingHeredoc(NamedTuple):
+    delimiter: str
+    strip_tabs: bool
+    quoted: bool
+
+
+class _HeredocBody(NamedTuple):
+    text: str
+    substitutions_run: bool
+
+
+class _HeredocCut(NamedTuple):
+    text: str
+    bodies: list[_HeredocBody]
+
+
+class _ShellText(NamedTuple):
+    command: str
+    substitutions: list[str]
+    scripts: list[str]
+
+
+class _ShellDir(NamedTuple):
+    cd_from: Path | None
+    entered_by_cd: bool = False
+
+    @property
+    def resolve_from(self) -> Path | None:
+        return self.cd_from if self.entered_by_cd else None
+
+
+_UNKNOWN_DIR = _ShellDir(None)
+
+
+class _DirChange(NamedTuple):
+    changes_dir: bool
+    new_dir: Path | None
+
+
+_NO_DIR_CHANGE = _DirChange(False, None)
+_UNKNOWN_DIR_CHANGE = _DirChange(True, None)
+
+
+class _AndOrList(NamedTuple):
+    start: _ShellDir
+    pos: int = 0
+    changed_dir: bool = False
+    has_or: bool = False
+    cd_may_fail: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,7 +232,7 @@ def _is_python_bin(name: str) -> bool:
     return bool(re.fullmatch(r"python3(?:\.\d+)?", name))
 
 
-def _extract_substitutions(text: str, *, literal_quotes: bool = False) -> list[str]:
+def _extract_substitutions(text: str, *, unquoted_heredoc_body: bool = False) -> list[str]:
     """Extract inner command strings from unquoted/double-quoted `$(...)` and backticks."""
     found: list[str] = []
     in_single = False
@@ -181,7 +244,7 @@ def _extract_substitutions(text: str, *, literal_quotes: bool = False) -> list[s
         if ch == "\\" and not in_single and i + 1 < n:
             i += 2
             continue
-        if literal_quotes and ch in "'\"":
+        if unquoted_heredoc_body and ch in "'\"":
             i += 1
             continue
         if ch == "'" and not in_double:
@@ -239,7 +302,7 @@ def _extract_substitutions(text: str, *, literal_quotes: bool = False) -> list[s
     return found
 
 
-def _read_heredoc_word(command: str, i: int) -> tuple[str, bool, int] | None:
+def _read_heredoc_word(command: str, i: int) -> _HeredocWord:
     n = len(command)
     while i < n and command[i] in " \t":
         i += 1
@@ -250,7 +313,7 @@ def _read_heredoc_word(command: str, i: int) -> tuple[str, bool, int] | None:
         if ch in "'\"":
             close = command.find(ch, i + 1)
             if close == -1:
-                return None
+                raise _UnmodeledShell
             word.append(command[i + 1 : close])
             quoted, i = True, close + 1
         elif ch == "\\" and i + 1 < n:
@@ -259,13 +322,17 @@ def _read_heredoc_word(command: str, i: int) -> tuple[str, bool, int] | None:
         else:
             word.append(ch)
             i += 1
-    return ("".join(word), quoted, i) if word else None
+    if not word:
+        raise _UnmodeledShell
+    return _HeredocWord("".join(word), quoted, i)
 
 
-def _cut_heredoc_bodies(command: str) -> tuple[str, list[tuple[str, bool]]] | None:
+def _cut_heredoc_bodies(command: str) -> _HeredocCut:
+    if re.search(r"\besac\b", command):
+        raise _UnmodeledShell
     out: list[str] = []
-    bodies: list[tuple[str, bool]] = []
-    pending: list[tuple[str, bool, bool]] = []
+    bodies: list[_HeredocBody] = []
+    pending: list[_PendingHeredoc] = []
     stack: list[str] = []
     start = i = 0
     n = len(command)
@@ -274,13 +341,13 @@ def _cut_heredoc_bodies(command: str) -> tuple[str, list[tuple[str, bool]]] | No
         if ch == "\\":
             i += 2
             continue
-        if stack and stack[-1] == '"':
+        if stack and stack[-1] == _IN_DOUBLE_QUOTES:
             if ch == "`" or command.startswith("$((", i):
-                return None
+                raise _UnmodeledShell
             if ch == '"':
                 stack.pop()
             elif command.startswith("$(", i):
-                stack.append(")")
+                stack.append(_IN_PARENS)
                 i += 1
             i += 1
             continue
@@ -289,13 +356,13 @@ def _cut_heredoc_bodies(command: str) -> tuple[str, list[tuple[str, bool]]] | No
             while j < n and command[j] != "'":
                 j += 2 if ch == "$" and command[j] == "\\" else 1
             if j >= n:
-                return None
+                raise _UnmodeledShell
             i = j + 1
             continue
         if ch == "`" or command.startswith(("((", "$(("), i):
-            return None
+            raise _UnmodeledShell
         if ch == '"' or ch == "(":
-            stack.append('"' if ch == '"' else ")")
+            stack.append(_IN_DOUBLE_QUOTES if ch == '"' else _IN_PARENS)
         elif ch == ")" and stack:
             stack.pop()
         elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
@@ -308,50 +375,67 @@ def _cut_heredoc_bodies(command: str) -> tuple[str, list[tuple[str, bool]]] | No
         elif command.startswith("<<", i):
             strip_tabs = command.startswith("<<-", i)
             word = _read_heredoc_word(command, i + 3 if strip_tabs else i + 2)
-            if word is None:
-                return None
-            delimiter, quoted, i = word
-            pending.append((delimiter, strip_tabs, quoted))
+            i = word.end
+            pending.append(_PendingHeredoc(word.delimiter, strip_tabs, word.quoted))
             continue
         elif ch == "\n" and pending:
             out.append(command[start : i + 1])
             pos = i + 1
-            for delimiter, strip_tabs, quoted in pending:
+            for heredoc in pending:
                 body_start = pos
                 while True:
                     if pos >= n:
-                        return None
+                        raise _UnmodeledShell
                     end = command.find("\n", pos)
                     end = n if end == -1 else end
                     line = command[pos:end]
                     pos = end + 1
-                    if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                    if (line.lstrip("\t") if heredoc.strip_tabs else line) == heredoc.delimiter:
                         break
-                bodies.append((command[body_start:pos], not quoted))
+                bodies.append(_HeredocBody(command[body_start:pos], not heredoc.quoted))
             pending.clear()
             start = i = pos
             continue
         i += 1
     out.append(command[start:])
-    return "".join(out), bodies
+    return _HeredocCut("".join(out), bodies)
 
 
-def _without_heredoc_bodies(command: str) -> tuple[str, list[str], list[str]]:
-    if "<<" not in command:
-        return command, _extract_substitutions(command), []
-    cut = None if re.search(r"\besac\b", command) else _cut_heredoc_bodies(command)
-    text, bodies = cut if cut is not None else (command, [(command, True)])
+def _may_run_heredoc_body(text: str) -> bool:
     for word in _HEREDOC_WORD_SPLIT_RE.split(text):
         name = _bin_name(word)
         if word in _HEREDOC_RUNNERS or name in _HEREDOC_RUNNERS or _is_python_bin(name):
-            return command, _extract_substitutions(command), [body for body, _ in bodies]
-    if cut is None:
-        return command, _extract_substitutions(command), []
-    subs = _extract_substitutions(text)
-    for body, live in bodies:
-        if live:
-            subs.extend(_extract_substitutions(body, literal_quotes=True))
-    return text, subs, []
+            return True
+    return False
+
+
+def _without_heredoc_bodies(command: str) -> _ShellText:
+    if "<<" not in command:
+        return _ShellText(command, _extract_substitutions(command), [])
+    try:
+        cut = _cut_heredoc_bodies(command)
+    except _UnmodeledShell:
+        scripts = [command] if _may_run_heredoc_body(command) else []
+        return _ShellText(command, _extract_substitutions(command), scripts)
+    if _may_run_heredoc_body(cut.text):
+        bodies = [body.text for body in cut.bodies]
+        return _ShellText(command, _extract_substitutions(command), bodies)
+    subs = _extract_substitutions(cut.text)
+    for body in cut.bodies:
+        if body.substitutions_run:
+            subs.extend(_extract_substitutions(body.text, unquoted_heredoc_body=True))
+    return _ShellText(cut.text, subs, [])
+
+
+def _split_with_quotes_as_text(command: str) -> list[str]:
+    """Tokenize quoting shlex cannot close (`$'it\\'s'`), which Bash accepts."""
+    parts = command.split("`")
+    command = "".join(p + "()"[i % 2] for i, p in enumerate(parts[:-1])) + parts[-1]
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = lexer.quotes = lexer.escape = ""
+    lexer.wordchars += "$+^%@,{}[]~!=:/.-'\"\\#"
+    return [tok for raw in lexer if (tok := raw.strip("'\""))]
 
 
 def _split_shell_items(command: str) -> list[list[str] | str]:
@@ -362,14 +446,7 @@ def _split_shell_items(command: str) -> list[list[str] | str]:
     try:
         tokens = list(lexer)
     except ValueError:
-        # Bash accepts quoting shlex cannot close (`$'it\'s'`).
-        parts = command.split("`")
-        command = "".join(p + "()"[i % 2] for i, p in enumerate(parts[:-1])) + parts[-1]
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
-        lexer.whitespace = " \t\r"
-        lexer.commenters = lexer.quotes = lexer.escape = ""
-        lexer.wordchars += "$+^%@,{}[]~!=:/.-'\"\\#"
-        tokens = [tok for raw in lexer if (tok := raw.strip("'\""))]
+        tokens = _split_with_quotes_as_text(command)
 
     items: list[list[str] | str] = []
     current: list[str] = []
@@ -923,7 +1000,7 @@ def _inline_script_hit(
     return None
 
 
-def _segment_dir_change(segment: Sequence[str], base: Path | None) -> tuple[bool, Path | None]:
+def _segment_dir_change(segment: Sequence[str], base: Path | None) -> _DirChange:
     # shlex splits `2>file` into `2`, `>`, `file`; drop the fd so it is not read as an operand.
     argv = _strip_redirections(
         [
@@ -937,24 +1014,24 @@ def _segment_dir_change(segment: Sequence[str], base: Path | None) -> tuple[bool
         conditional = conditional or argv[0] in _SHELL_KEYWORDS - {"builtin", "command"}
         argv = argv[1:]
     if not argv or argv[0] not in _DIR_CHANGE_UNRESOLVABLE | {"cd", "pushd"}:
-        return False, None
+        return _NO_DIR_CHANGE
     operands = argv[2:] if argv[1:2] == ["--"] else argv[1:]
     if argv[0] in _DIR_CHANGE_UNRESOLVABLE or conditional or len(operands) != 1:
-        return True, None
+        return _UNKNOWN_DIR_CHANGE
     operand = operands[0]
     if not operand or operand[0] in "-+" or not _CD_UNRESOLVABLE_CHARS.isdisjoint(operand):
-        return True, None
+        return _UNKNOWN_DIR_CHANGE
     if operand.startswith("/"):
-        return True, Path(os.path.normpath(operand))
+        return _DirChange(True, Path(os.path.normpath(operand)))
     if base is None:
-        return True, None
+        return _UNKNOWN_DIR_CHANGE
     # `cd` is logical (`..` drops the last path component) and searches CDPATH for bare names.
     target = Path(os.path.normpath(os.path.join(base, operand)))
     if operand.split("/", 1)[0] not in (".", "..") and (
         os.environ.get("CDPATH") or not target.is_dir()
     ):
-        return True, None
-    return True, target
+        return _UNKNOWN_DIR_CHANGE
+    return _DirChange(True, target)
 
 
 def _bash_targets_protected(
@@ -963,8 +1040,7 @@ def _bash_targets_protected(
     repo_root: Path | None = None,
     _depth: int = 0,
     *,
-    cwd: Path | None = None,
-    cd_base: Path | None = None,
+    here: _ShellDir = _UNKNOWN_DIR,
 ) -> str | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
@@ -976,38 +1052,32 @@ def _bash_targets_protected(
         if hit := _inline_script_hit(script, protected_globs, repo_root):
             return hit
 
-    list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+    and_or = _AndOrList(here)
     last_changed = False
-    stack: list[
-        tuple[Path | None, Path | None, tuple[Path | None, Path | None], int, bool, bool, bool]
-    ]
-    stack = []
+    stack: list[tuple[_ShellDir, _AndOrList]] = []
     prev_op = ";"
     for item in _split_shell_items(command):
         if isinstance(item, str):
             if item == "(":
-                stack.append((cwd, cd_base, list_start, list_pos, list_changed, list_or, uncertain))
-                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+                stack.append((here, and_or))
+                and_or = _AndOrList(here)
             elif item == ")":
                 if stack:
-                    cwd, cd_base, list_start, list_pos, list_changed, list_or, uncertain = (
-                        stack.pop()
-                    )
+                    here, and_or = stack.pop()
                 else:
-                    cwd = cd_base = None
+                    here = _UNKNOWN_DIR
             elif item == "&":
                 # A backgrounded and-or list runs in a subshell: its `cd` never applies here.
-                cwd, cd_base = list_start
-                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+                here = and_or.start
+                and_or = _AndOrList(here)
             elif item in (";", "\n"):
-                if uncertain:
-                    cwd = cd_base = None
-                list_start, (list_pos, list_changed, list_or, uncertain) = (cwd, cd_base), _NEW_LIST
+                if and_or.cd_may_fail:
+                    here = _UNKNOWN_DIR
+                and_or = _AndOrList(here)
             else:
-                list_pos += 1
-                list_or = list_or or item == "||"
-                if (item == "||" and list_changed) or (item == "|" and last_changed):
-                    cwd = cd_base = None
+                and_or = and_or._replace(pos=and_or.pos + 1, has_or=and_or.has_or or item == "||")
+                if (item == "||" and and_or.changed_dir) or (item == "|" and last_changed):
+                    here = _UNKNOWN_DIR
             prev_op = item
             continue
 
@@ -1016,29 +1086,37 @@ def _bash_targets_protected(
             if (
                 tok in _OUTPUT_REDIR_OPS
                 and i + 1 < len(segment)
-                and (hit := _match_protected_token(segment[i + 1], protected_globs, repo_root, cwd))
+                and (
+                    hit := _match_protected_token(
+                        segment[i + 1], protected_globs, repo_root, here.resolve_from
+                    )
+                )
             ):
                 return hit
         argv, nested = _unwrap_segment(segment)
         if nested is not None:
-            hit = _bash_targets_protected(
-                nested, protected_globs, repo_root, _depth + 1, cwd=cwd, cd_base=cd_base
-            )
+            hit = _bash_targets_protected(nested, protected_globs, repo_root, _depth + 1, here=here)
         else:
-            hit = _segment_mutator_hit(argv, protected_globs, repo_root, cwd) if argv else None
+            hit = (
+                _segment_mutator_hit(argv, protected_globs, repo_root, here.resolve_from)
+                if argv
+                else None
+            )
         if hit is not None:
             return hit
 
-        last_changed, new_dir = _segment_dir_change(segment, cd_base)
-        if last_changed:
-            list_changed = True
+        change = _segment_dir_change(segment, here.cd_from)
+        last_changed = change.changes_dir
+        if change.changes_dir:
+            and_or = and_or._replace(changed_dir=True)
+            new_dir = change.new_dir
             # In `a || cd x && b`, `b` also runs when `a` succeeds and `cd` is skipped.
-            if new_dir is None or prev_op == "|" or list_or:
-                cwd = cd_base = None
+            if new_dir is None or prev_op == "|" or and_or.has_or:
+                here = _UNKNOWN_DIR
             else:
-                cwd = cd_base = new_dir
-                if list_pos > 0 or not (new_dir.is_dir() and os.access(new_dir, os.X_OK)):
-                    uncertain = True
+                here = _ShellDir(new_dir, entered_by_cd=True)
+                if and_or.pos > 0 or not (new_dir.is_dir() and os.access(new_dir, os.X_OK)):
+                    and_or = and_or._replace(cd_may_fail=True)
     return None
 
 
@@ -1095,7 +1173,10 @@ def evaluate_claude_pre_tool_use(
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
         blocked_path = _bash_targets_protected(
-            cmd, protected, contract_root, cd_base=shell_cwd or contract_root.resolve()
+            cmd,
+            protected,
+            contract_root,
+            here=_ShellDir(shell_cwd or contract_root.resolve()),
         )
         if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
