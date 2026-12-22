@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import git
+from _helpers import git, run_cli_json
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
 from invaris.languages.ts_diagnostics import parse_lint_output
@@ -85,6 +85,35 @@ def test_typescript_gate1_reports_tests_run_and_tool_time(tmp_path: Path) -> Non
     assert verdict["verdict"] == PASS, verdict
     assert "2 test(s) passed" in verdict["gates"]["typescript:gate1_behavior_coverage"]
     assert verdict["telemetry"]["tool_elapsed_ms"] > 0
+
+
+SKIP_TEST = 'import { describe } from "bun:test";\ndescribe.skipIf(!db)("db", () => {});\n'
+
+
+def _skip_findings(repo: Path, capsys: pytest.CaptureFixture[str]) -> list[str]:
+    _rc, verdict = run_cli_json(
+        ["verify", "--repo", str(repo), "--max-gate", "0", "--json"], capsys
+    )
+    return [f["location"] for f in verdict["findings"] if f["rule"] == "skipped_test"]
+
+
+def test_skip_brought_in_by_a_merge_is_not_a_new_skip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=True)
+    git(repo, "checkout", "-b", "other")
+    (repo / "src" / "db.test.ts").write_text(SKIP_TEST, encoding="utf-8")
+    _commit(repo, "src/db.test.ts")
+    git(repo, "checkout", "-")
+    (repo / "src" / "config.ts").write_text("export const port = 2;\n", encoding="utf-8")
+    _commit(repo, "src/config.ts")
+    git(repo, "merge", "--no-commit", "--no-ff", "other")
+
+    assert _skip_findings(repo, capsys) == []
+
+    git(repo, "merge", "--abort")
+    (repo / "src" / "new.test.ts").write_text(SKIP_TEST, encoding="utf-8")
+    assert _skip_findings(repo, capsys) == ["src/new.test.ts:2"]
 
 
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
