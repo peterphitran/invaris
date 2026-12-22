@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,46 @@ def test_typescript_gate1_reports_tests_run_and_tool_time(tmp_path: Path) -> Non
     assert verdict["verdict"] == PASS, verdict
     assert "2 test(s) passed" in verdict["gates"]["typescript:gate1_behavior_coverage"]
     assert verdict["telemetry"]["tool_elapsed_ms"] > 0
+
+
+def _rig_with_env_file(tmp_path: Path) -> Rig:
+    rig = make_rig(tmp_path)
+    contract = rig.repo / ".invaris" / "contract.toml"
+    text = contract.read_text(encoding="utf-8")
+    if "[tools]\n" in text:
+        text = text.replace("[tools]\n", '[tools]\nenv_file = ".env"\n', 1)
+    else:
+        text += '\n[tools]\nenv_file = ".env"\n'
+    contract.write_text(text, encoding="utf-8")
+    with (rig.repo / ".gitignore").open("a", encoding="utf-8") as fh:
+        fh.write(".env\n")
+    _commit(rig.repo, ".invaris/contract.toml", ".gitignore")
+    return rig
+
+
+def test_env_file_values_reach_the_tools_but_not_the_verdict(tmp_path: Path) -> None:
+    rig = _rig_with_env_file(tmp_path)
+    (rig.repo / ".env").write_text(
+        "# local settings\nexport INVARIS_TEST_PROBE='from-file'\n", encoding="utf-8"
+    )
+    rig.write_patch()
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == PASS, verdict
+    assert {c["probe_env"] for c in rig.calls("runner")} == {"from-file"}
+    assert "from-file" not in json.dumps(verdict)
+
+
+def test_missing_env_file_fails_closed(tmp_path: Path) -> None:
+    rig = _rig_with_env_file(tmp_path)
+    rig.write_patch()
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == INCONCLUSIVE, verdict
+    assert [f["rule"] for f in verdict["findings"]] == ["env_file_missing"]
+    assert rig.calls("runner") == []
 
 
 SKIP_TEST = 'import { describe } from "bun:test";\ndescribe.skipIf(!db)("db", () => {});\n'
