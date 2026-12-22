@@ -95,6 +95,9 @@ def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
 
 
 def _gate_line(outcomes: Sequence[CheckOutcome], started: float) -> str:
+    live = [o for o in outcomes if o.status != CHECK_NA]
+    if outcomes and not live:
+        return f"SKIPPED ({outcomes[0].reason})"
     return (
         f"{_gate_verdict(outcomes)} ({len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
     )
