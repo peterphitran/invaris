@@ -596,3 +596,95 @@ def test_protected_path_guard_fails_closed_for_unresolved_or_inside_cd(
             "(declared in .invaris/contract.toml)."
         )
         assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_heredoc_body_naming_protected_path_is_data(tmp_path: Path) -> None:
+    repo = _make_repo(
+        tmp_path,
+        "ts-heredoc",
+        TS_CONTRACT.replace(
+            '[".invaris/contract.toml"]', '[".invaris/contract.toml", "package.json"]'
+        ),
+    )
+    command = "git commit -F - <<'EOF'\nmsg mentioning echo x > package.json\nEOF"
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -F - <<'EOF'\nmsg mentioning echo x > pyproject.toml\nEOF",
+        "cat <<EOF\nrm .invaris/contract.toml\nEOF",
+        'cat <<-"EOF"\n\techo x > pyproject.toml\n\tEOF',
+        "cat <<\\EOF\nmv pyproject.toml /tmp/x\nEOF\necho done",
+        "git commit -m \"$(cat <<'EOF'\nfix: stop echo x > pyproject.toml\nEOF\n)\"",
+        "cat <<'A' <<'B'\nrm pyproject.toml\nA\nmv pyproject.toml x\nB\necho done",
+        "cat <<'EOF'\n$(rm pyproject.toml)\nEOF",
+        "cat <<EOF > /tmp/out\necho x > pyproject.toml\nEOF",
+        "cat <<'EOF'\nit's echo x > pyproject.toml\nEOF",
+    ],
+)
+def test_protected_path_guard_skips_heredoc_bodies(tmp_path: Path, command: str) -> None:
+    repo = _make_repo(tmp_path, "py-heredoc-allow", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_path"),
+    [
+        ("cat <<EOF > pyproject.toml\nx\nEOF", "pyproject.toml"),
+        ("cat <<'EOF' >> .invaris/contract.toml\nx\nEOF", ".invaris/contract.toml"),
+        ("cat > pyproject.toml <<-EOF\n\tx\n\tEOF", "pyproject.toml"),
+        ("cat <<'EOF'\nx\nEOF\necho x > pyproject.toml", "pyproject.toml"),
+        ("cat <<'EOF'\nit's\nEOF\nrm pyproject.toml", "pyproject.toml"),
+        ("cat <<EOF\n$(echo x > pyproject.toml)\nEOF", "pyproject.toml"),
+        ("cat <<EOF\n`rm pyproject.toml`\nEOF", "pyproject.toml"),
+        ("cat <<EOF\nit's '$(rm pyproject.toml)'\nEOF", "pyproject.toml"),
+        ("bash <<'EOF'\necho x > pyproject.toml\nEOF", "pyproject.toml"),
+        ("cat <<'EOF' | sh\nrm pyproject.toml\nEOF", "pyproject.toml"),
+        ("cat <<EOF\nx\necho x > pyproject.toml", "pyproject.toml"),
+        ("echo $((1<<2))\necho x > pyproject.toml\n2", "pyproject.toml"),
+        ("echo $'\\'' '<<X' \\'\necho x > pyproject.toml\nX", "pyproject.toml"),
+        ("echo '<<X'\necho x > pyproject.toml\nX", "pyproject.toml"),
+        ("echo x # <<X\necho x > pyproject.toml\nX", "pyproject.toml"),
+    ],
+)
+def test_protected_path_guard_still_blocks_around_heredocs(
+    tmp_path: Path, command: str, expected_path: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-heredoc-block", PY_CONTRACT)
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash targeting protected path `{expected_path}` "
+        "(declared in .invaris/contract.toml)."
+    )
+    assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_raw_verify_guard_skips_heredoc_bodies(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "py-heredoc-verify", PY_CONTRACT)
+    command = "git commit -F - <<'EOF'\nci: pytest -q\npytest -q\nEOF"
+    allowed, reason, response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+    assert response == {}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <<'EOF'\npytest -q\nEOF",
+        "cat <<'EOF' | sh\npytest -q\nEOF",
+        "cat <<EOF\n$(pytest -q)\nEOF",
+        "cat <<'EOF'\nx\nEOF\npytest -q",
+    ],
+)
+def test_raw_verify_guard_still_blocks_around_heredocs(tmp_path: Path, command: str) -> None:
+    repo = _make_repo(tmp_path, "py-heredoc-verify-block", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert "`pytest`" in reason
