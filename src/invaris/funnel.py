@@ -94,12 +94,17 @@ def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
     return aggregate_verdict(live)[0] if live else PASS
 
 
-def _gate_line(outcomes: Sequence[CheckOutcome], started: float) -> str:
+def _gate_line(
+    outcomes: Sequence[CheckOutcome], started: float, *, with_reasons: bool = False
+) -> str:
     live = [o for o in outcomes if o.status != CHECK_NA]
     if outcomes and not live:
         return f"SKIPPED ({outcomes[0].reason})"
+    reasons = "; ".join(o.reason for o in live if o.reason) if with_reasons else ""
+    detail = f"{reasons}; " if reasons else ""
     return (
-        f"{_gate_verdict(outcomes)} ({len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
+        f"{_gate_verdict(outcomes)} "
+        f"({detail}{len(outcomes)} check(s), {time.monotonic() - started:.2f}s)"
     )
 
 
@@ -146,7 +151,9 @@ def _run_language_adapter(
         run.outcomes.extend(g1.outcomes)
         run.gaps.extend(g1.gaps)
         g1_verdict = _gate_verdict(g1.outcomes)
-        run.gates[f"{language}:gate1_behavior_coverage"] = _gate_line(g1.outcomes, t1)
+        run.gates[f"{language}:gate1_behavior_coverage"] = _gate_line(
+            g1.outcomes, t1, with_reasons=True
+        )
 
         if max_gate < 2 or not ((g0_verdict == PASS and g1_verdict == PASS) or all_gates):
             return run
@@ -625,6 +632,7 @@ def verify_patch(
                 g1_result=g1_result,
                 g2_result=g2_result,
                 g3_result=g3_result,
+                language_outcomes=lang_run.outcomes,
                 head_static_cache_hits=g0.head_static_cache_hits,
                 raw_bytes_suppressed=raw_bytes_suppressed,
                 raw_tokens_suppressed=raw_tokens_suppressed,

@@ -209,7 +209,11 @@ def execute_generic_gate1(
         )
         return Gate1Run([outcome], result.coverage, gaps)
     if verdict.unmeasured:
-        summary = f"no coverage data for changed file(s): {', '.join(verdict.unmeasured)}"
+        summary = (
+            f"{result.total_tests} test(s) passed, but changed files have no coverage data. "
+            "Add tests that load them, or list files tests cannot reach (such as an entrypoint) "
+            f"under [risk_tiers] low: {', '.join(verdict.unmeasured)}"
+        )
         return Gate1Run(
             [fail_closed_outcome(check_id, GATE, NO_COVERAGE_RULE, summary, elapsed_ms=elapsed_ms)],
             result.coverage,

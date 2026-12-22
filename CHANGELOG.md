@@ -17,6 +17,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - **A gate with nothing to check now reads `SKIPPED (reason)`, not `PASS`.** TypeScript and Rust Gate 2 printed `PASS (1 check(s), 0.00s)` when no changed file was in a mutated tier, so a repo could look mutation-tested when nothing was mutated. This matches what Python's Gate 2 already printed. The run verdict is unchanged.
 - **`invaris init` turns on `[gate2] mutate_medium = true`.** New contracts have no high tier, so Gate 2 never ran. Medium-tier code is now mutated, and surviving mutants are reported without blocking until the project picks a high tier. Existing contracts are unchanged.
+- **TypeScript and Rust Gate 1 lines show what ran**, e.g. `PASS (12 test(s) passed, diff coverage 100.0%; 2 check(s), 0.53s)`, and their tool time now counts toward `telemetry.tool_elapsed_ms`, which read 0 for those languages.
+- **The "no coverage data" finding keeps the passing test count and says how to fix it:** add tests that load the file, or list a file tests cannot reach, such as an entrypoint, under `[risk_tiers] low`.
+- The CLI help no longer describes Invaris as Python-only.
 
 ## [2.1.0] - 2026-12-11
 
