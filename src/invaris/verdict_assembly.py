@@ -198,6 +198,7 @@ def assemble_and_persist_verdict(
     g1_result: Gate1Result | None,
     g2_result: Gate2Result | None,
     g3_result: Gate3Result | None = None,
+    language_outcomes: Sequence[CheckOutcome] = (),
     head_static_cache_hits: int,
     raw_bytes_suppressed: int,
     raw_tokens_suppressed: int,
@@ -257,7 +258,8 @@ def assemble_and_persist_verdict(
         sum(o.tool_elapsed_ms for o in gate0_outcomes)
         + (g1_result.tool_elapsed_ms if g1_result is not None else 0)
         + (g2_result.tool_elapsed_ms if g2_result is not None else 0)
-        + (g3_result.tool_elapsed_ms if g3_result is not None else 0),
+        + (g3_result.tool_elapsed_ms if g3_result is not None else 0)
+        + sum(o.tool_elapsed_ms for o in language_outcomes),
     )
     invaris_overhead_ms = max(0, elapsed_ms - tool_elapsed_ms)
 

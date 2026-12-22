@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from _helpers import git
+from invaris.cli import main as cli_main
 from invaris.contract import load_contract
-from invaris.verdict import PASS
-from test_v2_0_typescript_adapter import Rig, make_rig, run_funnel
+from invaris.verdict import INCONCLUSIVE, PASS
+from test_v2_0_typescript_adapter import MATH_PATH, Rig, make_rig, run_funnel
 from test_v2_1_1_stop_hook_and_non_code import _ts_repo
+
+ENTRY_PATH = "web/entry.ts"
+ENTRY_SOURCE = "export function main(): number {\n  return 1;\n}\n"
 
 
 def _edit_contract(rig: Rig, old: str, new: str) -> None:
@@ -40,3 +46,48 @@ def test_init_mutates_the_medium_tier_without_blocking_on_survivors(tmp_path: Pa
 
     assert gate2.mutate_medium is True
     assert gate2.strict_medium_mutation is False
+
+
+def test_uncovered_file_message_keeps_test_count_and_names_the_low_tier(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    (rig.repo / ENTRY_PATH).write_text(ENTRY_SOURCE, encoding="utf-8")
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == INCONCLUSIVE, verdict
+    summary = verdict["findings"][0]["summary"]
+    assert "2 test(s) passed" in summary
+    assert ENTRY_PATH in summary
+    assert "[risk_tiers] low" in summary
+
+
+def test_uncovered_file_in_the_low_tier_passes(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    _edit_contract(rig, 'high = ["web/**"]', f'high = ["{MATH_PATH}"]')
+    _edit_contract(rig, 'low = ["scripts/**"', f'low = ["{ENTRY_PATH}", "scripts/**"')
+    _commit(rig.repo, ".invaris/contract.toml")
+    rig.write_patch()
+    (rig.repo / ENTRY_PATH).write_text(ENTRY_SOURCE, encoding="utf-8")
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == PASS, verdict
+
+
+def test_typescript_gate1_reports_tests_run_and_tool_time(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == PASS, verdict
+    assert "2 test(s) passed" in verdict["gates"]["typescript:gate1_behavior_coverage"]
+    assert verdict["telemetry"]["tool_elapsed_ms"] > 0
+
+
+def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli_main(["--help"])
+
+    assert "for Python coding agents" not in " ".join(capsys.readouterr().out.split())

@@ -569,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="invaris",
         description=(
             "Invaris: local-first deterministic behavioral verification gateway "
-            "for Python coding agents."
+            "for coding agents (Python, TypeScript and Rust)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -579,7 +579,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="{init,sync,verify,query,repro,stats,status,gc,guard,mcp}",
     )
 
-    p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Python + Git repo")
+    p = sub.add_parser("init", help="initialize .invaris/contract.toml in a Git repo")
     p.add_argument("--repo", default=".", help="repository root (default: current directory)")
     p.add_argument("--force", action="store_true", help="overwrite existing .invaris/contract.toml")
     p.add_argument("--no-tach", action="store_true", help="do not create tach.toml")
