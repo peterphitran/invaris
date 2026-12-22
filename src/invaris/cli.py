@@ -483,8 +483,38 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     status = evaluate_final_status(contract_root)
     if status["ok"]:
         return 0
-    print(" ".join(f"invaris: {status['reason']}. {status['next_step']}".split()), file=sys.stderr)
+    message = f"invaris: {status['reason']}. {status['next_step']}"
+    if status["attempt_verdict"] == "INCONCLUSIVE":
+        ack = _stop_ack_path(contract_root)
+        if ack is not None:
+            if ack.is_file() and ack.read_text(encoding="utf-8") == status["candidate_hash"]:
+                return 0
+            ack.write_text(status["candidate_hash"], encoding="utf-8")
+            message += (
+                " Running it again on unchanged files gives the same result: fix the cause or "
+                "tell the user. This hook will not block again for these files."
+            )
+    print(" ".join(message.split()), file=sys.stderr)
     return 2
+
+
+def _stop_ack_path(repo: Path) -> Path | None:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    git_dir = out.stdout.strip()
+    return Path(git_dir) / "invaris-stop-ack" if out.returncode == 0 and git_dir else None
 
 
 _GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}

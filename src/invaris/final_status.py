@@ -35,6 +35,7 @@ def _payload(status: str, base_ref: str, reason: str, **extra: object) -> dict:
         "changed_files": 0,
         "required_gate": FINAL_GATE,
         "latest_run": None,
+        "attempt_verdict": None,
         "next_step": None if status in STOP_OK_STATUSES else FINAL_NEXT_STEP,
     }
     out.update(extra)
@@ -121,4 +122,11 @@ def evaluate_final_status(repo_root: Path, *, base_ref: str = "HEAD") -> dict:
     reason = _unverified_reason(attempt)
     if not db_path.is_file():
         reason = "no evidence database; the current working tree has never been verified"
-    return _payload(STATUS_UNVERIFIED, base_ref, reason, latest_run=latest, **common)
+    return _payload(
+        STATUS_UNVERIFIED,
+        base_ref,
+        reason,
+        latest_run=latest,
+        attempt_verdict=attempt["verdict"] if attempt is not None else None,
+        **common,
+    )
