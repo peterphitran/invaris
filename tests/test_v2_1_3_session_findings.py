@@ -9,9 +9,9 @@ from _helpers import git, run_cli_json
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
 from invaris.languages.ts_diagnostics import parse_lint_output
-from invaris.verdict import INCONCLUSIVE, PASS
+from invaris.verdict import FAIL, INCONCLUSIVE, PASS
 from test_v2_0_typescript_adapter import MATH_PATH, Rig, make_rig, run_funnel
-from test_v2_1_1_stop_hook_and_non_code import _ts_repo
+from test_v2_1_1_stop_hook_and_non_code import _guard_stop, _ts_repo, _verify_final
 
 ENTRY_PATH = "web/entry.ts"
 ENTRY_SOURCE = "export function main(): number {\n  return 1;\n}\n"
@@ -126,6 +126,35 @@ def test_missing_env_file_fails_closed(tmp_path: Path) -> None:
     assert verdict["verdict"] == INCONCLUSIVE, verdict
     assert [f["rule"] for f in verdict["findings"]] == ["env_file_missing"]
     assert rig.calls("runner") == []
+
+
+def test_stop_hook_blocks_an_inconclusive_tree_once_then_allows_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=True)
+    (repo / "src" / "config.ts").write_text("export const port = 2;\n", encoding="utf-8")
+    _rc, verdict = _verify_final(repo, capsys)
+    assert verdict["verdict"] == INCONCLUSIVE, verdict
+
+    assert _guard_stop(repo, {}, monkeypatch) == 2
+    assert "will not block again" in capsys.readouterr().err
+    assert _guard_stop(repo, {}, monkeypatch) == 0
+
+    (repo / "src" / "config.ts").write_text("export const port = 3;\n", encoding="utf-8")
+    _verify_final(repo, capsys)
+    assert _guard_stop(repo, {}, monkeypatch) == 2
+
+
+def test_stop_hook_keeps_blocking_a_failed_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=True)
+    (repo / "package.json").write_text('{"name": "ts-bot", "x": 1}\n', encoding="utf-8")
+    _rc, verdict = _verify_final(repo, capsys)
+    assert verdict["verdict"] == FAIL, verdict
+
+    assert _guard_stop(repo, {}, monkeypatch) == 2
+    assert _guard_stop(repo, {}, monkeypatch) == 2
 
 
 SKIP_TEST = 'import { describe } from "bun:test";\ndescribe.skipIf(!db)("db", () => {});\n'
