@@ -25,8 +25,6 @@ from invaris.snapshot import (
     FileChange,
     Snapshot,
     changed_line_numbers,
-    lines_at,
-    merge_head_sha,
 )
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
@@ -51,14 +49,13 @@ def _scan_changed_lines(
     change: FileChange,
     rules: Sequence[tuple[SuppressionRule, re.Pattern[str]]],
     allowed_skips: Sequence[str] = (),
-    merged_in_lines: frozenset[str] = frozenset(),
 ) -> list[Finding]:
     if change.working_content is None or not rules:
         return []
     changed = changed_line_numbers(change)
     findings: list[Finding] = []
     for number, text in enumerate(change.working_content.splitlines(), start=1):
-        if number not in changed or text in merged_in_lines:
+        if number not in changed:
             continue
         for rule, pattern in rules:
             if rule.rule == "skipped_test" and any(snippet in text for snippet in allowed_skips):
@@ -89,17 +86,10 @@ def scan_integrity(
     suppressions = _compile(adapter.suppression_rules)
     skips = _compile(adapter.skip_rules) if contract.integrity.forbid_new_skips else []
     findings: list[Finding] = []
-    git_root = snapshot.source_repo_root or snapshot.repo_root
-    merging = merge_head_sha(git_root)
     for change in owned_changes(adapter, snapshot):
-        merged_in = lines_at(git_root, merging, change.path) if merging else frozenset()
-        findings.extend(_scan_changed_lines(change, suppressions, merged_in_lines=merged_in))
+        findings.extend(_scan_changed_lines(change, suppressions))
         if is_test_path(adapter, contract, change.path):
-            findings.extend(
-                _scan_changed_lines(
-                    change, skips, contract.integrity.allowed_skips, merged_in_lines=merged_in
-                )
-            )
+            findings.extend(_scan_changed_lines(change, skips, contract.integrity.allowed_skips))
     if not allow_protected_edits:
         for change in integrity_changes(adapter, snapshot):
             findings.append(

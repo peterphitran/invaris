@@ -56,6 +56,7 @@ class FileChange:
     working_content: str | None
     base_sha256: str | None
     working_sha256: str | None
+    merge_parent_content: str | None = None
 
 
 @dataclass
@@ -253,6 +254,7 @@ def capture_snapshot(
                     continue
                 status_by_path[rel] = "?"
 
+    merging = merge_head_sha(root)
     changes: list[FileChange] = []
     cand = hashlib.sha256()
     cand.update(f"base:{base_sha}\n".encode())
@@ -278,6 +280,7 @@ def capture_snapshot(
                 working_content=work_text,
                 base_sha256=base_h,
                 working_sha256=work_h,
+                merge_parent_content=_read_git_blob(root, merging, rel)[0] if merging else None,
             )
         )
         cand.update(f"{st}\0{rel}\0{work_h or 'DELETED'}\n".encode())
@@ -398,23 +401,23 @@ def merge_head_sha(repo_root: Path) -> str | None:
     return sha if out.returncode == 0 and sha else None
 
 
-def lines_at(repo_root: Path, rev: str, rel_path: str) -> frozenset[str]:
-    """Return the distinct lines of `rel_path` at `rev`, or nothing if it is absent there."""
-    out = _git(repo_root, "show", f"{rev}:{rel_path}", text=True)
-    return frozenset(out.stdout.splitlines()) if out.returncode == 0 else frozenset()
-
-
-def changed_line_numbers(change: FileChange) -> set[int]:
-    """Return 1-based line numbers added or modified in `change.working_content`."""
-    if change.working_content is None:
-        return set()
-    work_lines = change.working_content.splitlines()
-    if change.base_content is None:
+def _lines_not_in(parent: str | None, work_lines: list[str]) -> set[int]:
+    if parent is None:
         return set(range(1, len(work_lines) + 1))
-    base_lines = change.base_content.splitlines()
+    sm = difflib.SequenceMatcher(None, parent.splitlines(), work_lines)
     changed: set[int] = set()
-    sm = difflib.SequenceMatcher(None, base_lines, work_lines)
     for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
         if tag in ("insert", "replace"):
             changed.update(range(j1 + 1, j2 + 1))
+    return changed
+
+
+def changed_line_numbers(change: FileChange) -> set[int]:
+    """Return 1-based line numbers of `change.working_content` that differ from every parent."""
+    if change.working_content is None:
+        return set()
+    work_lines = change.working_content.splitlines()
+    changed = _lines_not_in(change.base_content, work_lines)
+    if change.merge_parent_content is not None:
+        changed &= _lines_not_in(change.merge_parent_content, work_lines)
     return changed
