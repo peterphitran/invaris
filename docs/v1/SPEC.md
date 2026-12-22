@@ -122,6 +122,7 @@ format = ["ruff", "format", "--check"]
 typecheck = ["pyright", "--outputjson"]
 architecture = ["tach", "check"]
 test = ["pytest", "-q"]
+env_file = ".env"  # optional: KEY=VALUE settings loaded for every tool run
 
 [risk_tiers]
 high = ["src/auth/**", "src/billing/**", "src/uploader.py"]

@@ -11,6 +11,7 @@ from pathlib import Path
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
+from invaris.env_file import read_env_file, with_env_file
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
 from invaris.gate0 import Gate0Result, gate0_summary_line, run_gate0
@@ -410,6 +411,23 @@ def verify_patch(
                 ),
                 elapsed_ms=int((time.monotonic() - t_start) * 1000),
             )
+
+        if contract.tools.env_file is not None:
+            env_values = read_env_file(root / contract.tools.env_file)
+            if env_values is None:
+                return _error_verdict_with_optional_db(
+                    root,
+                    run_id=run_id,
+                    base_sha=snapshot.base_sha,
+                    candidate_hash=snapshot.candidate_hash,
+                    rule="env_file_missing",
+                    summary=(
+                        f"[tools] env_file `{contract.tools.env_file}` does not exist; "
+                        "create it or remove the setting from .invaris/contract.toml"
+                    ),
+                    elapsed_ms=int((time.monotonic() - t_start) * 1000),
+                )
+            exec_env = with_env_file(exec_env, env_values)
 
         try:
             db = EvidenceDB(root)

@@ -159,6 +159,7 @@ class ToolsConfig:
     architecture: tuple[str, ...] | None = ("tach", "check")
     test: tuple[str, ...] | None = ("pytest", "-q")
     python: str | None = None
+    env_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +276,8 @@ class Contract:
                 tool_lines.append(f"{key} = {_arr(cmd)}")
         if self.tools.python is not None:
             tool_lines.append(f"python = {_q(self.tools.python)}")
+        if self.tools.env_file is not None:
+            tool_lines.append(f"env_file = {_q(self.tools.env_file)}")
         if tool_lines:
             lines.extend(["", "[tools]", *tool_lines])
         lines.extend(
@@ -599,6 +602,9 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
     py_override = tools_raw.get("python")
     if py_override is not None and (not isinstance(py_override, str) or not py_override.strip()):
         raise ContractError("[tools].python must be a non-empty string")
+    env_file = tools_raw.get("env_file")
+    if env_file is not None and (not isinstance(env_file, str) or not env_file.strip()):
+        raise ContractError("[tools].env_file must be a non-empty string")
     tools = ToolsConfig(
         lint=_opt_cmd(tools_raw, "lint"),
         format=_opt_cmd(tools_raw, "format"),
@@ -606,6 +612,7 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         architecture=_opt_cmd(tools_raw, "architecture"),
         test=_opt_cmd(tools_raw, "test"),
         python=py_override.strip() if isinstance(py_override, str) else None,
+        env_file=env_file.strip() if isinstance(env_file, str) else None,
     )
 
     tiers = _req_dict(raw, "risk_tiers")

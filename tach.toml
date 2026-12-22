@@ -31,6 +31,10 @@ path = "invaris.ast_mutator"
 depends_on = []
 
 [[modules]]
+path = "invaris.env_file"
+depends_on = []
+
+[[modules]]
 path = "invaris.layout"
 depends_on = []
 
@@ -690,6 +694,7 @@ depends_on = [
     "invaris.adapters.pytest_cov",
     "invaris.base_probe",
     "invaris.contract",
+    "invaris.env_file",
     "invaris.evidence.schema",
     "invaris.evidence.store",
     "invaris.gate0",
