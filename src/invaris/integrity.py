@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import difflib
 import io
 import json
 import re
@@ -16,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob, matches_glob
-from invaris.snapshot import FileChange, Snapshot
+from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
 from invaris.test_ast_diff import RULE_COUNT_DECREASED, find_assertion_weakenings
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
@@ -362,23 +361,19 @@ def _extract_comment_suppressions(
     return results
 
 
-def _added_line_numbers(base_source: str | None, work_source: str) -> set[int]:
-    if base_source is None:
-        return set(range(1, len(work_source.splitlines()) + 1))
-    base_lines = base_source.splitlines()
-    work_lines = work_source.splitlines()
-    added: set[int] = set()
-    sm = difflib.SequenceMatcher(None, base_lines, work_lines)
-    for tag, _i1, _i2, j1, j2 in sm.get_opcodes():
-        if tag in ("insert", "replace"):
-            added.update(range(j1 + 1, j2 + 1))
-    return added
-
-
 def _weakening_allowlisted(path: str, test: str, patterns: tuple[str, ...]) -> bool:
     bare = test.rsplit("::", 1)[-1]
     targets = {path, f"{path}::{test}", f"{path}::{bare}"}
     return any(matches_glob(target, pattern) for target in targets for pattern in patterns)
+
+
+def _parse_or_none(source: str | None, path: str) -> ast.Module | None:
+    if source is None:
+        return None
+    try:
+        return ast.parse(source, filename=path)
+    except SyntaxError:
+        return None
 
 
 def _check_test_file(
@@ -415,12 +410,7 @@ def _check_test_file(
         )
         return findings
 
-    base_tree: ast.Module | None = None
-    if change.base_content is not None:
-        try:
-            base_tree = ast.parse(change.base_content, filename=path)
-        except SyntaxError:
-            base_tree = None
+    base_tree = _parse_or_none(change.base_content, path)
 
     reduction_reported: set[str] = set()
     if base_tree is not None:
@@ -489,12 +479,15 @@ def _check_test_file(
             )
 
     if contract.integrity.forbid_new_skips:
-        base_skips = Counter(
-            (scope, mark)
-            for scope, mark, _ln in (
-                _extract_skip_markers(base_tree, is_conftest=is_conftest) if base_tree else []
-            )
-        )
+        base_skips: Counter[tuple[str, str]] = Counter()
+        for parent_tree in (base_tree, _parse_or_none(change.merge_parent_content, path)):
+            if parent_tree is not None:
+                base_skips |= Counter(
+                    (scope, mark)
+                    for scope, mark, _ln in _extract_skip_markers(
+                        parent_tree, is_conftest=is_conftest
+                    )
+                )
         work_marks = _extract_skip_markers(work_tree, is_conftest=is_conftest)
         work_lines = change.working_content.splitlines()
         allowed_skips = contract.integrity.allowed_skips
@@ -530,14 +523,14 @@ def _check_inline_suppressions(change: FileChange, contract: Contract) -> list[F
     work_hits = _extract_comment_suppressions(change.working_content, supps)
     if not work_hits:
         return []
-    base_hits = (
-        _extract_comment_suppressions(change.base_content, supps)
-        if change.base_content is not None
-        else []
-    )
-    base_counts = Counter(raw for raw, _ln, _txt in base_hits)
+    base_counts: Counter[str] = Counter()
+    for parent in (change.base_content, change.merge_parent_content):
+        if parent is not None:
+            base_counts |= Counter(
+                raw for raw, _ln, _txt in _extract_comment_suppressions(parent, supps)
+            )
     work_counts = Counter(raw for raw, _ln, _txt in work_hits)
-    added_lines = _added_line_numbers(change.base_content, change.working_content)
+    added_lines = changed_line_numbers(change)
 
     findings: list[Finding] = []
     for raw, w_cnt in work_counts.items():
