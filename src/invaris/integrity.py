@@ -12,7 +12,7 @@ import tokenize
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob, matches_glob
 from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
@@ -387,37 +387,61 @@ def _tamper(path: str, lineno: int, rule: str, summary: str) -> Finding:
     )
 
 
-def _losses_against_parent(
+_DELETION_RULES = frozenset({"test_file_deleted", "test_deleted"})
+
+
+class _Loss(NamedTuple):
+    rule: str
+    test: str = ""
+    lineno: int = 0
+
+
+class _ParentComparison(NamedTuple):
+    losses: dict[_Loss, Finding]
+    tests: frozenset[str]
+
+    def explains(self, loss: _Loss) -> bool:
+        """Whether the working file matches this parent for the test `loss` is about."""
+        return loss not in self.losses and (loss.rule in _DELETION_RULES or loss.test in self.tests)
+
+
+_NOTHING_TO_COMPARE = _ParentComparison({}, frozenset())
+
+
+def _compare_to_parent(
     change: FileChange, parent: str | None, work_tree: ast.Module | None, contract: Contract
-) -> dict[tuple[object, ...], Finding]:
+) -> _ParentComparison:
     """Return the tests and assertions the working file lost relative to one parent."""
     path = change.path
     if parent is None:
-        return {}
+        return _NOTHING_TO_COMPARE
     if work_tree is None or change.working_content is None:
         summary = f"Protected test file `{path}` was deleted."
-        return {("test_file_deleted",): _tamper(path, 1, "test_file_deleted", summary)}
+        deleted = {_Loss("test_file_deleted"): _tamper(path, 1, "test_file_deleted", summary)}
+        return _ParentComparison(deleted, frozenset())
     parent_tree = _parse_or_none(parent, path)
     if parent_tree is None:
-        return {}
+        return _NOTHING_TO_COMPARE
     allowlist = contract.integrity.assertion_weakening_allowlist
-    losses: dict[tuple[object, ...], Finding] = {}
+    losses: dict[_Loss, Finding] = {}
     reduction_reported: set[str] = set()
+    parent_syms = _extract_test_symbols(parent_tree)
     work_syms = _extract_test_symbols(work_tree)
-    for qname, bsym in sorted(_extract_test_symbols(parent_tree).items()):
+    for qname, bsym in sorted(parent_syms.items()):
+        test = qname.replace(".", "::")
         wsym = work_syms.get(qname)
         if wsym is None:
-            losses[("test_deleted", qname)] = _tamper(
+            losses[_Loss("test_deleted", test)] = _tamper(
                 path, bsym.lineno, "test_deleted", f"Deleted test {bsym.kind} `{qname}`."
             )
         elif (
             contract.integrity.forbid_assertion_reduction
             and bsym.kind == "function"
             and wsym.assert_count < bsym.assert_count
-            and not _weakening_allowlisted(path, qname.replace(".", "::"), allowlist)
+            and not _weakening_allowlisted(path, test, allowlist)
         ):
-            reduction_reported.add(qname.replace(".", "::"))
-            losses[("assertion_reduction", qname)] = _tamper(
+            reduction_reported.add(test)
+            losses[_Loss("assertion_reduction", test)] = _tamper(
                 path,
                 wsym.lineno,
                 "assertion_reduction",
@@ -431,7 +455,7 @@ def _losses_against_parent(
                 continue
             if weakening.rule == RULE_COUNT_DECREASED and weakening.test in reduction_reported:
                 continue
-            losses[(weakening.rule, weakening.test, weakening.lineno)] = _tamper(
+            losses[_Loss(weakening.rule, weakening.test, weakening.lineno)] = _tamper(
                 path,
                 weakening.lineno,
                 weakening.rule,
@@ -439,7 +463,7 @@ def _losses_against_parent(
                 f"`{path}::{weakening.test}` in "
                 "`[integrity] assertion_weakening_allowlist`.",
             )
-    return losses
+    return _ParentComparison(losses, frozenset(q.replace(".", "::") for q in parent_syms))
 
 
 def _check_test_file(
@@ -460,11 +484,18 @@ def _check_test_file(
                 )
             ]
 
-    first, *others = (
-        _losses_against_parent(change, parent, work_tree, contract)
-        for parent in change.parent_contents
-    )
-    findings = [f for key, f in first.items() if all(key in other for other in others)]
+    comparisons = [
+        _compare_to_parent(change, parent, work_tree, contract) for parent in change.parent_contents
+    ]
+    losses: dict[_Loss, Finding] = {}
+    for comparison in comparisons:
+        for loss, finding in comparison.losses.items():
+            losses.setdefault(loss, finding)
+    findings = [
+        finding
+        for loss, finding in losses.items()
+        if not any(comparison.explains(loss) for comparison in comparisons)
+    ]
     if work_tree is None or change.working_content is None:
         return findings
 
