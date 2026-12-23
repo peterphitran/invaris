@@ -56,7 +56,12 @@ class FileChange:
     working_content: str | None
     base_sha256: str | None
     working_sha256: str | None
-    merge_parent_content: str | None = None
+    merge_parent_contents: tuple[str | None, ...] = ()
+
+    @property
+    def parent_contents(self) -> tuple[str | None, ...]:
+        """Return the file at HEAD, then at each `MERGE_HEAD`; None where it does not exist."""
+        return (self.base_content, *self.merge_parent_contents)
 
 
 @dataclass
@@ -280,7 +285,7 @@ def capture_snapshot(
                 working_content=work_text,
                 base_sha256=base_h,
                 working_sha256=work_h,
-                merge_parent_content=_read_git_blob(root, merging, rel)[0] if merging else None,
+                merge_parent_contents=(_read_git_blob(root, merging, rel)[0],) if merging else (),
             )
         )
         cand.update(f"{st}\0{rel}\0{work_h or 'DELETED'}\n".encode())
@@ -417,7 +422,6 @@ def changed_line_numbers(change: FileChange) -> set[int]:
     if change.working_content is None:
         return set()
     work_lines = change.working_content.splitlines()
-    changed = _lines_not_in(change.base_content, work_lines)
-    if change.merge_parent_content is not None:
-        changed &= _lines_not_in(change.merge_parent_content, work_lines)
-    return changed
+    return set.intersection(
+        *(_lines_not_in(parent, work_lines) for parent in change.parent_contents)
+    )

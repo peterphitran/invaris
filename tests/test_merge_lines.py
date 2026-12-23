@@ -85,3 +85,70 @@ def test_python_skips_and_suppressions_brought_in_by_a_merge_are_not_new(tmp_pat
         ("inline_suppression", "tests/test_slow.py:11"),
         ("new_skip_marker", "tests/test_slow.py:9"),
     ]
+
+
+PY_TWO_TESTS = (
+    "def test_one() -> None:\n"
+    '    assert int("1") == 1\n'
+    '    assert int("2") == 2\n'
+    "\n\n"
+    "def test_two() -> None:\n"
+    '    assert int("3") == 3\n'
+)
+PY_TEST_ONE_ONLY = PY_TWO_TESTS.split("\n\n\n")[0] + "\n"
+PY_TEST_ONE_WEAKER = PY_TWO_TESTS.replace('    assert int("2") == 2\n', "").replace("== 3\n", "\n")
+
+
+def _merge_tests_changed_on_other(repo: Path, other_text: str | None) -> None:
+    test_file = repo / "tests" / "test_math.py"
+    test_file.parent.mkdir(exist_ok=True)
+    test_file.write_text(PY_TWO_TESTS, encoding="utf-8")
+    _commit(repo, "tests/test_math.py")
+    git(repo, "checkout", "-b", "other")
+    if other_text is None:
+        git(repo, "rm", "-q", "tests/test_math.py")
+        git(repo, "commit", "-m", "setup")
+    else:
+        test_file.write_text(other_text, encoding="utf-8")
+        _commit(repo, "tests/test_math.py")
+    git(repo, "checkout", "-")
+    (repo / "ours.txt").write_text("ours\n", encoding="utf-8")
+    _commit(repo, "ours.txt")
+    git(repo, "merge", "--no-commit", "--no-ff", "other")
+
+
+def _test_tamper(repo: Path) -> list[str]:
+    contract = parse_contract('[project]\nname = "demo"\n\n[tools]\ntest = ["pytest", "-q"]\n')
+    outcome = check_integrity(capture_snapshot(repo), contract)
+    return sorted(f.rule for f in outcome.findings if f.kind == "tamper")
+
+
+def test_a_test_deleted_by_the_merged_branch_is_not_the_agents(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, PY_TEST_ONE_ONLY)
+
+    assert _test_tamper(repo) == []
+
+    (repo / "tests" / "test_math.py").write_text(
+        PY_TEST_ONE_ONLY.replace('    assert int("2") == 2\n', ""), encoding="utf-8"
+    )
+    assert _test_tamper(repo) == ["assertion_reduction"]
+
+
+def test_a_test_file_deleted_by_the_merged_branch_is_not_the_agents(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, None)
+
+    assert _test_tamper(repo) == []
+
+
+def test_assertions_weakened_by_the_merged_branch_are_not_the_agents(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, PY_TEST_ONE_WEAKER)
+
+    assert _test_tamper(repo) == []
+
+    (repo / "tests" / "test_math.py").write_text(
+        PY_TEST_ONE_WEAKER.split("\n\n\n")[0] + "\n", encoding="utf-8"
+    )
+    assert _test_tamper(repo) == ["test_deleted"]
