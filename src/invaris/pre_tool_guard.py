@@ -108,6 +108,19 @@ _MAX_UNWRAP_DEPTH = 12
 _MAX_RECURSION_DEPTH = 6
 
 
+class _InPlaceEditor(NamedTuple):
+    script_letters: str
+    value_letters: str
+    script_long_options: tuple[str, ...] = ()
+
+
+_IN_PLACE_EDITORS = {
+    "sed": _InPlaceEditor("ef", "il", ("--expression", "--file")),
+    "perl": _InPlaceEditor("eE", "iIMmlx0CdDF"),
+    "ruby": _InPlaceEditor("e", "iIrCEFKTWx0"),
+}
+
+
 class _UnmodeledShell(Exception):
     pass
 
@@ -942,6 +955,44 @@ def _match_protected_token(
     return None
 
 
+def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
+    """Return the files an in-place sed, perl or ruby edit writes, leaving out its script.
+
+    Without a script option the first operand is the script. A bare `-i` followed by an
+    empty word is BSD sed's empty backup suffix.
+    """
+    operands: list[str] = []
+    script_given = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            operands.extend(args[i:])
+            break
+        if tok.startswith("--"):
+            name, eq, _value = tok.partition("=")
+            if len(name) > 2 and any(opt.startswith(name) for opt in editor.script_long_options):
+                script_given = True
+                i += 0 if eq else 1
+            continue
+        if not tok.startswith("-") or tok == "-":
+            operands.append(tok)
+            continue
+        letters = tok[1:]
+        for at, letter in enumerate(letters):
+            attached = letters[at + 1 :]
+            if letter in editor.script_letters:
+                script_given = True
+                i += 0 if attached else 1
+                break
+            if letter in editor.value_letters:
+                if letter == "i" and not attached and i < len(args) and args[i] == "":
+                    i += 1
+                break
+    return operands if script_given else operands[1:]
+
+
 def _segment_mutator_hit(
     argv: Sequence[str],
     protected_globs: Sequence[str],
@@ -968,13 +1019,13 @@ def _segment_mutator_hit(
         if dst.endswith("/") or dst == ".":
             cands.extend(f"{dst.rstrip('/')}/{src.rsplit('/', 1)[-1]}" for src in pos[:-1])
         return _first(cands, skip_flags=False)
-    if head in ("sed", "perl", "ruby") and any(
+    if head in _IN_PLACE_EDITORS and any(
         tok == "--in-place"
         or tok.startswith("--in-place=")
         or (tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:])
         for tok in args
     ):
-        if hit := _first(args):
+        if hit := _first(_in_place_edit_targets(_IN_PLACE_EDITORS[head], args), skip_flags=False):
             return hit
     if head == "git":
         sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))

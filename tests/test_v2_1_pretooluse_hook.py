@@ -515,6 +515,46 @@ def test_protected_path_guard_blocks_same_segment_mutations(
     assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -i 's/init .invaris\\/contract.toml/x/' src/cli.py",
+        "sed -i '' 's|.invaris/contract.toml|x|' src/cli.py",
+        "sed -i.bak -e 's|.invaris/contract.toml|x|' src/cli.py",
+        "sed -ne 's|.invaris/x|y|' -i src/cli.py",
+        "sed --in-place --expression='s|.invaris/x|y|' src/cli.py",
+        "perl -pi -e 's|.invaris/contract.toml|x|' src/cli.py",
+        'ruby -i -pe \'gsub(".invaris/x", "y")\' src/cli.py',
+    ],
+)
+def test_in_place_edit_script_that_mentions_a_protected_path_is_allowed(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-script", PY_CONTRACT)
+    allowed, reason, _response = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -i -e 's/a/b/' .invaris/contract.toml",
+        "sed -i 's/a/b/' src/cli.py .invaris/contract.toml",
+        "sed -i -f fix.sed .invaris/contract.toml",
+        "sed --in-place --expression 's/a/b/' .invaris/contract.toml",
+        "sed -i -- 's/a/b/' .invaris/contract.toml",
+        "perl -pi -e 's/a/b/' .invaris/contract.toml",
+        "perl -i.bak -pe 's/a/b/' .invaris/contract.toml",
+        'ruby -i -pe \'gsub("a", "b")\' .invaris/contract.toml',
+    ],
+)
+def test_in_place_edit_of_a_protected_path_is_blocked(tmp_path: Path, command: str) -> None:
+    repo = _make_repo(tmp_path, "py-target", PY_CONTRACT)
+    allowed, reason, _response = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert "`.invaris/contract.toml`" in reason
+
+
 def _make_cd_layout(tmp_path: Path) -> tuple[Path, Path]:
     repo = _make_repo(tmp_path, "py-cd", PY_CONTRACT)
     (repo / "sub").mkdir()
