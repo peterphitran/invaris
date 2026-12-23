@@ -27,6 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Lines brought in by a merge in progress are no longer counted as the agent's.** While `MERGE_HEAD` exists, a line is changed only when it differs from both parents, so Gate 0 skip and suppression scans (Python, TypeScript and Rust), Gate 1 coverage and Gate 2 mutation all leave merged-in lines alone. A copy of a merged-in line that the agent adds still counts.
 - **Biome formatter errors are findings, not parse errors.** Biome prints them as `path format ━━━` with no line number, so a run whose only problem was formatting ended `INCONCLUSIVE` and hid the file. The parser now reads that header and takes the line from the first changed row of Biome's diff. Checked against real Biome 2.6 output.
 - The CLI help no longer describes Invaris as Python-only.
+- **The guard no longer reads an in-place edit's script as a file it writes.** `sed -i 's|.invaris/contract.toml|x|' src/cli.py` was blocked because the script mentions a protected path. For `sed -i`, `perl -i` and `ruby -i`, the guard now leaves out the script (the `-e`/`--expression`/`-f` value, or else the first operand) and checks only the files being edited.
 
 ## [2.1.0] - 2026-12-11
 
