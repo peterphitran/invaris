@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from _helpers import git, init_git_repo
 from invaris.contract import parse_contract
 from invaris.integrity import check_integrity
@@ -44,16 +42,14 @@ def _plain_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def test_a_copy_of_a_merged_in_skip_added_by_the_agent_is_new(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_a_copy_of_a_merged_in_skip_added_by_the_agent_is_new(tmp_path: Path) -> None:
     repo = _ts_repo(tmp_path, commit_contract=True)
     _start_merge(repo, {"src/db.test.ts": SKIP_TEST})
     (repo / "src" / "db.test.ts").write_text(
         SKIP_TEST + 'describe.skipIf(!db)("db", () => {});\n', encoding="utf-8"
     )
 
-    assert _skip_findings(repo, capsys) == ["src/db.test.ts:3"]
+    assert _skip_findings(repo) == ["src/db.test.ts:3"]
 
 
 def test_lines_brought_in_by_a_merge_are_not_changed_lines(tmp_path: Path) -> None:
