@@ -255,6 +255,9 @@ def capture_snapshot(
                 if not path_b:
                     continue
                 rel = path_b.decode("utf-8", "replace").replace("\\", "/")
+                if status_by_path.get(rel) == "D":
+                    # Only the index dropped it (e.g. `git rm --cached`); the file is on disk.
+                    status_by_path[rel] = "M"
                 if is_runtime_artifact(rel) or rel in status_by_path:
                     continue
                 status_by_path[rel] = "?"

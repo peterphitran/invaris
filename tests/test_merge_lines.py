@@ -152,3 +152,34 @@ def test_assertions_weakened_by_the_merged_branch_are_not_the_agents(tmp_path: P
         PY_TEST_ONE_WEAKER.split("\n\n\n")[0] + "\n", encoding="utf-8"
     )
     assert _test_tamper(repo) == ["test_deleted"]
+
+
+PY_TWO_WEAKENED = PY_TWO_TESTS.replace("== 3\n", "\n")
+PY_THIRD_TEST = "\n\ndef test_three() -> None:\n" + '    assert int("4") == 4\n'
+
+
+def test_a_kept_test_the_merged_branch_deleted_is_still_checked(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, PY_TEST_ONE_ONLY)
+    (repo / "tests" / "test_math.py").write_text(PY_TWO_WEAKENED, encoding="utf-8")
+
+    assert _test_tamper(repo) == ["assertion_weakened_equality"]
+
+
+def test_a_kept_test_file_the_merged_branch_deleted_is_still_checked(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, None)
+    (repo / "tests").mkdir(exist_ok=True)
+    (repo / "tests" / "test_math.py").write_text(PY_TWO_WEAKENED, encoding="utf-8")
+
+    assert _test_tamper(repo) == ["assertion_weakened_equality"]
+
+
+def test_a_test_the_merged_branch_added_is_checked_against_that_branch(tmp_path: Path) -> None:
+    repo = _plain_repo(tmp_path)
+    _merge_tests_changed_on_other(repo, PY_TWO_TESTS + PY_THIRD_TEST)
+    (repo / "tests" / "test_math.py").write_text(
+        PY_TWO_TESTS + PY_THIRD_TEST.replace("== 4\n", "\n"), encoding="utf-8"
+    )
+
+    assert _test_tamper(repo) == ["assertion_weakened_equality"]
