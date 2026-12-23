@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import git, run_cli_json
+from _helpers import git
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
+from invaris.languages.gate0_generic import scan_integrity
 from invaris.languages.ts_diagnostics import parse_lint_output
+from invaris.languages.typescript_adapter import TYPESCRIPT_ADAPTER
+from invaris.snapshot import capture_snapshot
 from invaris.verdict import FAIL, INCONCLUSIVE, PASS
 from test_v2_0_typescript_adapter import MATH_PATH, Rig, make_rig, run_funnel
 from test_v2_1_1_stop_hook_and_non_code import _guard_stop, _ts_repo, _verify_final
@@ -160,16 +163,14 @@ def test_stop_hook_keeps_blocking_a_failed_tree(
 SKIP_TEST = 'import { describe } from "bun:test";\ndescribe.skipIf(!db)("db", () => {});\n'
 
 
-def _skip_findings(repo: Path, capsys: pytest.CaptureFixture[str]) -> list[str]:
-    _rc, verdict = run_cli_json(
-        ["verify", "--repo", str(repo), "--max-gate", "0", "--json"], capsys
+def _skip_findings(repo: Path) -> list[str]:
+    findings = scan_integrity(
+        TYPESCRIPT_ADAPTER, capture_snapshot(repo), load_contract(repo), allow_protected_edits=True
     )
-    return [f["location"] for f in verdict["findings"] if f["rule"] == "skipped_test"]
+    return [f.location for f in findings if f.rule == "skipped_test"]
 
 
-def test_skip_brought_in_by_a_merge_is_not_a_new_skip(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_skip_brought_in_by_a_merge_is_not_a_new_skip(tmp_path: Path) -> None:
     repo = _ts_repo(tmp_path, commit_contract=True)
     git(repo, "checkout", "-b", "other")
     (repo / "src" / "db.test.ts").write_text(SKIP_TEST, encoding="utf-8")
@@ -179,11 +180,11 @@ def test_skip_brought_in_by_a_merge_is_not_a_new_skip(
     _commit(repo, "src/config.ts")
     git(repo, "merge", "--no-commit", "--no-ff", "other")
 
-    assert _skip_findings(repo, capsys) == []
+    assert _skip_findings(repo) == []
 
     git(repo, "merge", "--abort")
     (repo / "src" / "new.test.ts").write_text(SKIP_TEST, encoding="utf-8")
-    assert _skip_findings(repo, capsys) == ["src/new.test.ts:2"]
+    assert _skip_findings(repo) == ["src/new.test.ts:2"]
 
 
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
