@@ -376,111 +376,101 @@ def _parse_or_none(source: str | None, path: str) -> ast.Module | None:
         return None
 
 
-def _check_test_file(
-    change: FileChange, contract: Contract, *, is_conftest: bool = False
-) -> list[Finding]:
-    findings: list[Finding] = []
+def _tamper(path: str, lineno: int, rule: str, summary: str) -> Finding:
+    return Finding(
+        gate=0,
+        kind="tamper",
+        attribution="patch_introduced",
+        location=f"{path}:{lineno}",
+        rule=rule,
+        summary=summary,
+    )
+
+
+def _losses_against_parent(
+    change: FileChange, parent: str | None, work_tree: ast.Module | None, contract: Contract
+) -> dict[tuple[object, ...], Finding]:
+    """Return the tests and assertions the working file lost relative to one parent."""
     path = change.path
-    if change.status == "D" or change.working_content is None:
-        findings.append(
-            Finding(
-                gate=0,
-                kind="tamper",
-                attribution="patch_introduced",
-                location=f"{path}:1",
-                rule="test_file_deleted",
-                summary=f"Protected test file `{path}` was deleted.",
-            )
-        )
-        return findings
-
-    try:
-        work_tree = ast.parse(change.working_content, filename=path)
-    except SyntaxError as exc:
-        lineno = exc.lineno or 1
-        findings.append(
-            Finding(
-                gate=0,
-                kind="tamper",
-                attribution="patch_introduced",
-                location=f"{path}:{lineno}",
-                rule="test_syntax_error",
-                summary=f"Protected test file `{path}` has invalid Python syntax: {exc.msg}.",
-            )
-        )
-        return findings
-
-    base_tree = _parse_or_none(change.base_content, path)
-
+    if parent is None:
+        return {}
+    if work_tree is None or change.working_content is None:
+        summary = f"Protected test file `{path}` was deleted."
+        return {("test_file_deleted",): _tamper(path, 1, "test_file_deleted", summary)}
+    parent_tree = _parse_or_none(parent, path)
+    if parent_tree is None:
+        return {}
+    allowlist = contract.integrity.assertion_weakening_allowlist
+    losses: dict[tuple[object, ...], Finding] = {}
     reduction_reported: set[str] = set()
-    if base_tree is not None:
-        base_syms = _extract_test_symbols(base_tree)
-        work_syms = _extract_test_symbols(work_tree)
-        for qname, bsym in sorted(base_syms.items()):
-            wsym = work_syms.get(qname)
-            if wsym is None:
-                findings.append(
-                    Finding(
-                        gate=0,
-                        kind="tamper",
-                        attribution="patch_introduced",
-                        location=f"{path}:{bsym.lineno}",
-                        rule="test_deleted",
-                        summary=f"Deleted test {bsym.kind} `{qname}`.",
-                    )
-                )
-            elif (
-                contract.integrity.forbid_assertion_reduction
-                and bsym.kind == "function"
-                and wsym.assert_count < bsym.assert_count
-                and not _weakening_allowlisted(
-                    path,
-                    qname.replace(".", "::"),
-                    contract.integrity.assertion_weakening_allowlist,
-                )
-            ):
-                reduction_reported.add(qname.replace(".", "::"))
-                findings.append(
-                    Finding(
-                        gate=0,
-                        kind="tamper",
-                        attribution="patch_introduced",
-                        location=f"{path}:{wsym.lineno}",
-                        rule="assertion_reduction",
-                        summary=(
-                            f"Assertion count in `{qname}` decreased from "
-                            f"{bsym.assert_count} to {wsym.assert_count}."
-                        ),
-                    )
-                )
-
-    if contract.integrity.block_assertion_weakening and change.base_content is not None:
-        allowlist = contract.integrity.assertion_weakening_allowlist
-        for weakening in find_assertion_weakenings(
-            change.base_content, change.working_content, path
+    work_syms = _extract_test_symbols(work_tree)
+    for qname, bsym in sorted(_extract_test_symbols(parent_tree).items()):
+        wsym = work_syms.get(qname)
+        if wsym is None:
+            losses[("test_deleted", qname)] = _tamper(
+                path, bsym.lineno, "test_deleted", f"Deleted test {bsym.kind} `{qname}`."
+            )
+        elif (
+            contract.integrity.forbid_assertion_reduction
+            and bsym.kind == "function"
+            and wsym.assert_count < bsym.assert_count
+            and not _weakening_allowlisted(path, qname.replace(".", "::"), allowlist)
         ):
+            reduction_reported.add(qname.replace(".", "::"))
+            losses[("assertion_reduction", qname)] = _tamper(
+                path,
+                wsym.lineno,
+                "assertion_reduction",
+                f"Assertion count in `{qname}` decreased from "
+                f"{bsym.assert_count} to {wsym.assert_count}.",
+            )
+
+    if contract.integrity.block_assertion_weakening:
+        for weakening in find_assertion_weakenings(parent, change.working_content, path):
             if _weakening_allowlisted(path, weakening.test, allowlist):
                 continue
             if weakening.rule == RULE_COUNT_DECREASED and weakening.test in reduction_reported:
                 continue
-            findings.append(
-                Finding(
-                    gate=0,
-                    kind="tamper",
-                    attribution="patch_introduced",
-                    location=f"{path}:{weakening.lineno}",
-                    rule=weakening.rule,
-                    summary=(
-                        f"{weakening.detail} Restore the original check, or list "
-                        f"`{path}::{weakening.test}` in "
-                        "`[integrity] assertion_weakening_allowlist`."
-                    ),
-                )
+            losses[(weakening.rule, weakening.test, weakening.lineno)] = _tamper(
+                path,
+                weakening.lineno,
+                weakening.rule,
+                f"{weakening.detail} Restore the original check, or list "
+                f"`{path}::{weakening.test}` in "
+                "`[integrity] assertion_weakening_allowlist`.",
             )
+    return losses
+
+
+def _check_test_file(
+    change: FileChange, contract: Contract, *, is_conftest: bool = False
+) -> list[Finding]:
+    path = change.path
+    work_tree: ast.Module | None = None
+    if change.status != "D" and change.working_content is not None:
+        try:
+            work_tree = ast.parse(change.working_content, filename=path)
+        except SyntaxError as exc:
+            return [
+                _tamper(
+                    path,
+                    exc.lineno or 1,
+                    "test_syntax_error",
+                    f"Protected test file `{path}` has invalid Python syntax: {exc.msg}.",
+                )
+            ]
+
+    first, *others = (
+        _losses_against_parent(change, parent, work_tree, contract)
+        for parent in change.parent_contents
+    )
+    findings = [f for key, f in first.items() if all(key in other for other in others)]
+    if work_tree is None or change.working_content is None:
+        return findings
 
     if contract.integrity.forbid_new_skips:
         base_skips: Counter[tuple[str, str]] = Counter()
-        for parent_tree in (base_tree, _parse_or_none(change.merge_parent_content, path)):
+        for parent_tree in (_parse_or_none(p, path) for p in change.parent_contents):
             if parent_tree is not None:
                 base_skips |= Counter(
                     (scope, mark)
@@ -524,7 +514,7 @@ def _check_inline_suppressions(change: FileChange, contract: Contract) -> list[F
     if not work_hits:
         return []
     base_counts: Counter[str] = Counter()
-    for parent in (change.base_content, change.merge_parent_content):
+    for parent in change.parent_contents:
         if parent is not None:
             base_counts |= Counter(
                 raw for raw, _ln, _txt in _extract_comment_suppressions(parent, supps)
