@@ -960,7 +960,12 @@ def _normalize_target_path(raw_path: str, roots: Sequence[Path]) -> str:
     return to_repo_rel_posix(raw_path, root, strip_fallback_slash=True)
 
 
-def _operand_repo_rel(raw: str, roots: Sequence[Path], cwd: Path | None) -> str | None:
+def _match_protected_token(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path] = (),
+    cwd: Path | None = None,
+) -> _ProtectedHit | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
     if raw.startswith("/") or cwd is not None:
@@ -968,19 +973,8 @@ def _operand_repo_rel(raw: str, roots: Sequence[Path], cwd: Path | None) -> str 
         cleaned = to_repo_rel_posix(target, _checkout_holding(target, roots)) if roots else ""
         if not cleaned or cleaned.startswith("/"):
             return None
-        return cleaned
-    return strip_dot_slash(raw)
-
-
-def _match_protected_token(
-    raw: str,
-    protected_globs: Sequence[str],
-    roots: Sequence[Path] = (),
-    cwd: Path | None = None,
-) -> _ProtectedHit | None:
-    cleaned = _operand_repo_rel(raw, roots, cwd)
-    if cleaned is None:
-        return None
+    else:
+        cleaned = strip_dot_slash(raw)
     if matches_any_glob(cleaned, protected_globs) or (
         ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs)
     ):
@@ -989,19 +983,29 @@ def _match_protected_token(
 
 
 def _protected_path_inside(
-    raw: str, protected_globs: Sequence[str], roots: Sequence[Path], cwd: Path | None
+    raw: str, protected_globs: Sequence[str], roots: Sequence[Path], bases: Sequence[Path]
 ) -> _ProtectedHit | None:
-    cleaned = _operand_repo_rel(raw, roots, cwd)
-    if cleaned is None:
+    """Return the first protected path whose fixed part lies inside `raw`, read from any base.
+
+    A glob's fixed part is its components up to the first wildcard. A glob with none has the
+    checkout root as its fixed part, so removing a root or an ancestor of it always counts.
+    """
+    if not raw or raw in ("-", "/dev/null"):
         return None
-    directory = os.path.normpath(cleaned) if cleaned else "."
-    if directory.startswith("../") or directory == "..":
-        return None
-    for glob in protected_globs:
-        fixed = "/".join(literal_glob_prefix(glob)[0])
-        if fixed and (directory in (".", fixed) or fixed.startswith(f"{directory}/")):
-            return _ProtectedHit(glob, removed=raw)
+    resolved_roots = [root.resolve() for root in roots]
+    for base in bases:
+        parts = _operand_abs_path(raw, base).parts
+        for glob in protected_globs:
+            fixed = literal_glob_prefix(glob)[0]
+            if any(root.joinpath(*fixed).parts[: len(parts)] == parts for root in resolved_roots):
+                return _ProtectedHit(glob, removed=raw)
     return None
+
+
+def _operand_abs_path(raw: str, base: Path) -> Path:
+    # Resolve symlinks in the parent only: removing a symlink removes the link, not its target.
+    head, name = os.path.split(os.path.normpath(os.path.join(base, os.path.expanduser(raw))))
+    return Path(os.path.realpath(head), name)
 
 
 def _mv_sources(args: Sequence[str]) -> list[str]:
@@ -1068,13 +1072,26 @@ def _segment_mutator_hit(
     argv: Sequence[str],
     protected_globs: Sequence[str],
     roots: Sequence[Path],
-    cwd: Path | None = None,
+    here: _ShellDir,
 ) -> _ProtectedHit | None:
+    cwd = here.resolve_from
+    # Before any `cd` a relative operand is read from the repo root, the long-standing default,
+    # and also from the shell's real directory, so `rm -rf ..` in a subdirectory counts.
+    bases = [
+        base
+        for base in dict.fromkeys((cwd or (roots[0] if roots else None), here.cd_from))
+        if base is not None
+    ]
+
     def _overwritten(tok: str) -> _ProtectedHit | None:
         return _match_protected_token(tok, protected_globs, roots, cwd)
 
     def _removed(tok: str) -> _ProtectedHit | None:
-        return _overwritten(tok) or _protected_path_inside(tok, protected_globs, roots, cwd)
+        if hit := _overwritten(tok):
+            return hit
+        if not roots:
+            return None
+        return _protected_path_inside(tok, protected_globs, roots, bases)
 
     def _first(
         tokens: Sequence[str],
@@ -1236,11 +1253,7 @@ def _bash_targets_protected(
         if nested is not None:
             hit = _bash_targets_protected(nested, protected_globs, roots, _depth + 1, here=here)
         else:
-            hit = (
-                _segment_mutator_hit(argv, protected_globs, roots, here.resolve_from)
-                if argv
-                else None
-            )
+            hit = _segment_mutator_hit(argv, protected_globs, roots, here) if argv else None
         if hit is not None:
             return hit
 
