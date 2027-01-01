@@ -571,6 +571,50 @@ def test_protected_path_guard_matches_a_leading_wildcard_glob_file_by_file(
 
 
 @pytest.mark.parametrize(
+    ("command", "cwd", "removed"),
+    [
+        ("rm -rf ..", "sub", ".."),
+        ("rm -rf ../.invaris", "sub", "../.invaris"),
+        ("rm -rf ..", ".", ".."),
+        ("rm -rf ../py-up", ".", "../py-up"),
+        ("rm -rf {repo}", ".", "{repo}"),
+        ("rm -rf {repo}/", "sub", "{repo}/"),
+        ("rm -rf {parent}", ".", "{parent}"),
+        ("rm -rf /", ".", "/"),
+        ("rm -rf ~", ".", "~"),
+        ("rm -rf ~/py-up", "sub", "~/py-up"),
+    ],
+)
+def test_protected_path_guard_blocks_removing_the_repo_root_or_an_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, cwd: str, removed: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-up", PY_CONTRACT)
+    (repo / "sub").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = {"repo": str(repo), "parent": str(tmp_path)}
+    payload = {
+        "tool_name": "Bash",
+        "cwd": str(repo / cwd),
+        "tool_input": {"command": command.format(**paths)},
+    }
+    allowed, reason, _ = evaluate_claude_pre_tool_use(payload, Path("."), repo_explicit=False)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed.format(**paths)}`, which covers "
+        "protected path `.invaris/contract.toml` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize("command", ["rm -rf ../other", "rm -rf {parent}/other", "rm -rf /tmp/x"])
+def test_protected_path_guard_allows_removing_outside_the_repo(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-out", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command.format(parent=tmp_path), use_cwd=True)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "rm -rf node_modules dist",
