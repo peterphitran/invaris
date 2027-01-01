@@ -1343,6 +1343,64 @@ def test_adapter_probe_is_ok_when_any_component_resolves(
     assert "`vitest`" in (probe.missing_reason or "")
 
 
+UNINSTALLED_DEPS = (
+    '{"dependencies": {"discord.js": "^14.0.0"}, '
+    '"devDependencies": {"typescript": "^5.4.0", "@biomejs/biome": "^1.8.0"}}'
+)
+
+
+def uninstalled_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *files: str,
+    deps: str = UNINSTALLED_DEPS,
+) -> Rig:
+    """A checkout whose package.json declares dependencies that were never installed."""
+    rig = make_rig(tmp_path, deps=deps)
+    shutil.rmtree(rig.repo / "node_modules")
+    for name in files:
+        (rig.repo / name).write_text("{}\n", encoding="utf-8")
+    if files:
+        _git(rig.repo, "add", *files)
+        _git(rig.repo, "commit", "-m", "tooling")
+    hermetic_path(tmp_path, monkeypatch)
+    return rig
+
+
+@pytest.mark.parametrize(
+    ("lockfile", "install"),
+    [
+        ("bun.lock", "bun install"),
+        ("bun.lockb", "bun install"),
+        ("pnpm-lock.yaml", "pnpm install"),
+        ("yarn.lock", "yarn install"),
+        ("package-lock.json", "npm install"),
+        (None, "npm install"),
+    ],
+)
+def test_adapter_probe_names_the_install_command_when_dependencies_are_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lockfile: str | None, install: str
+) -> None:
+    rig = uninstalled_rig(tmp_path, monkeypatch, *([lockfile] if lockfile else []))
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
+    assert not probe.ok
+    reason = probe.missing_reason or ""
+    assert reason.startswith("package.json dependencies are not installed (no node_modules; ")
+    assert reason.endswith(f"; run `{install}`")
+
+
+def test_adapter_probe_keeps_tool_reasons_without_declared_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = uninstalled_rig(tmp_path, monkeypatch, deps='{"name": "bare"}')
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
+    assert not probe.ok
+    assert probe.missing_reason == (
+        "`tsc` was not found in node_modules/.bin or on PATH; "
+        "no vitest or jest (or bun) test runner detected"
+    )
+
+
 def gate1_snapshot(rig: Rig) -> Snapshot:
     return snapshot_for(
         rig.repo,
@@ -1512,6 +1570,61 @@ def test_verify_patch_staged_finds_tools_installed_only_in_node_modules(
     verdict = run_funnel(rig, 1, staged=True)
     assert verdict["verdict"] == PASS, verdict
     assert verdict["gates"]["typescript:gate1_behavior_coverage"].startswith(PASS)
+
+
+def test_verify_patch_reports_uninstalled_dependencies_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = uninstalled_rig(tmp_path, monkeypatch, "bun.lock", "biome.json")
+    bun = tmp_path / "shims" / "bun"
+    bun.write_text("#!/bin/sh\necho 1.2.0\n", encoding="utf-8")
+    bun.chmod(bun.stat().st_mode | stat.S_IXUSR)
+    rig.write_patch()
+    verdict = run_funnel(rig, 1, all_gates=True)
+    assert verdict["verdict"] == INCONCLUSIVE, verdict
+    assert [(f["rule"], f["attribution"], f["summary"]) for f in verdict["findings"]] == [
+        (
+            "toolchain_missing",
+            "environment",
+            "package.json dependencies are not installed "
+            "(no node_modules; `tsc`, `biome` not found); run `bun install`",
+        )
+    ]
+    assert verdict["gates"]["typescript:gate0_static_integrity"] == "INCONCLUSIVE (tsc, biome)"
+
+
+def test_verify_patch_gate0_run_ignores_an_uninstalled_test_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    hermetic_path(tmp_path, monkeypatch)
+    (rig.repo / "node_modules" / ".bin" / "tsc").rename(tmp_path / "shims" / "tsc")
+    shutil.rmtree(rig.repo / "node_modules")
+    gate0 = run_funnel(rig, 0)
+    assert gate0["verdict"] == PASS, gate0
+    gate1 = run_funnel(rig, 1)
+    assert gate1["verdict"] == INCONCLUSIVE, gate1
+    assert [(f["rule"], f["summary"]) for f in gate1["findings"]] == [
+        (
+            "toolchain_missing",
+            "package.json dependencies are not installed "
+            "(no node_modules; `vitest` not found); run `npm install`",
+        )
+    ]
+
+
+def test_verify_patch_uses_path_tools_when_node_modules_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    hermetic_path(tmp_path, monkeypatch)
+    for tool in (rig.repo / "node_modules" / ".bin").iterdir():
+        tool.rename(tmp_path / "shims" / tool.name)
+    shutil.rmtree(rig.repo / "node_modules")
+    verdict = run_funnel(rig, 1)
+    assert verdict["verdict"] == PASS, verdict
 
 
 def test_verify_patch_gate1_inconclusive_when_runner_crashes_or_reports_no_coverage(
