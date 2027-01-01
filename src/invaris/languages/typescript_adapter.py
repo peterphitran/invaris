@@ -176,7 +176,6 @@ def _missing_tool_reason(name: str) -> str:
 
 
 def _unresolved_reason(repo_root: Path, names: Sequence[str], reasons: Sequence[str]) -> str:
-    """Join why tools are missing, or name the install command when dependencies are missing."""
     if names and dependencies_not_installed(repo_root):
         listed = ", ".join(f"`{name}`" for name in names)
         return (
@@ -188,8 +187,6 @@ def _unresolved_reason(repo_root: Path, names: Sequence[str], reasons: Sequence[
 
 @dataclass(frozen=True)
 class GateCommands:
-    """The typecheck, lint and test commands Gates 0 and 1 run, before resolution."""
-
     typecheck: tuple[str, ...] | None
     lint: LintCommand | None
     test: TestCommand
@@ -198,7 +195,6 @@ class GateCommands:
 def plan_gate_commands(
     repo_root: Path, contract: Contract, env: Mapping[str, str] | None
 ) -> GateCommands:
-    """Plan the commands the gates run; typecheck is None without a tsconfig or contract entry."""
     command, configured = typecheck_command(contract)
     return GateCommands(
         typecheck=command if configured or (repo_root / TSCONFIG).is_file() else None,
@@ -845,10 +841,6 @@ class TypeScriptLanguageAdapter:
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        """Fail when no planned tool resolves, or a Gate 0 tool is missing with no node_modules.
-
-        A missing test runner alone does not block Gate 0: Gate 1 probes it before it runs.
-        """
         repo_root = snapshot.repo_root
         roots = _prepare_roots(snapshot)
         plan = plan_gate_commands(repo_root, contract, env)

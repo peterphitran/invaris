@@ -1355,7 +1355,6 @@ def uninstalled_rig(
     *files: str,
     deps: str = UNINSTALLED_DEPS,
 ) -> Rig:
-    """A checkout whose package.json declares dependencies that were never installed."""
     rig = make_rig(tmp_path, deps=deps)
     shutil.rmtree(rig.repo / "node_modules")
     for name in files:

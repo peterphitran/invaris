@@ -189,13 +189,11 @@ def _declared_dependencies(package: Mapping[str, object]) -> set[str]:
 
 
 def dependencies_not_installed(repo_root: Path) -> bool:
-    """Return True when package.json declares dependencies but no node_modules holds them."""
     declared = _declared_dependencies(read_package_json(repo_root))
     return bool(declared) and not (repo_root / NODE_MODULES).is_dir()
 
 
 def install_command(repo_root: Path) -> str:
-    """Return the install command for the lockfile, else the packageManager field, else npm's."""
     for lockfile, command in INSTALL_COMMANDS:
         if (repo_root / lockfile).is_file():
             return command
