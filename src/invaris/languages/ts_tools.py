@@ -195,12 +195,14 @@ def dependencies_not_installed(repo_root: Path) -> bool:
 
 
 def install_command(repo_root: Path) -> str:
-    """Return the install command for the repo's lockfile, else npm's."""
+    """Return the install command for the lockfile, else the packageManager field, else npm's."""
     for lockfile, command in INSTALL_COMMANDS:
         if (repo_root / lockfile).is_file():
             return command
     by_manager = {command.split()[0]: command for _lockfile, command in INSTALL_COMMANDS}
-    return by_manager["npm"]
+    declared = read_package_json(repo_root).get("packageManager")
+    manager = declared.partition("@")[0].lower() if isinstance(declared, str) else ""
+    return by_manager.get(manager, by_manager["npm"])
 
 
 def detect_test_command(
