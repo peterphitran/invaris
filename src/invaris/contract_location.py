@@ -15,19 +15,19 @@ _SELF_IGNORING_GITIGNORE = INVARIS_GITIGNORE + ".gitignore\n"
 @dataclass(frozen=True)
 class ContractLocation:
     repo_root: Path
-    home: Path
+    contract_checkout: Path
 
     @property
     def path(self) -> Path:
-        return self.home / CONTRACT_REL_PATH
+        return self.contract_checkout / CONTRACT_REL_PATH
 
     @property
     def borrowed(self) -> bool:
-        return self.home != self.repo_root
+        return self.contract_checkout != self.repo_root
 
     @property
     def checkouts(self) -> tuple[Path, ...]:
-        return (self.repo_root, self.home) if self.borrowed else (self.repo_root,)
+        return (self.repo_root, self.contract_checkout) if self.borrowed else (self.repo_root,)
 
 
 def _main_checkout_of(repo_root: Path) -> Path | None:
