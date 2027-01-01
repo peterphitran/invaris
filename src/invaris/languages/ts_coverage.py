@@ -311,8 +311,9 @@ def _test_failure(
 ) -> TestFailure:
     detail = _split_first_line(message)[0]
     assertion = _read_assertion(message) if kind != "suite" else None
-    label = (f"{name}: {detail}" if detail else name)[:240]
+    identity = (f"{name}: {detail}" if detail else name)[:240]
     note = _assertion_note(assertion)
+    summary = f"{identity}; {note}" if note else identity
     sample = rerunnable.filter_name if rerunnable is not None else name
     finding_kind: FindingKind = "collection_error" if kind == "suite" else "test_failure"
     finding = Finding(
@@ -321,9 +322,9 @@ def _test_failure(
         attribution="patch_introduced",
         location=rel,
         rule=rule,
-        summary=(f"{label}; {note}" if note else label)[:240],
+        summary=summary[:240],
         file_path=rel,
-        root_cause_hash=make_root_cause_hash("1", finding_kind, rule, rel, label),
+        root_cause_hash=make_root_cause_hash("1", finding_kind, rule, rel, identity),
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
         assertion=assertion,
     )
