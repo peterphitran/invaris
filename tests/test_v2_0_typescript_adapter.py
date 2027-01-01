@@ -846,6 +846,7 @@ def test_build_test_argv_for_vitest_and_jest(tmp_path: Path) -> None:
     assert vitest[:2] == ["/bin/vitest", "run"]
     assert "--coverage" in vitest and f"--coverage.reportsDirectory={cov}" in vitest
     assert f"--outputFile={results}" in vitest and vitest[-1] == "a.test.ts"
+    assert "--reporter=default" in vitest and "--reporter=json" in vitest
     preset = build_test_argv(
         ["npx", "vitest", "run", "--dir", "web"], "vitest", ["a"], results, None
     )

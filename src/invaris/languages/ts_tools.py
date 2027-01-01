@@ -268,7 +268,7 @@ def build_test_argv(
         if "run" not in argv:
             position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
             argv.insert(position + 1, "run")
-        argv += ["--reporter=json", f"--outputFile={results_file}"]
+        argv += ["--reporter=default", "--reporter=json", f"--outputFile={results_file}"]
         if coverage_dir is not None:
             argv += [
                 "--coverage",
