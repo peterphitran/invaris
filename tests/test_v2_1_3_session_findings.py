@@ -119,7 +119,7 @@ def test_risk_tier_prefers_high_then_a_named_file_then_a_pattern(path: str, tier
 def test_init_entrypoint_change_passes_gate1_without_tests(tmp_path: Path) -> None:
     rig = make_rig(
         tmp_path,
-        deps='{"main": "web/seed.ts", "devDependencies": {"vitest": "^1.6.0"}}',
+        deps='{"scripts": {"start": "bun web/seed.ts"}, "devDependencies": {"vitest": "^1.6.0"}}',
     )
     _edit_contract(rig, 'high = ["web/**"]', "high = []")
     _edit_contract(rig, 'medium = ["src/**"]', 'medium = ["web/**"]')

@@ -100,7 +100,6 @@ def test_polyglot_init_repo_detects_python_ts_bun_and_rust(tmp_path: Path) -> No
 
 
 def _init_ts_low_tier(tmp_path: Path, package_json: str) -> tuple[str, ...]:
-    (tmp_path / "outside.ts").write_text("export {};\n", encoding="utf-8")
     repo = _init_git(tmp_path, "ts-entry")
     (repo / "package.json").write_text(package_json, encoding="utf-8")
     (repo / "tsconfig.json").write_text("{}\n", encoding="utf-8")
@@ -116,16 +115,14 @@ def _init_ts_low_tier(tmp_path: Path, package_json: str) -> tuple[str, ...]:
     [
         ('{"scripts": {"start": "bun run src/index.ts"}}', ("src/index.ts",)),
         ('{"scripts": {"start": "bun --watch run ./src/index.ts"}}', ("src/index.ts",)),
+        ('{"scripts": {"start": "bun run \'src/index.ts\'"}}', ("src/index.ts",)),
         ('{"scripts": {"start": "tsx src/main.ts"}}', ("src/main.ts",)),
+        ('{"scripts": {"start": "tsx watch src/main.ts"}}', ("src/main.ts",)),
         ('{"scripts": {"start": "NODE_ENV=production node src/main.ts"}}', ("src/main.ts",)),
-        ('{"main": "./src/index.ts"}', ("src/index.ts",)),
-        ('{"module": "src/index.ts"}', ("src/index.ts",)),
-        ('{"bin": "src/cli.ts"}', ("src/cli.ts",)),
-        ('{"bin": {"a": "src/cli.ts", "b": "./src/main.ts"}}', ("src/cli.ts", "src/main.ts")),
         (
             '{"main": "src/index.ts", "module": "./src/index.ts", "bin": "src/cli.ts", '
-            '"scripts": {"start": "bun src/index.ts"}}',
-            ("src/index.ts", "src/cli.ts"),
+            '"scripts": {"start": "bun src/main.ts"}}',
+            ("src/main.ts",),
         ),
     ],
 )
@@ -141,7 +138,11 @@ def test_init_puts_the_typescript_entrypoint_in_the_low_tier(
         "{}",
         "not json",
         "[]",
-        '{"main": 1, "module": null, "bin": ["src/cli.ts"], "scripts": {"start": 2}}',
+        '{"main": "./src/index.ts"}',
+        '{"module": "src/index.ts"}',
+        '{"bin": "src/cli.ts"}',
+        '{"bin": {"a": "src/cli.ts", "b": "./src/main.ts"}}',
+        '{"scripts": {"start": 2}}',
         '{"scripts": ["bun src/index.ts"]}',
         '{"scripts": {"dev": "bun src/index.ts"}}',
         '{"scripts": {"start": "node dist/index.js"}}',
@@ -149,15 +150,24 @@ def test_init_puts_the_typescript_entrypoint_in_the_low_tier(
         '{"scripts": {"start": "bun run serve"}}',
         '{"scripts": {"start": "bun build src/index.ts"}}',
         '{"scripts": {"start": "bun src/index.ts && bun src/main.ts"}}',
+        '{"scripts": {"start": "node -r ./src/main.ts src/index.ts"}}',
         '{"scripts": {"start": "node --import ./src/main.ts src/index.ts"}}',
-        '{"main": "src"}',
-        '{"main": ""}',
-        '{"main": "../outside.ts"}',
-        '{"bin": "bin/run.sh"}',
+        '{"scripts": {"start": "bun src/index.ts \'unclosed"}}',
+        '{"scripts": {"start": "bun src/missing.ts"}}',
+        '{"scripts": {"start": "bun src"}}',
+        '{"scripts": {"start": "bun bin/run.sh"}}',
     ],
 )
 def test_init_adds_no_entrypoint_it_cannot_tell(tmp_path: Path, package_json: str) -> None:
     assert _init_ts_low_tier(tmp_path, package_json) == ("scripts/**", "docs/**")
+
+
+def test_init_adds_no_entrypoint_outside_the_repo(tmp_path: Path) -> None:
+    (tmp_path / "outside.ts").write_text("export {};\n", encoding="utf-8")
+
+    low = _init_ts_low_tier(tmp_path, '{"scripts": {"start": "bun ../outside.ts"}}')
+
+    assert low == ("scripts/**", "docs/**")
 
 
 def test_invaris_gitignore_initial_creation_exempt_but_tracked_edits_blocked(
