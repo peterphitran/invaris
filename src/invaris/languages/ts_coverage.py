@@ -208,7 +208,7 @@ class TestFailure:
     __test__ = False
 
     finding: Finding
-    test: TestId | None
+    rerunnable: TestId | None
 
 
 @dataclass(frozen=True)
@@ -247,10 +247,10 @@ def _first_line(messages: object) -> str:
 
 
 def _test_failure(
-    rel: str, name: str, detail: str, kind: str, rule: str, test: TestId | None
+    rel: str, name: str, detail: str, kind: str, rule: str, rerunnable: TestId | None
 ) -> TestFailure:
     label = f"{name}: {detail}" if detail else name
-    sample = test.filter_name if test is not None else name
+    sample = rerunnable.filter_name if rerunnable is not None else name
     finding = Finding(
         gate=1,
         kind="collection_error" if kind == "suite" else "test_failure",
@@ -261,7 +261,7 @@ def _test_failure(
         file_path=rel,
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
     )
-    return TestFailure(finding, test)
+    return TestFailure(finding, rerunnable)
 
 
 def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
@@ -370,9 +370,9 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
             failing_files.append(rel)
         if len(failures) < MAX_FAILURE_FINDINGS:
             detail = _first_line(problem.attrib.get("message") or problem.text or "")
-            test = TestId(rel, " ".join((*describes, tc_name))) if rel else None
+            rerunnable = TestId(rel, " ".join((*describes, tc_name))) if rel else None
             failures.append(
-                _test_failure(rel or "tests", name, detail, "test", "test_failure", test)
+                _test_failure(rel or "tests", name, detail, "test", "test_failure", rerunnable)
             )
     return TestResults(total, passed, failed, 0, failures, failing_files, failing_tests)
 

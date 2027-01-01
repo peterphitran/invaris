@@ -585,9 +585,9 @@ def _with_repro_commands(
     out: list[Finding] = []
     for failure in failures:
         finding = failure.finding
-        if failure.test is not None:
+        if failure.rerunnable is not None:
             repro = build_repro_command(
-                command, runner.kind, failure.test.file, failure.test.filter_name
+                command, runner.kind, failure.rerunnable.file, failure.rerunnable.filter_name
             )
             finding = replace(finding, minimal_cmd=repro)
         out.append(finding)
