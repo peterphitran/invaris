@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -405,12 +406,13 @@ def test_live_bun_gate1_and_gate2_end_to_end(tmp_path: Path) -> None:
     assert any("gate2" in k for k in payload["gates"]), payload["gates"]
 
 
-def _live_bun_ts_repo(tmp_path: Path, scripts: str = '"test": "bun test"') -> Path:
+def _live_bun_ts_repo(tmp_path: Path, start: str | None = None) -> Path:
     repo = _init_git(tmp_path, "live-bun-ts")
     (repo / "src").mkdir()
     (repo / "tests").mkdir()
+    scripts = {"test": "bun test"} if start is None else {"start": start, "test": "bun test"}
     (repo / "package.json").write_text(
-        f'{{"name": "live-bun-ts", "type": "module", "scripts": {{{scripts}}}}}\n',
+        json.dumps({"name": "live-bun-ts", "type": "module", "scripts": scripts}) + "\n",
         encoding="utf-8",
     )
     (repo / "bun.lock").write_text("{}\n", encoding="utf-8")
@@ -490,7 +492,7 @@ def test_live_bun_gate1_still_flags_runtime_code_no_test_loads(tmp_path: Path) -
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="bun binary not available on PATH")
 def test_live_bun_gate1_passes_a_change_to_the_entrypoint_init_found(tmp_path: Path) -> None:
-    repo = _live_bun_ts_repo(tmp_path, '"start": "bun run src/main.ts", "test": "bun test"')
+    repo = _live_bun_ts_repo(tmp_path, start="bun run src/main.ts")
     (repo / "src" / "main.ts").write_text(
         'import { area } from "./area.ts";\n\nconsole.log(area({ side: 2 }));\n',
         encoding="utf-8",
