@@ -164,6 +164,29 @@ def test_claude_stop_hook_tells_a_new_session_again_that_a_repo_has_no_contract(
     assert capsys.readouterr().err == NO_CONTRACT_NOTICE * 2
 
 
+def test_claude_stop_hook_tells_sessions_taking_turns_only_once_each(
+    no_contract_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for session_id in ("s1", "s2"):
+        assert _stop_in(no_contract_repo, {"session_id": session_id}, monkeypatch) == 2
+    capsys.readouterr()
+
+    for session_id in ("s1", "s2", "s1"):
+        assert _stop_in(no_contract_repo, {"session_id": session_id}, monkeypatch) == 0
+        assert capsys.readouterr() == ("", ""), session_id
+
+
+@pytest.mark.parametrize("payload", [{}, {"session_id": ""}, {"session_id": 7}])
+def test_claude_stop_hook_does_not_block_a_stop_without_a_session_id(
+    no_contract_repo: Path,
+    payload: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _stop_in(no_contract_repo, payload, monkeypatch) == 0
+    assert capsys.readouterr() == ("", "")
+
+
 def test_claude_stop_hook_stays_silent_outside_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
