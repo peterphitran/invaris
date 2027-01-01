@@ -260,11 +260,6 @@ def _split_first_line(message: str) -> tuple[str, list[str]]:
 
 
 def _read_assertion(message: str) -> Assertion | None:
-    """Read the diff, or the expected and received values, that follow a matcher's first line.
-
-    Bun and Jest print a diff with a `- Expected  - 1` and `+ Received  + 1` legend, or
-    `Expected: 4` and `Received: 3`. Returns None when the message has neither.
-    """
     body = takewhile(lambda line: not _STACK_LINE_RE.match(line), _split_first_line(message)[1])
     lines = [line.rstrip() for line in body]
     return _read_diff(lines) or _read_values(lines)
@@ -279,7 +274,6 @@ def _read_diff(lines: list[str]) -> AssertionDiff | None:
 
 
 def _read_values(lines: list[str]) -> AssertionValues | None:
-    """Read each side's first value line and the non-blank lines it runs on to."""
     values: dict[str, str] = {}
     for index, line in enumerate(lines):
         match = _VALUE_LINE_RE.match(line)

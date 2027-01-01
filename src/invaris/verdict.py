@@ -69,16 +69,12 @@ def make_root_cause_hash(*parts: str) -> str:
 
 @dataclass(frozen=True)
 class AssertionValues:
-    """The expected and received values a failed assertion printed."""
-
     expected: str
     received: str
 
 
 @dataclass(frozen=True)
 class AssertionDiff:
-    """The diff a failed assertion printed: `-` lines expected, `+` lines received."""
-
     diff: str
 
 
@@ -86,7 +82,6 @@ Assertion = AssertionValues | AssertionDiff
 
 
 def assertion_from_dict(data: object) -> Assertion | None:
-    """Rebuild a cached `Finding.assertion`; anything else, such as no value, is None."""
     if not isinstance(data, dict):
         return None
     if isinstance(data.get("diff"), str):
