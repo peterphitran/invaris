@@ -348,3 +348,31 @@ def test_json_failures_carry_values_only_when_the_message_lists_them(tmp_path: P
     assert long.findings[0].summary == (
         f"tokens counts: expect(received).toBe(expected); expected {'x' * 77}..., received 1"
     )
+
+
+def test_finding_detail_shows_the_expected_and_received_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _bun_rig(tmp_path)
+    verdict = _failed_bun_verdict(rig)
+    finding = _finding(verdict, "counts tokens")
+    capsys.readouterr()
+
+    rc = cli_main(
+        [
+            "query",
+            "finding_detail",
+            "--repo",
+            str(rig.repo),
+            "--run-id",
+            verdict["run_id"],
+            "--finding-id",
+            finding["id"],
+        ]
+    )
+    query = capsys.readouterr()
+
+    assert rc == 0, query.err
+    metadata = json.loads(query.out)["metadata"]
+    assert (metadata.get("expected"), metadata.get("received")) == ("4", "3")
+    assert finding["summary"].endswith("; expected 4, received 3")
