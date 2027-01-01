@@ -37,7 +37,8 @@ from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
 from invaris.paths import literal_glob_prefix, strip_dot_slash, to_repo_rel_posix
 
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
-_SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
+_SIMPLE_MUTATORS = frozenset({"tee", "rm", "unlink", "mv", "truncate", "touch"})
+_REMOVERS = frozenset({"rm", "unlink"})
 _GIT_MUTATORS = frozenset({"checkout", "restore", "rm", "mv"})
 _INLINE_WRITE_RE = re.compile(
     r"(?:\.(?:write(?:_text|_bytes|lines)?|unlink|truncate)\s*\("
@@ -1062,6 +1063,25 @@ def _mv_sources(args: Sequence[str]) -> list[str]:
     return operands if target_given else operands[:-1]
 
 
+def _find_deleted_roots(args: Sequence[str]) -> list[str]:
+    """Return the start paths of a find that deletes what it finds, with -delete or -exec rm."""
+    deletes = any(
+        tok == "-delete"
+        or (tok in ("-exec", "-execdir", "-ok", "-okdir") and _bin_name(nxt) in _REMOVERS)
+        for tok, nxt in zip(args, [*args[1:], ""], strict=True)
+    )
+    if not deletes:
+        return []
+    roots: list[str] = []
+    for tok in args:
+        if tok in ("-H", "-L", "-P") and not roots:
+            continue
+        if tok.startswith("-") or tok in ("(", "!"):
+            break
+        roots.append(tok)
+    return roots or ["."]
+
+
 def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
     """Return the files an in-place sed, perl or ruby edit writes, leaving out its script.
 
@@ -1149,7 +1169,9 @@ def _segment_mutator_hit(
     if head == "mv":
         return _first(_mv_sources(args), _removed, skip_flags=False) or _first(args)
     if head in _SIMPLE_MUTATORS:
-        return _first(args, _removed if head == "rm" else _overwritten)
+        return _first(args, _removed if head in _REMOVERS else _overwritten)
+    if head == "find":
+        return _first(_find_deleted_roots(args), _removed, skip_flags=False)
     if head == "cp":
         pos = [tok for tok in args if not tok.startswith("-")]
         if len(pos) < 2:
