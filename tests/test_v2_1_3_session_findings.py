@@ -295,6 +295,18 @@ def test_linked_worktree_with_its_own_contract_keeps_it(tmp_path: Path) -> None:
     assert _skip_findings(worktree) == ["src/db.test.ts:2"]
 
 
+def test_stop_hook_checks_a_linked_worktree_against_the_main_checkout_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=False)
+    worktree = _worktree_of(repo, tmp_path)
+    (worktree / "src" / "config.ts").write_text("export const port = 2;\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert _guard_stop(None, {"cwd": str(worktree / "src")}, monkeypatch) == 2
+    assert "invaris verify --phase final --json" in capsys.readouterr().err
+
+
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli_main(["--help"])
