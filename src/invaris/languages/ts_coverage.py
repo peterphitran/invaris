@@ -226,7 +226,10 @@ def _first_line(messages: object) -> str:
     return ""
 
 
-def _test_failure(rel: str, name: str, detail: str, kind: str, rule: str) -> Finding:
+def _test_failure(
+    rel: str, name: str, detail: str, kind: str, rule: str, full_name: str = ""
+) -> Finding:
+    """Build a failure finding; `full_name` is the runner's test name when `name` differs."""
     label = f"{name}: {detail}" if detail else name
     return Finding(
         gate=1,
@@ -236,7 +239,7 @@ def _test_failure(rel: str, name: str, detail: str, kind: str, rule: str) -> Fin
         rule=rule,
         summary=label[:240],
         file_path=rel,
-        sample_tests=[f"{rel}::{name}"] if kind != "suite" else [],
+        sample_tests=[f"{rel}::{full_name or name}"] if kind != "suite" else [],
     )
 
 
@@ -346,7 +349,10 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
             failing_files.append(rel)
         if len(findings) < MAX_FAILURE_FINDINGS:
             detail = _first_line(problem.attrib.get("message") or problem.text or "")
-            findings.append(_test_failure(rel or "tests", name, detail, "test", "test_failure"))
+            full_name = " ".join((*describes, tc_name))
+            findings.append(
+                _test_failure(rel or "tests", name, detail, "test", "test_failure", full_name)
+            )
     return TestResults(total, passed, failed, 0, findings, failing_files, failing_tests)
 
 
