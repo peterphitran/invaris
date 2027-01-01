@@ -196,6 +196,26 @@ def parse_v8_coverage_json(payload: str, repo_root: Path) -> CoverageReport:
 
 
 @dataclass(frozen=True)
+class TestId:
+    """A test as its runner's `-t` filter finds it: its file and its full name."""
+
+    __test__ = False
+
+    file: str
+    filter_name: str
+
+
+@dataclass(frozen=True)
+class TestFailure:
+    """A failure finding and, when the runner can rerun it alone, the test that failed."""
+
+    __test__ = False
+
+    finding: Finding
+    test: TestId | None
+
+
+@dataclass(frozen=True)
 class TestResults:
     __test__ = False
 
@@ -203,13 +223,17 @@ class TestResults:
     passed: int
     failed: int
     suite_errors: int
-    findings: list[Finding] = field(default_factory=list)
+    failures: list[TestFailure] = field(default_factory=list)
     failing_files: list[str] = field(default_factory=list)
     failing_tests: list[str] = field(default_factory=list)
 
     @property
     def any_failure(self) -> bool:
         return self.failed > 0 or self.suite_errors > 0
+
+    @property
+    def findings(self) -> list[Finding]:
+        return [failure.finding for failure in self.failures]
 
 
 def _first_line(messages: object) -> str:
@@ -227,11 +251,12 @@ def _first_line(messages: object) -> str:
 
 
 def _test_failure(
-    rel: str, name: str, detail: str, kind: str, rule: str, full_name: str = ""
-) -> Finding:
-    """Build a failure finding; `full_name` is the runner's test name when `name` differs."""
+    rel: str, name: str, detail: str, kind: str, rule: str, test: TestId | None
+) -> TestFailure:
+    """Build a failure; `test` is the test to rerun alone, and names the sample test."""
     label = f"{name}: {detail}" if detail else name
-    return Finding(
+    sample = test.filter_name if test is not None else name
+    finding = Finding(
         gate=1,
         kind="collection_error" if kind == "suite" else "test_failure",
         attribution="patch_introduced",
@@ -239,8 +264,9 @@ def _test_failure(
         rule=rule,
         summary=label[:240],
         file_path=rel,
-        sample_tests=[f"{rel}::{full_name or name}"] if kind != "suite" else [],
+        sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
     )
+    return TestFailure(finding, test)
 
 
 def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
@@ -248,7 +274,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
     suites = data.get("testResults")
     if not isinstance(suites, list):
         raise CoverageFormatError("test results are missing `testResults`")
-    findings: list[Finding] = []
+    failures: list[TestFailure] = []
     failing_files: list[str] = []
     failing_tests: list[str] = []
     total = passed = failed = suite_errors = 0
@@ -272,32 +298,34 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
             failed += 1
             suite_failed = True
             failing_tests.append(f"{rel}::{name}")
-            if len(findings) < MAX_FAILURE_FINDINGS:
-                findings.append(
+            if len(failures) < MAX_FAILURE_FINDINGS:
+                failures.append(
                     _test_failure(
                         rel,
                         name,
                         _first_line(assertion.get("failureMessages")),
                         "test",
                         "test_failure",
+                        TestId(rel, name) if rel else None,
                     )
                 )
         if str(suite.get("status", "")) == "failed" and not suite_failed:
             suite_errors += 1
             suite_failed = True
-            if len(findings) < MAX_FAILURE_FINDINGS:
-                findings.append(
+            if len(failures) < MAX_FAILURE_FINDINGS:
+                failures.append(
                     _test_failure(
                         rel,
                         "test suite failed to run",
                         _first_line(suite.get("message")),
                         "suite",
                         "collection_error",
+                        None,
                     )
                 )
         if suite_failed and rel not in failing_files:
             failing_files.append(rel)
-    return TestResults(total, passed, failed, suite_errors, findings, failing_files, failing_tests)
+    return TestResults(total, passed, failed, suite_errors, failures, failing_files, failing_tests)
 
 
 def _junit_testcases(
@@ -324,7 +352,7 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
         root = ET.fromstring(payload)
     except ET.ParseError as exc:
         raise CoverageFormatError(f"JUnit test results are not valid XML: {exc}") from exc
-    findings: list[Finding] = []
+    failures: list[TestFailure] = []
     failing_files: list[str] = []
     failing_tests: list[str] = []
     total = passed = failed = 0
@@ -347,13 +375,13 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
         failing_tests.append(label)
         if rel and rel not in failing_files:
             failing_files.append(rel)
-        if len(findings) < MAX_FAILURE_FINDINGS:
+        if len(failures) < MAX_FAILURE_FINDINGS:
             detail = _first_line(problem.attrib.get("message") or problem.text or "")
-            full_name = " ".join((*describes, tc_name))
-            findings.append(
-                _test_failure(rel or "tests", name, detail, "test", "test_failure", full_name)
+            test = TestId(rel, " ".join((*describes, tc_name))) if rel else None
+            failures.append(
+                _test_failure(rel or "tests", name, detail, "test", "test_failure", test)
             )
-    return TestResults(total, passed, failed, 0, findings, failing_files, failing_tests)
+    return TestResults(total, passed, failed, 0, failures, failing_files, failing_tests)
 
 
 def parse_test_summary_text(output: str) -> TestResults | None:
@@ -382,14 +410,16 @@ def parse_test_summary_text(output: str) -> TestResults | None:
         failing_tests = [m.group("name").strip() for m in _BUN_FAIL_LINE_RE.finditer(output)]
         suite_errors = errors if errors > 0 and not failing_tests else 0
         test_failures = max(0, failed - suite_errors) if suite_errors else failed
-        findings: list[Finding] = [
-            _test_failure("tests", name, "", "test", "test_failure")
+        failures: list[TestFailure] = [
+            _test_failure("tests", name, "", "test", "test_failure", None)
             for name in failing_tests[:MAX_FAILURE_FINDINGS]
         ]
-        if suite_errors and not findings:
-            findings.append(
-                _test_failure("tests", "test suite failed to run", "", "suite", "collection_error")
+        if suite_errors and not failures:
+            failures.append(
+                _test_failure(
+                    "tests", "test suite failed to run", "", "suite", "collection_error", None
+                )
             )
         total = passed + test_failures + suite_errors
-        return TestResults(total, passed, test_failures, suite_errors, findings, [], failing_tests)
+        return TestResults(total, passed, test_failures, suite_errors, failures, [], failing_tests)
     return None
