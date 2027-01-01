@@ -80,8 +80,6 @@ class Gate1FindingRecord:
 
 @dataclass(frozen=True)
 class LanguageFindingRecord:
-    """One finding of a language check persisted in `<language>.<check>.findings.json`."""
-
     root_cause_hash: str
     kind: str
     location: str
@@ -303,7 +301,6 @@ def serialize_language_findings(records: Sequence[LanguageFindingRecord]) -> str
 
 
 def read_language_findings(path: Path) -> list[LanguageFindingRecord]:
-    """Read a language check's findings file into typed `LanguageFindingRecord` objects."""
     rows = _read_json_list(path, "language findings artifact")
     return [LanguageFindingRecord.from_dict(row) for row in rows]
 

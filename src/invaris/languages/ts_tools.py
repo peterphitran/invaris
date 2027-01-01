@@ -258,7 +258,6 @@ def typecheck_command(contract: Contract) -> tuple[tuple[str, ...], bool]:
 
 
 def _run_once_command(command: Sequence[str], kind: RunnerKind) -> list[str]:
-    """Return `command` with the subcommand that runs the tests once: `vitest run`, `bun test`."""
     argv = list(command)
     if kind == "vitest" and "run" not in argv:
         position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
@@ -309,11 +308,8 @@ def build_test_argv(
 def build_repro_command(
     command: Sequence[str], kind: RunnerKind, target: str, test_name: str
 ) -> str:
-    """Return the shell command that reruns one test: its file, filtered to its exact full name.
-
-    All three runners match `-t` as a regular expression against the describe blocks and the
-    test name joined with spaces. The command starts with the variables Gate 1 sets, such as
-    `CI=true`, so it runs the test as Gate 1 did.
+    """All three runners match `-t` as a regular expression against the describe blocks and the
+    test name joined with spaces.
     """
     pattern = "^" + JS_REGEX_SPECIAL.sub(lambda m: "\\" + m.group(0), test_name) + "$"
     argv = [f"{name}={value}" for name, value in RUN_ENV.items()]

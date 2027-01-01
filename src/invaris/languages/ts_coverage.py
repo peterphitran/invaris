@@ -197,8 +197,6 @@ def parse_v8_coverage_json(payload: str, repo_root: Path) -> CoverageReport:
 
 @dataclass(frozen=True)
 class TestId:
-    """A test as its runner's `-t` filter finds it: its file and its full name."""
-
     __test__ = False
 
     file: str
@@ -207,8 +205,6 @@ class TestId:
 
 @dataclass(frozen=True)
 class TestFailure:
-    """A failure finding and, when the runner can rerun it alone, the test that failed."""
-
     __test__ = False
 
     finding: Finding
@@ -253,7 +249,6 @@ def _first_line(messages: object) -> str:
 def _test_failure(
     rel: str, name: str, detail: str, kind: str, rule: str, test: TestId | None
 ) -> TestFailure:
-    """Build a failure; `test` is the test to rerun alone, and names the sample test."""
     label = f"{name}: {detail}" if detail else name
     sample = test.filter_name if test is not None else name
     finding = Finding(
@@ -331,9 +326,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
 def _junit_testcases(
     element: ET.Element, describes: tuple[str, ...] = ()
 ) -> Iterator[tuple[ET.Element, tuple[str, ...]]]:
-    """Yield each testcase with the describe blocks around it, outermost first.
-
-    Bun nests one testsuite per describe block inside the file's testsuite, whose name is the
+    """Bun nests one testsuite per describe block inside the file's testsuite, whose name is the
     file. Its `classname` lists the blocks innermost first, so it is not used.
     """
     for child in element:

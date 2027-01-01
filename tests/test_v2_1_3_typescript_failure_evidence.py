@@ -87,7 +87,6 @@ def _bun_calls(rig: Rig) -> list[list[str]]:
 
 
 def _put_bun_on_path(rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Move `bun` out of node_modules onto PATH, where a Bun install puts it."""
     bin_dir = tmp_path / "bun-bin"
     bin_dir.mkdir()
     (rig.repo / "node_modules" / ".bin" / "bun").rename(bin_dir / "bun")

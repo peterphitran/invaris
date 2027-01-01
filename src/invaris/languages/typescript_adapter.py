@@ -572,7 +572,6 @@ def _probe_runner(
 
 
 def _repro_head(runner: ResolvedRunner, repo_root: Path) -> str:
-    """Name the runner as a shell in the repo finds it: a path inside the repo, else its name."""
     binary = Path(runner.argv[0])
     if binary.is_relative_to(repo_root):
         return binary.relative_to(repo_root).as_posix()
@@ -582,7 +581,6 @@ def _repro_head(runner: ResolvedRunner, repo_root: Path) -> str:
 def _with_repro_commands(
     failures: Sequence[TestFailure], runner: ResolvedRunner, repo_root: Path
 ) -> list[Finding]:
-    """Give each failure of a test the runner can rerun alone the command that reruns it."""
     command = [_repro_head(runner, repo_root), *runner.argv[1:]]
     out: list[Finding] = []
     for failure in failures:
