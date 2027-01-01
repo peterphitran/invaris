@@ -16,7 +16,6 @@ Claude Code PreToolUse hook semantics:
 
 from __future__ import annotations
 
-import itertools
 import os
 import re
 import shlex
@@ -933,21 +932,41 @@ def format_block_reason(blocked: BlockedCommand) -> str:
     )
 
 
-def _normalize_target_path(raw_path: str, repo_root: Path) -> str:
-    return to_repo_rel_posix(raw_path, repo_root, strip_fallback_slash=True)
+def _checkout_holding(target: str, roots: Sequence[Path]) -> Path:
+    """Return the first of `roots` that holds the absolute `target`, else the first root.
+
+    `roots` lists the worktree before the main checkout it borrows a contract from, so a
+    worktree nested in its main checkout, as Claude Code's `.claude/worktrees/<name>` is, is
+    checked as its own repo and not as a path under the main checkout's `.claude/`.
+    """
+    path = Path(target)
+    if path.is_absolute():
+        try:
+            resolved = path.resolve()
+            for root in roots:
+                if resolved.is_relative_to(root.resolve()):
+                    return root
+        except OSError:
+            pass
+    return roots[0]
+
+
+def _normalize_target_path(raw_path: str, roots: Sequence[Path]) -> str:
+    root = _checkout_holding(raw_path, roots)
+    return to_repo_rel_posix(raw_path, root, strip_fallback_slash=True)
 
 
 def _match_protected_token(
     raw: str,
     protected_globs: Sequence[str],
-    repo_root: Path | None = None,
+    roots: Sequence[Path] = (),
     cwd: Path | None = None,
 ) -> str | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
     if raw.startswith("/") or cwd is not None:
         target = raw if raw.startswith("/") else os.path.join(cwd or "", raw)
-        cleaned = to_repo_rel_posix(target, repo_root) if repo_root else ""
+        cleaned = to_repo_rel_posix(target, _checkout_holding(target, roots)) if roots else ""
         if not cleaned or cleaned.startswith("/"):
             return None
     else:
@@ -1000,13 +1019,13 @@ def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[
 def _segment_mutator_hit(
     argv: Sequence[str],
     protected_globs: Sequence[str],
-    repo_root: Path | None,
+    roots: Sequence[Path],
     cwd: Path | None = None,
 ) -> str | None:
     def _first(tokens: Sequence[str], *, skip_flags: bool = True) -> str | None:
         for tok in tokens:
             if not (skip_flags and tok.startswith("-")) and (
-                hit := _match_protected_token(tok, protected_globs, repo_root, cwd)
+                hit := _match_protected_token(tok, protected_globs, roots, cwd)
             ):
                 return hit
         return None
@@ -1037,20 +1056,20 @@ def _segment_mutator_hit(
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
-                return _inline_script_hit(args[i + 1], protected_globs, repo_root, cwd)
+                return _inline_script_hit(args[i + 1], protected_globs, roots, cwd)
     return None
 
 
 def _inline_script_hit(
     script: str,
     protected_globs: Sequence[str],
-    repo_root: Path | None,
+    roots: Sequence[Path],
     cwd: Path | None = None,
 ) -> str | None:
     if not _INLINE_WRITE_RE.search(script):
         return None
     for tok in re.findall(r"""[^\s'"`;&|><(),=:+]+""", script):
-        if hit := _match_protected_token(tok, protected_globs, repo_root, cwd):
+        if hit := _match_protected_token(tok, protected_globs, roots, cwd):
             return hit
     return None
 
@@ -1092,7 +1111,7 @@ def _segment_dir_change(segment: Sequence[str], base: Path | None) -> _DirChange
 def _bash_targets_protected(
     command: str,
     protected_globs: Sequence[str],
-    repo_root: Path | None = None,
+    roots: Sequence[Path] = (),
     _depth: int = 0,
     *,
     here: _ShellDir = _UNKNOWN_DIR,
@@ -1101,10 +1120,10 @@ def _bash_targets_protected(
         return None
     command, substitutions, scripts = _without_heredoc_bodies(command)
     for sub in substitutions:
-        if hit := _bash_targets_protected(sub, protected_globs, repo_root, _depth + 1):
+        if hit := _bash_targets_protected(sub, protected_globs, roots, _depth + 1):
             return hit
     for script in scripts:
-        if hit := _inline_script_hit(script, protected_globs, repo_root):
+        if hit := _inline_script_hit(script, protected_globs, roots):
             return hit
 
     and_or = _AndOrList(here)
@@ -1143,17 +1162,17 @@ def _bash_targets_protected(
                 and i + 1 < len(segment)
                 and (
                     hit := _match_protected_token(
-                        segment[i + 1], protected_globs, repo_root, here.resolve_from
+                        segment[i + 1], protected_globs, roots, here.resolve_from
                     )
                 )
             ):
                 return hit
         argv, nested = _unwrap_segment(segment)
         if nested is not None:
-            hit = _bash_targets_protected(nested, protected_globs, repo_root, _depth + 1, here=here)
+            hit = _bash_targets_protected(nested, protected_globs, roots, _depth + 1, here=here)
         else:
             hit = (
-                _segment_mutator_hit(argv, protected_globs, repo_root, here.resolve_from)
+                _segment_mutator_hit(argv, protected_globs, roots, here.resolve_from)
                 if argv
                 else None
             )
@@ -1176,7 +1195,7 @@ def _bash_targets_protected(
 
 
 def _protected_roots(contract_root: Path, contract: Contract) -> tuple[Path, ...]:
-    """Return the checkouts whose protected paths the guard checks.
+    """Return the checkouts whose protected paths the guard checks, the worktree first.
 
     A linked worktree that borrows its main checkout's contract must not edit it there either.
     """
@@ -1231,8 +1250,8 @@ def evaluate_claude_pre_tool_use(
             for ed in edits:
                 if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
                     candidates.append(ed["file_path"])
-        for raw, root in itertools.product(candidates, roots):
-            rel = _normalize_target_path(raw, root)
+        for raw in candidates:
+            rel = _normalize_target_path(raw, roots)
             if matches_any_glob(rel, protected):
                 blocked_path = rel
                 break
@@ -1240,10 +1259,7 @@ def evaluate_claude_pre_tool_use(
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
         here = _ShellDir(shell_cwd or contract_root.resolve())
-        for root in roots:
-            blocked_path = _bash_targets_protected(cmd, protected, root, here=here)
-            if blocked_path is not None:
-                break
+        blocked_path = _bash_targets_protected(cmd, protected, roots, here=here)
         if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
