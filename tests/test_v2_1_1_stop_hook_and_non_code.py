@@ -120,39 +120,58 @@ def test_claude_stop_hook_never_loops_and_blocks_unverified_code(
     assert err.startswith("invaris: ") and "invaris verify --phase final --json" in err
 
 
+@pytest.fixture
+def no_contract_repo(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Path:
+    repo = init_git_repo(tmp_path, "paper")
+    (repo / "model.py").write_text("x = 1\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "initial")
+    (repo / "model.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "sub").mkdir()
+    capsys.readouterr()
+    return repo
+
+
+def _stop_in(cwd: Path, payload: dict, monkeypatch: pytest.MonkeyPatch) -> int:
+    return _guard_stop(None, {"stop_hook_active": False, "cwd": str(cwd), **payload}, monkeypatch)
+
+
+NO_CONTRACT_NOTICE = (
+    "invaris: Invaris hooks are running, but this repo has no .invaris/contract.toml, "
+    "so nothing was verified. Tell the user: restore the project's contract if it was "
+    "deleted, run `invaris init` to create one, or remove the Invaris hooks if this repo "
+    "does not use Invaris. This hook will not block again in this session.\n"
+)
+
+
 def test_claude_stop_hook_tells_a_session_once_that_a_repo_has_no_contract(
+    no_contract_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _stop_in(no_contract_repo / "sub", {"session_id": "s1"}, monkeypatch) == 2
+    assert capsys.readouterr() == ("", NO_CONTRACT_NOTICE)
+
+    for cwd in (no_contract_repo, no_contract_repo / "sub"):
+        assert _stop_in(cwd, {"session_id": "s1"}, monkeypatch) == 0
+        assert capsys.readouterr() == ("", "")
+    assert git(no_contract_repo, "status", "--porcelain").stdout == " M model.py\n"
+
+
+def test_claude_stop_hook_tells_a_new_session_again_that_a_repo_has_no_contract(
+    no_contract_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _stop_in(no_contract_repo, {"session_id": "s1"}, monkeypatch) == 2
+    assert _stop_in(no_contract_repo, {"session_id": "s2"}, monkeypatch) == 2
+    assert capsys.readouterr().err == NO_CONTRACT_NOTICE * 2
+
+
+def test_claude_stop_hook_stays_silent_outside_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    other = init_git_repo(tmp_path, "paper")
-    (other / "model.py").write_text("x = 1\n", encoding="utf-8")
-    git(other, "add", ".")
-    git(other, "commit", "-m", "initial")
-    (other / "model.py").write_text("x = 2\n", encoding="utf-8")
-    (other / "sub").mkdir()
     plain_dir = tmp_path / "not-a-repo"
     plain_dir.mkdir()
-    capsys.readouterr()
 
-    def stop(cwd: Path, session_id: str) -> int:
-        payload = {"stop_hook_active": False, "cwd": str(cwd), "session_id": session_id}
-        return _guard_stop(None, payload, monkeypatch)
-
-    assert stop(other / "sub", "s1") == 2
-    out, err = capsys.readouterr()
-    assert out == ""
-    assert err == (
-        "invaris: Invaris hooks are running, but this repo has no .invaris/contract.toml, "
-        "so nothing was verified. Tell the user: restore the project's contract if it was "
-        "deleted, run `invaris init` to create one, or remove the Invaris hooks if this repo "
-        "does not use Invaris. This hook will not block again in this session.\n"
-    )
-
-    for cwd, session_id in ((other, "s1"), (other / "sub", "s1"), (plain_dir, "s2")):
-        assert stop(cwd, session_id) == 0
-        assert capsys.readouterr() == ("", "")
-    assert stop(other, "s2") == 2
-    assert "no .invaris/contract.toml" in capsys.readouterr().err
-    assert git(other, "status", "--porcelain").stdout == " M model.py\n"
+    assert _stop_in(plain_dir, {"session_id": "s1"}, monkeypatch) == 0
+    assert capsys.readouterr() == ("", "")
 
 
 def test_sync_claude_emits_stop_guard_and_replaces_legacy_entry(tmp_path: Path) -> None:
