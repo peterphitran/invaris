@@ -146,3 +146,13 @@ def test_bun_junit_names_nested_tests_from_the_outer_describe_in(tmp_path: Path)
     assert results.findings[2].summary == (
         f"{DESCRIBE} > {NESTED_DESCRIBE} > throws [plainly]?: boom went the thing"
     )
+
+
+def test_bun_sample_tests_use_the_full_name_bun_filters_on(tmp_path: Path) -> None:
+    results = parse_junit_results_xml(BUN_JUNIT.read_text(encoding="utf-8"), tmp_path)
+
+    assert [f.sample_tests for f in results.findings] == [
+        [f"{TEST_PATH}::{DESCRIBE} drops the oldest chat first when over budget"],
+        [f"{TEST_PATH}::{DESCRIBE} counts tokens"],
+        [f"{TEST_PATH}::{DESCRIBE} {NESTED_DESCRIBE} throws [plainly]?"],
+    ]
