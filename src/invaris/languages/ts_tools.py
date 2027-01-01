@@ -256,6 +256,9 @@ def typecheck_command(contract: Contract) -> tuple[tuple[str, ...], bool]:
     return (configured, True) if configured is not None else (DEFAULT_TYPECHECK, False)
 
 
+PRINTED_TOTALS_FALLBACK_KINDS: Final[frozenset[RunnerKind]] = frozenset({"jest", "bun"})
+
+
 def build_test_argv(
     command: Sequence[str],
     kind: RunnerKind,
@@ -263,6 +266,10 @@ def build_test_argv(
     results_file: Path,
     coverage_dir: Path | None,
 ) -> list[str]:
+    """Vitest also gets `--reporter=default`, so the log shows its failures. Its printed totals
+    then appear even when the JSON reporter wrote nothing, so it is not in
+    `PRINTED_TOTALS_FALLBACK_KINDS`.
+    """
     argv = list(command)
     if kind == "vitest":
         if "run" not in argv:

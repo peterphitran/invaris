@@ -45,6 +45,7 @@ from invaris.languages.ts_coverage import (
 from invaris.languages.ts_diagnostics import parse_lint_output, parse_tsc_output, tsc_global_errors
 from invaris.languages.ts_mutator import generate_ts_mutants
 from invaris.languages.ts_tools import (
+    PRINTED_TOTALS_FALLBACK_KINDS,
     TS_SOURCE_SUFFIXES,
     TSCONFIG,
     LintCommand,
@@ -297,7 +298,7 @@ def _read_results(
             return parse_test_results_json(text, repo_root)
         except (OSError, CoverageFormatError):
             pass
-    if kind == "vitest":
+    if kind not in PRINTED_TOTALS_FALLBACK_KINDS:
         return None
     return parse_test_summary_text(result.combined_output)
 
