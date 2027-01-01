@@ -10,14 +10,8 @@ from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.base_probe import run_gate1_base_probe
-from invaris.contract import (
-    CONTRACT_REL_PATH,
-    Contract,
-    ContractError,
-    find_contract_path,
-    ignore_evidence_without_own_contract,
-    load_contract,
-)
+from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
+from invaris.contract_location import find_contract_location, ignore_borrowed_contract_evidence
 from invaris.env_file import read_env_file, with_env_file
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
@@ -285,7 +279,7 @@ def _load_staged_contract(
     contract_deleted = any(
         ch.path == contract_posix and ch.status == "D" for ch in snapshot.changes
     )
-    if not contract_deleted and find_contract_path(real_root) is not None:
+    if not contract_deleted and find_contract_location(real_root) is not None:
         return load_contract(real_root)
     return load_contract(wt_dir)
 
@@ -436,7 +430,8 @@ def verify_patch(
                 )
             exec_env = with_env_file(exec_env, env_values)
 
-        ignore_evidence_without_own_contract(root)
+        if (location := find_contract_location(root)) is not None:
+            ignore_borrowed_contract_evidence(location)
         try:
             db = EvidenceDB(root)
         except EvidenceDBError as exc:

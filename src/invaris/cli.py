@@ -476,11 +476,12 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     if not repo_explicit and isinstance(cwd, str) and cwd.strip():
         repo = Path(cwd)
     from invaris.final_status import evaluate_final_status
-    from invaris.pre_tool_guard import find_contract_root
+    from invaris.pre_tool_guard import find_enclosing_contract
 
-    contract_root = find_contract_root(repo)
-    if contract_root is None:
+    location = find_enclosing_contract(repo)
+    if location is None:
         return 0
+    contract_root = location.repo_root
     status = evaluate_final_status(contract_root)
     if status["ok"]:
         return 0

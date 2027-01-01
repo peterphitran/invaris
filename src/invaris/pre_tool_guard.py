@@ -28,10 +28,10 @@ from invaris.contract import (
     Contract,
     ContractError,
     PreToolUseHookConfig,
-    find_contract_path,
     load_contract,
     matches_any_glob,
 )
+from invaris.contract_location import ContractLocation, find_contract_location
 from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
 from invaris.paths import strip_dot_slash, to_repo_rel_posix
 
@@ -198,7 +198,7 @@ def deny_response(reason: str) -> dict:
     }
 
 
-def find_contract_root(start_dir: Path) -> Path | None:
+def find_enclosing_contract(start_dir: Path) -> ContractLocation | None:
     """Walk upward from `start_dir` to the repo root that has a contract, stopping at `.git`.
 
     A linked worktree without its own contract counts when its main checkout has one.
@@ -210,8 +210,8 @@ def find_contract_root(start_dir: Path) -> Path | None:
     if current.is_file():
         current = current.parent
     while True:
-        if find_contract_path(current) is not None:
-            return current
+        if (location := find_contract_location(current)) is not None:
+            return location
         if (current / ".git").exists():
             return None
         parent = current.parent
@@ -1194,17 +1194,6 @@ def _bash_targets_protected(
     return None
 
 
-def _protected_roots(contract_root: Path, contract: Contract) -> tuple[Path, ...]:
-    """Return the checkouts whose protected paths the guard checks, the worktree first.
-
-    A linked worktree that borrows its main checkout's contract must not edit it there either.
-    """
-    if contract.source_path is None:
-        return (contract_root,)
-    contract_home = contract.source_path.parent.parent
-    return (contract_root,) if contract_home == contract_root else (contract_root, contract_home)
-
-
 def evaluate_claude_pre_tool_use(
     hook_payload: dict,
     repo_root: Path,
@@ -1222,9 +1211,10 @@ def evaluate_claude_pre_tool_use(
             if not repo_explicit:
                 start_dir = candidate
 
-    contract_root = find_contract_root(start_dir)
-    if contract_root is None:
+    location = find_enclosing_contract(start_dir)
+    if location is None:
         return True, "allowed", {}
+    contract_root = location.repo_root
 
     try:
         contract = load_contract(contract_root)
@@ -1233,7 +1223,7 @@ def evaluate_claude_pre_tool_use(
         return False, reason, deny_response(reason)
 
     protected = contract.integrity.protected_paths
-    roots = _protected_roots(contract_root, contract)
+    roots = location.checkouts
     tool_name = str(hook_payload.get("tool_name") or "")
     tool_input = hook_payload.get("tool_input")
     if not isinstance(tool_input, dict):
