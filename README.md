@@ -64,7 +64,7 @@ All checks cache by content hash in `.invaris/evidence.db`. Missing tools, crash
 
 A linked Git worktree with no contract of its own uses its main checkout's `.invaris/contract.toml`. Its runs and evidence stay in the worktree's own `.invaris/`.
 
-In Claude Code, `invaris sync --targets claude` installs a ~30 ms `PreToolUse` guard (blocking protected-path edits and raw test/lint/format bypasses, customizable under `[hooks.pre_tool_use]`) and a loop-safe `Stop` gate (`invaris guard --hook claude-stop`, which exits 0 when `stop_hook_active` is set).
+In Claude Code, `invaris sync --targets claude` installs a ~30 ms `PreToolUse` guard (blocking protected-path edits and raw test/lint/format bypasses, customizable under `[hooks.pre_tool_use]`) and a loop-safe `Stop` gate (`invaris guard --hook claude-stop`, which exits 0 when `stop_hook_active` is set). In a Git repo with no contract, the `Stop` gate blocks once per session to say so.
 
 ## Follow-up commands
 
