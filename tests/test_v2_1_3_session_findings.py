@@ -116,6 +116,20 @@ def test_risk_tier_prefers_a_named_file_over_a_pattern(path: str, tier: str) -> 
     assert contract.risk_tier_for(path) == tier
 
 
+def test_init_entrypoint_change_passes_gate1_without_tests(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        deps='{"main": "web/seed.ts", "devDependencies": {"vitest": "^1.6.0"}}',
+    )
+    rig.write_patch()
+    (rig.repo / "web" / "seed.ts").write_text("export const seed = 2;\n", encoding="utf-8")
+
+    verdict = run_funnel(rig, 1)
+
+    assert load_contract(rig.repo).risk_tiers.high == ("web/**",)
+    assert verdict["verdict"] == PASS, verdict
+
+
 def test_typescript_gate1_reports_tests_run_and_tool_time(tmp_path: Path) -> None:
     rig = make_rig(tmp_path)
     rig.write_patch()
