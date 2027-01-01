@@ -256,6 +256,17 @@ def typecheck_command(contract: Contract) -> tuple[tuple[str, ...], bool]:
     return (configured, True) if configured is not None else (DEFAULT_TYPECHECK, False)
 
 
+def _run_once_command(command: Sequence[str], kind: RunnerKind) -> list[str]:
+    """Return `command` with the subcommand that runs the tests once: `vitest run`, `bun test`."""
+    argv = list(command)
+    if kind == "vitest" and "run" not in argv:
+        position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
+        argv.insert(position + 1, "run")
+    elif kind == "bun" and "test" not in argv[1:]:
+        argv.append("test")
+    return argv
+
+
 PRINTED_TOTALS_FALLBACK_KINDS: Final[frozenset[RunnerKind]] = frozenset({"jest", "bun"})
 
 
@@ -270,11 +281,8 @@ def build_test_argv(
     then appear even when the JSON reporter wrote nothing, so it is not in
     `PRINTED_TOTALS_FALLBACK_KINDS`.
     """
-    argv = list(command)
+    argv = _run_once_command(command, kind)
     if kind == "vitest":
-        if "run" not in argv:
-            position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
-            argv.insert(position + 1, "run")
         argv += ["--reporter=default", "--reporter=json", f"--outputFile={results_file}"]
         if coverage_dir is not None:
             argv += [
@@ -285,8 +293,6 @@ def build_test_argv(
         argv += list(targets)
         return argv
     if kind == "bun":
-        if "test" not in argv[1:]:
-            argv.append("test")
         argv += ["--reporter=junit", f"--reporter-outfile={results_file}"]
         if coverage_dir is not None:
             argv += ["--coverage", "--coverage-reporter=lcov", f"--coverage-dir={coverage_dir}"]
