@@ -58,6 +58,8 @@ if "--version" in args:
     sys.exit(0)
 with open(os.path.join(STATE, "bun.calls"), "a") as fh:
     fh.write(json.dumps(args) + "\\n")
+with open(os.path.join(STATE, "bun.ci"), "w") as fh:
+    fh.write(os.environ.get("CI", ""))
 fixtures = json.load(open(os.path.join(STATE, "bun.json")))
 for arg in args:
     if arg.startswith("--reporter-outfile="):
@@ -222,6 +224,21 @@ def test_vitest_and_jest_failures_record_a_command_that_reruns_one_test(
     assert [f.minimal_cmd for f in jest_run.findings] == [
         f"node_modules/.bin/jest --silent --runTestsByPath web/math.test.ts -t {pattern}"
     ]
+
+
+def test_repro_runs_a_failed_bun_test_with_ci_set_as_gate1_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    rig = _bun_rig(tmp_path)
+    _put_bun_on_path(rig, tmp_path, monkeypatch)
+    verdict = _failed_bun_verdict(rig)
+    finding = _finding(verdict, "counts tokens")
+    (rig.state / "bun.ci").unlink()
+
+    cli_main(["repro", verdict["run_id"], finding["id"], "--repo", str(rig.repo), "--exec"])
+
+    assert (rig.state / "bun.ci").read_text(encoding="utf-8") == "true"
 
 
 def test_repro_shows_and_runs_the_command_for_one_failed_bun_test(
