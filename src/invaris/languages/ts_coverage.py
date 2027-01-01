@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlparse
 from invaris.languages.protocol import CoverageReport
 from invaris.languages.ts_lexer import executable_lines, line_starts, scan, utf16_converter
 from invaris.paths import to_repo_rel_posix
-from invaris.verdict import Finding
+from invaris.verdict import Finding, FindingKind, make_root_cause_hash
 
 MAX_FAILURE_FINDINGS: Final = 25
 MAX_DETAIL_CHARS: Final = 4000
@@ -303,17 +303,19 @@ def _test_failure(
 ) -> TestFailure:
     detail = _split_first_line(message)[0]
     details = _assertion_details(message) if kind != "suite" else {}
-    label = f"{name}: {detail}" if detail else name
+    label = (f"{name}: {detail}" if detail else name)[:240]
     note = _details_note(details)
     sample = rerunnable.filter_name if rerunnable is not None else name
+    finding_kind: FindingKind = "collection_error" if kind == "suite" else "test_failure"
     finding = Finding(
         gate=1,
-        kind="collection_error" if kind == "suite" else "test_failure",
+        kind=finding_kind,
         attribution="patch_introduced",
         location=rel,
         rule=rule,
         summary=(f"{label}; {note}" if note else label)[:240],
         file_path=rel,
+        root_cause_hash=make_root_cause_hash("1", finding_kind, rule, rel, label),
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
         details=details,
     )
