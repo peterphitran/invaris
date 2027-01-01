@@ -197,20 +197,20 @@ class Contract:
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
-        """Return the tier naming `rel_path` exactly, else the highest tier whose glob matches."""
+        """Rank `high`, then a file named in medium or low, then the medium globs, then low."""
         norm = strip_dot_slash(rel_path)
-        tiers = (
-            ("high", self.risk_tiers.high),
-            ("medium", self.risk_tiers.medium),
-            ("low", self.risk_tiers.low),
+        high, medium, low = self.risk_tiers.high, self.risk_tiers.medium, self.risk_tiers.low
+
+        def named(patterns: Sequence[str]) -> bool:
+            return any(strip_dot_slash(pattern) == norm for pattern in patterns)
+
+        ranking = (
+            ("high", named(high) or matches_any_glob(norm, high)),
+            ("medium", named(medium)),
+            ("low", named(low)),
+            ("medium", matches_any_glob(norm, medium)),
         )
-        for tier, patterns in tiers:
-            if any(strip_dot_slash(pattern) == norm for pattern in patterns):
-                return tier
-        for tier, patterns in tiers:
-            if matches_any_glob(norm, patterns):
-                return tier
-        return "low"
+        return next((tier for tier, hit in ranking if hit), "low")
 
     def to_toml(self) -> str:
         def _q(s: str) -> str:
