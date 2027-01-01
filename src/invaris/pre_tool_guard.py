@@ -16,6 +16,7 @@ Claude Code PreToolUse hook semantics:
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import shlex
@@ -1174,6 +1175,17 @@ def _bash_targets_protected(
     return None
 
 
+def _protected_roots(contract_root: Path, contract: Contract) -> tuple[Path, ...]:
+    """Return the checkouts whose protected paths the guard checks.
+
+    A linked worktree that borrows its main checkout's contract must not edit it there either.
+    """
+    if contract.source_path is None:
+        return (contract_root,)
+    contract_home = contract.source_path.parent.parent
+    return (contract_root,) if contract_home == contract_root else (contract_root, contract_home)
+
+
 def evaluate_claude_pre_tool_use(
     hook_payload: dict,
     repo_root: Path,
@@ -1202,6 +1214,7 @@ def evaluate_claude_pre_tool_use(
         return False, reason, deny_response(reason)
 
     protected = contract.integrity.protected_paths
+    roots = _protected_roots(contract_root, contract)
     tool_name = str(hook_payload.get("tool_name") or "")
     tool_input = hook_payload.get("tool_input")
     if not isinstance(tool_input, dict):
@@ -1218,20 +1231,19 @@ def evaluate_claude_pre_tool_use(
             for ed in edits:
                 if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
                     candidates.append(ed["file_path"])
-        for raw in candidates:
-            rel = _normalize_target_path(raw, contract_root)
+        for raw, root in itertools.product(candidates, roots):
+            rel = _normalize_target_path(raw, root)
             if matches_any_glob(rel, protected):
                 blocked_path = rel
                 break
     elif tool_name == "Bash":
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-        blocked_path = _bash_targets_protected(
-            cmd,
-            protected,
-            contract_root,
-            here=_ShellDir(shell_cwd or contract_root.resolve()),
-        )
+        here = _ShellDir(shell_cwd or contract_root.resolve())
+        for root in roots:
+            blocked_path = _bash_targets_protected(cmd, protected, root, here=here)
+            if blocked_path is not None:
+                break
         if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
