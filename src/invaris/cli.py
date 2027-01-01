@@ -550,12 +550,6 @@ _NO_CONTRACT_NOTICE = (
 
 
 def _tell_session_once_there_is_no_contract(repo: Path, session_id: str) -> int:
-    """Block the first stop of each session in a Git repo with no contract, then allow.
-
-    Blocking every stop would trap a session that moved to a repo without Invaris, where no
-    verify run can ever pass. A stop without a session id is allowed, since it could not be
-    told only once. The marker keeps the latest session ids, one per line, so it stays small.
-    """
     if not session_id.strip() or not session_id.isprintable():
         return 0
     marker = _stop_marker_in_git_dir(repo, _NO_CONTRACT_STOP_MARKER)
