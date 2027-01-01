@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Final
 
@@ -616,52 +616,10 @@ class TypeScriptLanguageRunner:
                 timeout_s=contract.budgets.gate1_timeout_s,
                 env=run_environment(env),
             )
-            failure = _command_failure(result)
-            if failure is not None:
-                return _inconclusive_run(failure, result)
-            results = _read_results(results_file, result, snapshot.repo_root)
-            if results is None:
-                return _inconclusive_run(f"test results were not produced: {_tail(result)}", result)
-            try:
-                coverage = _read_coverage(coverage_dir, snapshot.repo_root)
-            except (OSError, CoverageFormatError) as exc:
-                return _inconclusive_run(f"coverage report unreadable: {exc}", result)
-        if results.any_failure:
-            return TestRunOutcome(
-                passed=False,
-                inconclusive=False,
-                total_tests=results.total,
-                failed_tests=results.failed + results.suite_errors,
-                findings=results.findings,
-                coverage=coverage,
-                summary=(
-                    f"{results.failed} test(s) failed, {results.suite_errors} suite error(s) "
-                    f"of {results.total}"
-                ),
-                elapsed_ms=result.elapsed_ms,
-                raw_output=result.combined_output,
+            outcome = _judge_test_run(
+                runner, snapshot, contract, env, result, results_file, coverage_dir
             )
-        if result.returncode != 0:
-            return _inconclusive_run(
-                f"runner exited {result.returncode} without reporting failures: {_tail(result)}",
-                result,
-            )
-        if results.total == 0:
-            return _inconclusive_run("the runner executed no tests", result)
-        if coverage is None:
-            return _inconclusive_run("no coverage report was produced", result)
-        if runner.kind == "bun":
-            coverage = _with_type_only_files(runner, snapshot, contract, coverage, env)
-        return TestRunOutcome(
-            passed=True,
-            inconclusive=False,
-            total_tests=results.total,
-            failed_tests=0,
-            coverage=coverage,
-            summary=f"{results.passed} of {results.total} test(s) passed",
-            elapsed_ms=result.elapsed_ms,
-            raw_output=result.combined_output,
-        )
+        return replace(outcome, raw_output=result.combined_output)
 
     def run_base_probe(
         self,
@@ -757,15 +715,72 @@ class TypeScriptLanguageRunner:
         )
 
 
-def _inconclusive_run(summary: str, result: CommandResult | None = None) -> TestRunOutcome:
+def _inconclusive_run(summary: str, elapsed_ms: int = 0) -> TestRunOutcome:
     return TestRunOutcome(
         passed=False,
         inconclusive=True,
         total_tests=0,
         failed_tests=0,
         summary=summary[:240],
-        elapsed_ms=result.elapsed_ms if result is not None else 0,
-        raw_output=result.combined_output if result is not None else "",
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def _judge_test_run(
+    runner: ResolvedRunner,
+    snapshot: Snapshot,
+    contract: Contract,
+    env: Mapping[str, str] | None,
+    result: CommandResult,
+    results_file: Path,
+    coverage_dir: Path,
+) -> TestRunOutcome:
+    """Judge a Gate 1 test command from its exit, its results file and its coverage report."""
+    failure = _command_failure(result)
+    if failure is not None:
+        return _inconclusive_run(failure, result.elapsed_ms)
+    results = _read_results(results_file, result, snapshot.repo_root)
+    if results is None:
+        return _inconclusive_run(
+            f"test results were not produced: {_tail(result)}", result.elapsed_ms
+        )
+    try:
+        coverage = _read_coverage(coverage_dir, snapshot.repo_root)
+    except (OSError, CoverageFormatError) as exc:
+        return _inconclusive_run(f"coverage report unreadable: {exc}", result.elapsed_ms)
+    if results.any_failure:
+        return TestRunOutcome(
+            passed=False,
+            inconclusive=False,
+            total_tests=results.total,
+            failed_tests=results.failed + results.suite_errors,
+            findings=results.findings,
+            coverage=coverage,
+            summary=(
+                f"{results.failed} test(s) failed, {results.suite_errors} suite error(s) "
+                f"of {results.total}"
+            ),
+            elapsed_ms=result.elapsed_ms,
+        )
+    if result.returncode != 0:
+        return _inconclusive_run(
+            f"runner exited {result.returncode} without reporting failures: {_tail(result)}",
+            result.elapsed_ms,
+        )
+    if results.total == 0:
+        return _inconclusive_run("the runner executed no tests", result.elapsed_ms)
+    if coverage is None:
+        return _inconclusive_run("no coverage report was produced", result.elapsed_ms)
+    if runner.kind == "bun":
+        coverage = _with_type_only_files(runner, snapshot, contract, coverage, env)
+    return TestRunOutcome(
+        passed=True,
+        inconclusive=False,
+        total_tests=results.total,
+        failed_tests=0,
+        coverage=coverage,
+        summary=f"{results.passed} of {results.total} test(s) passed",
+        elapsed_ms=result.elapsed_ms,
     )
 
 
