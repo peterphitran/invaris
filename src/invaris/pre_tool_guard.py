@@ -933,9 +933,11 @@ def _checkout_holding(target: str, roots: Sequence[Path]) -> Path:
     if path.is_absolute():
         try:
             resolved = path.resolve()
-            for root in roots:
-                if resolved.is_relative_to(root.resolve()):
-                    return root
+            holding = [
+                (root, root.resolve()) for root in roots if resolved.is_relative_to(root.resolve())
+            ]
+            if holding:
+                return max(holding, key=lambda pair: len(pair[1].parts))[0]
         except OSError:
             pass
     return roots[0]
