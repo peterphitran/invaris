@@ -476,12 +476,20 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     if not repo_explicit and isinstance(cwd, str) and cwd.strip():
         repo = Path(cwd)
     raw_session_id = payload.get("session_id")
-    session_id = raw_session_id if isinstance(raw_session_id, str) else ""
+    session_id = (
+        raw_session_id
+        if isinstance(raw_session_id, str)
+        and raw_session_id.strip()
+        and raw_session_id.isprintable()
+        else None
+    )
     from invaris.final_status import evaluate_final_status
     from invaris.pre_tool_guard import find_enclosing_contract
 
     location = find_enclosing_contract(repo)
     if location is None:
+        if session_id is None:
+            return 0
         return _tell_session_once_there_is_no_contract(repo, session_id)
     contract_root = location.repo_root
     status = evaluate_final_status(contract_root)
@@ -550,8 +558,6 @@ _NO_CONTRACT_NOTICE = (
 
 
 def _tell_session_once_there_is_no_contract(repo: Path, session_id: str) -> int:
-    if not session_id.strip() or not session_id.isprintable():
-        return 0
     marker = _stop_marker_in_git_dir(repo, _NO_CONTRACT_STOP_MARKER)
     if marker is None:
         return 0
