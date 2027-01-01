@@ -50,6 +50,8 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _REDIR_OP_RE = re.compile(r"^\d*(?:>>?|>\||<<?|<&|>&|<>|&>>?)")
 _SHORT_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 _GLOB_CHARS = frozenset("*?[")
+_CWD_SPELLING_RE = re.compile(r"^(?:\$PWD|\$\{PWD\}|~\+)(?=/|$)")
+_PWD_SUBSTITUTION_RE = re.compile(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`")
 
 _SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n", "(", ")"})
 _SHELL_KEYWORDS = frozenset(
@@ -1001,8 +1003,11 @@ def _protected_path_inside(
     if not raw or raw in ("-", "/dev/null"):
         return None
     resolved_roots = [root.resolve() for root in roots]
+    operand = raw
+    if git_pathspec and raw.startswith(":/"):
+        operand, bases = raw[2:] or ".", resolved_roots[:1]
     for base in bases:
-        target = _operand_abs_path(raw, base)
+        target = _operand_abs_path(operand, base)
         for root in resolved_roots:
             spec = os.path.relpath(target, root)
             for glob in protected_globs:
@@ -1029,8 +1034,9 @@ def _glob_part_matches(name: str, pattern: str, git_pathspec: bool) -> bool:
 
 
 def _operand_abs_path(raw: str, base: Path) -> Path:
+    expanded = os.path.expanduser(_CWD_SPELLING_RE.sub(".", raw))
     # Resolve symlinks in the parent only: removing a symlink removes the link, not its target.
-    head, name = os.path.split(os.path.normpath(os.path.join(base, os.path.expanduser(raw))))
+    head, name = os.path.split(os.path.normpath(os.path.join(base, expanded)))
     return Path(os.path.realpath(head), name)
 
 
@@ -1237,6 +1243,8 @@ def _bash_targets_protected(
 ) -> _ProtectedHit | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
+    # The tokenizer splits `$(pwd)` apart; spelled as `$PWD`, it reads as the current directory.
+    command = _PWD_SUBSTITUTION_RE.sub("$PWD", command)
     command, substitutions, scripts = _without_heredoc_bodies(command)
     for sub in substitutions:
         if hit := _bash_targets_protected(sub, protected_globs, roots, _depth + 1):
