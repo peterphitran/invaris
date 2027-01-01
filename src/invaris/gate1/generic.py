@@ -188,7 +188,6 @@ def execute_generic_gate1(
 
 
 def _with_runner_output(run: Gate1Run, check_id: str, raw_output: str) -> Gate1Run:
-    """Give the test run's outcome the runner's output, however the run was judged."""
     outcomes = [
         replace(outcome, raw_output=raw_output) if outcome.check_id == check_id else outcome
         for outcome in run.outcomes

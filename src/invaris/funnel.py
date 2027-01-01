@@ -94,7 +94,6 @@ class LanguageRun:
 def _persist_language_logs(
     db: EvidenceDB, run_id: str, outcomes: Sequence[CheckOutcome]
 ) -> tuple[int, int]:
-    """Save each language check's raw output as `<language>.<check>.log`; return bytes, tokens."""
     raw_bytes = raw_tokens = 0
     for outcome in outcomes:
         if not outcome.raw_output:

@@ -289,11 +289,6 @@ def _with_type_only_files(
 def _read_results(
     results_file: Path, result: CommandResult, repo_root: Path, kind: RunnerKind
 ) -> TestResults | None:
-    """Read the results file; only Jest and Bun fall back to the totals they print.
-
-    Vitest prints its normal report beside the JSON one, so a missing JSON file is a broken run,
-    not a run to judge from its printed totals.
-    """
     if results_file.is_file():
         try:
             text = results_file.read_text(encoding="utf-8")
@@ -746,7 +741,6 @@ def _judge_test_run(
     results_file: Path,
     coverage_dir: Path,
 ) -> TestRunOutcome:
-    """Judge a Gate 1 test command from its exit, its results file and its coverage report."""
     failure = _command_failure(result)
     if failure is not None:
         return _inconclusive_run(failure, result.elapsed_ms)

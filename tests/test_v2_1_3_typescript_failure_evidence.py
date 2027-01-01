@@ -1,5 +1,3 @@
-"""What an agent can read about a failed TypeScript test, checked against real Bun 1.4 output."""
-
 from __future__ import annotations
 
 import json
@@ -64,7 +62,6 @@ sys.exit(1)
 
 
 def _bun_rig(tmp_path: Path) -> Rig:
-    """A Bun repo whose `bun` replays what Bun 1.4.5 printed for TEST_SOURCE."""
     rig = make_rig(tmp_path, runner_name="bun", deps='{"scripts": {"test": "bun test"}}\n')
     install_bin(rig.repo, "bun", MOCK_BUN, rig.state)
     (rig.state / "bun.json").write_text(
