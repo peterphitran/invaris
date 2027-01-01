@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -91,17 +92,33 @@ class LanguageRun:
     stopped_at_gate: int = 0
 
 
-def _persist_language_logs(
+def _persist_language_evidence(
     db: EvidenceDB, run_id: str, outcomes: Sequence[CheckOutcome]
 ) -> tuple[int, int]:
     raw_bytes = raw_tokens = 0
     for outcome in outcomes:
-        if not outcome.raw_output:
-            continue
-        name = f"{outcome.check_id.replace(':', '.')}.log"
-        outcome.artifact_path, written = db.write_artifact(run_id, name, outcome.raw_output)
-        raw_bytes += written
-        raw_tokens += outcome.raw_tokens_est
+        stem = outcome.check_id.replace(":", ".")
+        log_name = ""
+        if outcome.raw_output:
+            log_name = f"{stem}.log"
+            outcome.artifact_path, written = db.write_artifact(run_id, log_name, outcome.raw_output)
+            raw_bytes += written
+            raw_tokens += outcome.raw_tokens_est
+        if outcome.findings:
+            records = [
+                {
+                    "root_cause_hash": finding.root_cause_hash,
+                    "kind": finding.kind,
+                    "location": finding.location,
+                    "sample_tests": finding.sample_tests,
+                    "minimal_command": finding.minimal_cmd,
+                    "log_artifact": log_name,
+                }
+                for finding in outcome.findings
+            ]
+            outcome.artifact_path, _written = db.write_artifact(
+                run_id, f"{stem}.findings.json", json.dumps(records, indent=2) + "\n"
+            )
     return raw_bytes, raw_tokens
 
 
@@ -650,7 +667,7 @@ def verify_patch(
                     [*pre_existing_objs, *(pf for pf, _art in g0.pre_existing)],
                     wt_dir,
                 )
-            lang_bytes, lang_tokens = _persist_language_logs(db, run_id, lang_run.outcomes)
+            lang_bytes, lang_tokens = _persist_language_evidence(db, run_id, lang_run.outcomes)
             raw_bytes_suppressed += lang_bytes
             raw_tokens_suppressed += lang_tokens
 

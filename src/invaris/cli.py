@@ -250,6 +250,7 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         return 1
 
     minimal_cmd = ""
+    log_artifact = ""
     nodeids: list[str] = []
     unified_diff = ""
     probe_base_sha = ""
@@ -290,6 +291,7 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                         for rec in details:
                             if rec.get("root_cause_hash") == row["root_cause_hash"]:
                                 minimal_cmd = str(rec.get("minimal_command") or "")
+                                log_artifact = str(rec.get("log_artifact") or "")
                                 nodeids = list(
                                     rec.get("nodeids") or rec.get("impacted_tests") or []
                                 )
@@ -306,6 +308,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     if not minimal_cmd and row["kind"] == "format" and row["file_path"]:
         minimal_cmd = f"ruff format --check {shlex.quote(row['file_path'])}"
     row["minimal_command"] = minimal_cmd
+    if log_artifact:
+        row["log_artifact"] = log_artifact
     if nodeids:
         row["nodeids_total"] = len(nodeids)
         row["nodeids"] = nodeids[:10]
@@ -397,6 +401,11 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             )
         if minimal_cmd:
             lines.append(f"  command:  {minimal_cmd}")
+        if log_artifact:
+            lines.append(
+                f"  log:      invaris query raw_log_slice --run-id {args.run_id} "
+                f"--artifact {log_artifact}"
+            )
         if nodeids:
             lines.append(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
         if unified_diff:
