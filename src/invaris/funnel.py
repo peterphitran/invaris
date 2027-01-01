@@ -98,10 +98,10 @@ def _persist_language_evidence(
     raw_bytes = raw_tokens = 0
     for outcome in outcomes:
         stem = outcome.check_id.replace(":", ".")
-        log_name = ""
+        log_name = log_path = findings_path = ""
         if outcome.raw_output:
             log_name = f"{stem}.log"
-            outcome.artifact_path, written = db.write_artifact(run_id, log_name, outcome.raw_output)
+            log_path, written = db.write_artifact(run_id, log_name, outcome.raw_output)
             raw_bytes += written
             raw_tokens += outcome.raw_tokens_est
         if outcome.findings:
@@ -116,9 +116,11 @@ def _persist_language_evidence(
                 }
                 for finding in outcome.findings
             ]
-            outcome.artifact_path, _written = db.write_artifact(
+            findings_path, _written = db.write_artifact(
                 run_id, f"{stem}.findings.json", json.dumps(records, indent=2) + "\n"
             )
+        if findings_path or log_path:
+            outcome.artifact_path = findings_path or log_path
     return raw_bytes, raw_tokens
 
 
