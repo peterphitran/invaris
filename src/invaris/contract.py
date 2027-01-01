@@ -196,7 +196,6 @@ class Contract:
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
-        """Rank `high`, then a file named in medium or low, then the medium globs, then low."""
         norm = strip_dot_slash(rel_path)
         high, medium, low = self.risk_tiers.high, self.risk_tiers.medium, self.risk_tiers.low
 
