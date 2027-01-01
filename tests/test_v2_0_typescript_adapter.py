@@ -2023,6 +2023,37 @@ def test_run_mutant_text_summary_fallback_handles_empty_failing_tests(tmp_path: 
     assert outcome.killing_test is None
 
 
+def test_vitest_mutant_without_a_results_file_is_an_error(tmp_path: Path) -> None:
+    from invaris.languages.protocol import GenericMutant
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "node_modules" / ".bin").mkdir(parents=True)
+    src_file = repo / "src" / "calc.ts"
+    src_file.write_text("export const ok = (x: number) => x > 1;\n", encoding="utf-8")
+    (repo / "tests" / "calc.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+    fake_vitest = repo / "node_modules" / ".bin" / "vitest"
+    fake_vitest.write_text(
+        "#!/bin/sh\necho 'Tests  1 failed | 1 passed (2)'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake_vitest.chmod(0o755)
+    contract = parse_contract('[project]\nname = "ts-fallback"\nlanguages = ["typescript"]\n')
+    mutant = GenericMutant(
+        mutant_id="m_fallback",
+        rel_path="src/calc.ts",
+        line=1,
+        col_offset=35,
+        operator="boundary_gt_to_ge",
+        original=">",
+        mutated=">=",
+        mutated_source="export const ok = (x: number) => x >= 1;\n",
+    )
+    outcome = TypeScriptMutationBackend().run_mutant(repo, mutant, ["tests/calc.test.ts"], contract)
+    assert outcome.status == "error"
+
+
 def test_copy_repo_to_mirror_skips_unignored_node_modules(tmp_path: Path) -> None:
     from invaris.gate2.planning import copy_repo_to_mirror
 
