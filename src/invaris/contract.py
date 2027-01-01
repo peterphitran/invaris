@@ -196,12 +196,19 @@ class Contract:
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
-        if matches_any_glob(rel_path, self.risk_tiers.high):
-            return "high"
-        if matches_any_glob(rel_path, self.risk_tiers.medium):
-            return "medium"
-        if matches_any_glob(rel_path, self.risk_tiers.low):
-            return "low"
+        """Return the tier naming `rel_path` exactly, else the highest tier whose glob matches."""
+        norm = strip_dot_slash(rel_path)
+        tiers = (
+            ("high", self.risk_tiers.high),
+            ("medium", self.risk_tiers.medium),
+            ("low", self.risk_tiers.low),
+        )
+        for tier, patterns in tiers:
+            if any(strip_dot_slash(pattern) == norm for pattern in patterns):
+                return tier
+        for tier, patterns in tiers:
+            if matches_any_glob(norm, patterns):
+                return tier
         return "low"
 
     def to_toml(self) -> str:
