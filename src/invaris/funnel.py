@@ -128,6 +128,9 @@ def _persist_language_evidence(
                     sample_tests=tuple(finding.sample_tests),
                     minimal_command=finding.minimal_cmd,
                     log_artifact=log_name,
+                    expected=finding.details.get("expected", ""),
+                    received=finding.details.get("received", ""),
+                    diff=finding.details.get("diff", ""),
                 )
                 for finding in outcome.findings
             ]
