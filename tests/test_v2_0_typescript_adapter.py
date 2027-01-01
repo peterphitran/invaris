@@ -1509,6 +1509,17 @@ def test_jest_runner_falls_back_to_stdout_totals(tmp_path: Path) -> None:
     assert summary_only.passed and summary_only.total_tests == 2
 
 
+def test_vitest_without_a_results_file_is_inconclusive(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch(f"// mock-assert: {MATH_PATH} :: not in the source\n")
+    rig.configure_runner(omit_results=True)
+    outcome = TypeScriptLanguageRunner().run_tests_with_coverage(
+        gate1_snapshot(rig), contract_with(), [MATH_TEST_PATH]
+    )
+    assert outcome.inconclusive, outcome.summary
+    assert outcome.summary.startswith("test results were not produced")
+
+
 def test_runner_reads_v8_coverage(tmp_path: Path) -> None:
     rig = make_rig(tmp_path)
     rig.write_patch()
