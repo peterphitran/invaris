@@ -8,7 +8,7 @@ import pytest
 
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
-from invaris.languages.ts_coverage import parse_junit_results_xml
+from invaris.languages.ts_coverage import parse_junit_results_xml, parse_test_results_json
 from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
 from invaris.verdict import FAIL
 from test_v2_0_typescript_adapter import (
@@ -272,3 +272,79 @@ def test_repro_shows_and_runs_the_command_for_one_failed_bun_test(
         "^buildConversationContext counts tokens$",
     ]
     assert "Expected: 4" in ran.err
+
+
+def test_bun_failures_carry_expected_and_received_values(tmp_path: Path) -> None:
+    results = parse_junit_results_xml(BUN_JUNIT.read_text(encoding="utf-8"), tmp_path)
+    to_equal, to_be, thrown = results.findings
+
+    assert to_be.summary == (
+        f"{DESCRIBE} > counts tokens: expect(received).toBe(expected); expected 4, received 3"
+    )
+    assert to_be.details == {"expected": "4", "received": "3"}
+    assert to_equal.summary == (
+        f"{DESCRIBE} > drops the oldest chat first when over budget: "
+        'expect(received).toEqual(expected); diff (- expected, + received): - "a",'
+    )
+    assert to_equal.details == {"diff": '@@ -1,3 +1,2 @@\n  [\n-   "a",\n    "b",'}
+    assert thrown.summary == (
+        f"{DESCRIBE} > {NESTED_DESCRIBE} > throws [plainly]?: boom went the thing"
+    )
+    assert thrown.details == {}
+
+
+def _json_results(tmp_path: Path, message: str) -> str:
+    return json.dumps(
+        {
+            "testResults": [
+                {
+                    "name": str(tmp_path / "web" / "a.test.ts"),
+                    "status": "failed",
+                    "assertionResults": [
+                        {
+                            "fullName": "tokens counts",
+                            "status": "failed",
+                            "failureMessages": [message],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def test_json_failures_carry_values_only_when_the_message_lists_them(tmp_path: Path) -> None:
+    jest_message = (
+        "Error: expect(received).toEqual(expected) // deep equality\n\n"
+        'Expected: {"a": 1, "b": "x"}\n'
+        'Received: {"a": 2, "b": "x"}\n'
+        "    at Object.<anonymous> (/repo/web/a.test.ts:8:15)"
+    )
+    vitest_message = (
+        "AssertionError: expected 3 to be 4 // Object.is equality\n"
+        "    at native\n"
+        "    at /repo/web/a.test.ts:8:15"
+    )
+    long_value = "x" * 5000
+    long_message = f"expect(received).toBe(expected)\n\nExpected: {long_value}\nReceived: 1\n"
+
+    jest = parse_test_results_json(_json_results(tmp_path, jest_message), tmp_path)
+    vitest = parse_test_results_json(_json_results(tmp_path, vitest_message), tmp_path)
+    long = parse_test_results_json(_json_results(tmp_path, long_message), tmp_path)
+
+    assert jest.findings[0].summary == (
+        "tokens counts: Error: expect(received).toEqual(expected) // deep equality; "
+        'expected {"a": 1, "b": "x"}, received {"a": 2, "b": "x"}'
+    )
+    assert jest.findings[0].details == {
+        "expected": '{"a": 1, "b": "x"}',
+        "received": '{"a": 2, "b": "x"}',
+    }
+    assert vitest.findings[0].summary == (
+        "tokens counts: AssertionError: expected 3 to be 4 // Object.is equality"
+    )
+    assert vitest.findings[0].details == {}
+    assert long.findings[0].details["expected"] == long_value[:4000]
+    assert long.findings[0].summary == (
+        f"tokens counts: expect(received).toBe(expected); expected {'x' * 77}..., received 1"
+    )
