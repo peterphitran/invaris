@@ -15,7 +15,14 @@ from urllib.parse import unquote, urlparse
 from invaris.languages.protocol import CoverageReport
 from invaris.languages.ts_lexer import executable_lines, line_starts, scan, utf16_converter
 from invaris.paths import to_repo_rel_posix
-from invaris.verdict import Finding, FindingKind, make_root_cause_hash
+from invaris.verdict import (
+    Assertion,
+    AssertionDiff,
+    AssertionValues,
+    Finding,
+    FindingKind,
+    make_root_cause_hash,
+)
 
 MAX_FAILURE_FINDINGS: Final = 25
 MAX_DETAIL_CHARS: Final = 4000
@@ -251,11 +258,11 @@ def _split_first_line(message: str) -> tuple[str, list[str]]:
     return "", []
 
 
-def _assertion_details(message: str) -> dict[str, str]:
+def _assertion_details(message: str) -> Assertion | None:
     """Read the expected and received values, or the diff, that follow a matcher's first line.
 
     Bun and Jest print `Expected: 4` and `Received: 3`, or a diff with a
-    `- Expected  - 1` and `+ Received  + 1` legend. Returns {} when the message has neither.
+    `- Expected  - 1` and `+ Received  + 1` legend. Returns None when the message has neither.
     """
     body: list[str] = []
     for line in _split_first_line(message)[1]:
@@ -265,7 +272,7 @@ def _assertion_details(message: str) -> dict[str, str]:
     legend = [line for line in body if _DIFF_LEGEND_RE.match(line)]
     if len(legend) == 2:
         diff = "\n".join(line for line in body if line not in legend).strip("\n")
-        return {"diff": diff[:MAX_DETAIL_CHARS]} if diff else {}
+        return AssertionDiff(diff[:MAX_DETAIL_CHARS]) if diff else None
     values: dict[str, list[str]] = {}
     side = ""
     for line in body:
@@ -278,8 +285,11 @@ def _assertion_details(message: str) -> dict[str, str]:
         else:
             side = ""
     if set(values) != {"expected", "received"}:
-        return {}
-    return {key: "\n".join(lines)[:MAX_DETAIL_CHARS] for key, lines in values.items()}
+        return None
+    return AssertionValues(
+        "\n".join(values["expected"])[:MAX_DETAIL_CHARS],
+        "\n".join(values["received"])[:MAX_DETAIL_CHARS],
+    )
 
 
 def _short(text: str) -> str:
@@ -289,12 +299,12 @@ def _short(text: str) -> str:
     return flat[: MAX_SUMMARY_VALUE_CHARS - 3] + "..."
 
 
-def _details_note(details: Mapping[str, str]) -> str:
-    if "diff" in details:
-        changed = [line for line in details["diff"].splitlines() if line.startswith(("-", "+"))]
+def _assertion_note(assertion: Assertion | None) -> str:
+    if isinstance(assertion, AssertionDiff):
+        changed = [line for line in assertion.diff.splitlines() if line.startswith(("-", "+"))]
         return f"diff (- expected, + received): {_short(' '.join(changed))}"
-    if details:
-        return f"expected {_short(details['expected'])}, received {_short(details['received'])}"
+    if isinstance(assertion, AssertionValues):
+        return f"expected {_short(assertion.expected)}, received {_short(assertion.received)}"
     return ""
 
 
@@ -302,9 +312,9 @@ def _test_failure(
     rel: str, name: str, message: str, kind: str, rule: str, rerunnable: TestId | None
 ) -> TestFailure:
     detail = _split_first_line(message)[0]
-    details = _assertion_details(message) if kind != "suite" else {}
+    assertion = _assertion_details(message) if kind != "suite" else None
     label = (f"{name}: {detail}" if detail else name)[:240]
-    note = _details_note(details)
+    note = _assertion_note(assertion)
     sample = rerunnable.filter_name if rerunnable is not None else name
     finding_kind: FindingKind = "collection_error" if kind == "suite" else "test_failure"
     finding = Finding(
@@ -317,7 +327,7 @@ def _test_failure(
         file_path=rel,
         root_cause_hash=make_root_cause_hash("1", finding_kind, rule, rel, label),
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
-        details=details,
+        assertion=assertion,
     )
     return TestFailure(finding, rerunnable)
 

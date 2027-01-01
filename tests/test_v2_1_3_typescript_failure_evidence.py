@@ -10,7 +10,7 @@ from invaris.cli import main as cli_main
 from invaris.contract import load_contract
 from invaris.languages.ts_coverage import parse_junit_results_xml, parse_test_results_json
 from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
-from invaris.verdict import FAIL
+from invaris.verdict import FAIL, AssertionDiff, AssertionValues, Finding
 from test_v2_0_typescript_adapter import (
     MATH_PATH,
     MATH_TEST_PATH,
@@ -281,16 +281,16 @@ def test_bun_failures_carry_expected_and_received_values(tmp_path: Path) -> None
     assert to_be.summary == (
         f"{DESCRIBE} > counts tokens: expect(received).toBe(expected); expected 4, received 3"
     )
-    assert to_be.details == {"expected": "4", "received": "3"}
+    assert to_be.assertion == AssertionValues(expected="4", received="3")
     assert to_equal.summary == (
         f"{DESCRIBE} > drops the oldest chat first when over budget: "
         'expect(received).toEqual(expected); diff (- expected, + received): - "a",'
     )
-    assert to_equal.details == {"diff": '@@ -1,3 +1,2 @@\n  [\n-   "a",\n    "b",'}
+    assert to_equal.assertion == AssertionDiff('@@ -1,3 +1,2 @@\n  [\n-   "a",\n    "b",')
     assert thrown.summary == (
         f"{DESCRIBE} > {NESTED_DESCRIBE} > throws [plainly]?: boom went the thing"
     )
-    assert thrown.details == {}
+    assert thrown.assertion is None
 
 
 def _json_results(tmp_path: Path, message: str) -> str:
@@ -336,15 +336,14 @@ def test_json_failures_carry_values_only_when_the_message_lists_them(tmp_path: P
         "tokens counts: Error: expect(received).toEqual(expected) // deep equality; "
         'expected {"a": 1, "b": "x"}, received {"a": 2, "b": "x"}'
     )
-    assert jest.findings[0].details == {
-        "expected": '{"a": 1, "b": "x"}',
-        "received": '{"a": 2, "b": "x"}',
-    }
+    assert jest.findings[0].assertion == AssertionValues(
+        expected='{"a": 1, "b": "x"}', received='{"a": 2, "b": "x"}'
+    )
     assert vitest.findings[0].summary == (
         "tokens counts: AssertionError: expected 3 to be 4 // Object.is equality"
     )
-    assert vitest.findings[0].details == {}
-    assert long.findings[0].details["expected"] == long_value[:4000]
+    assert vitest.findings[0].assertion is None
+    assert long.findings[0].assertion == AssertionValues(expected=long_value[:4000], received="1")
     assert long.findings[0].summary == (
         f"tokens counts: expect(received).toBe(expected); expected {'x' * 77}..., received 1"
     )
@@ -389,3 +388,20 @@ def test_root_cause_hash_ignores_the_values_a_failure_prints(tmp_path: Path) -> 
 
     assert [f.summary for f in first] != [f.summary for f in second]
     assert [f.root_cause_hash for f in first] == [f.root_cause_hash for f in second]
+
+
+def test_cached_findings_load_with_or_without_assertion_values() -> None:
+    finding = Finding(
+        gate=1,
+        kind="test_failure",
+        attribution="patch_introduced",
+        location=TEST_PATH,
+        rule="test_failure",
+        summary="counts tokens: expect(received).toBe(expected)",
+        assertion=AssertionValues(expected="4", received="3"),
+    )
+    older = finding.to_cache_dict()
+    del older["assertion"]
+
+    assert Finding.from_cache_dict(finding.to_cache_dict()) == finding
+    assert Finding.from_cache_dict(older).assertion is None
