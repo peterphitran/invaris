@@ -286,7 +286,14 @@ def _with_type_only_files(
     return CoverageReport(covered, executable, coverage.branch_arcs, coverage.test_impact)
 
 
-def _read_results(results_file: Path, result: CommandResult, repo_root: Path) -> TestResults | None:
+def _read_results(
+    results_file: Path, result: CommandResult, repo_root: Path, kind: RunnerKind
+) -> TestResults | None:
+    """Read the results file; only Jest and Bun fall back to the totals they print.
+
+    Vitest prints its normal report beside the JSON one, so a missing JSON file is a broken run,
+    not a run to judge from its printed totals.
+    """
     if results_file.is_file():
         try:
             text = results_file.read_text(encoding="utf-8")
@@ -295,6 +302,8 @@ def _read_results(results_file: Path, result: CommandResult, repo_root: Path) ->
             return parse_test_results_json(text, repo_root)
         except (OSError, CoverageFormatError):
             pass
+    if kind == "vitest":
+        return None
     return parse_test_summary_text(result.combined_output)
 
 
@@ -662,7 +671,9 @@ class TypeScriptLanguageRunner:
                 env=run_environment(env),
             )
             failure = _command_failure(result)
-            results = None if failure else _read_results(results_file, result, base_root)
+            results = (
+                None if failure else _read_results(results_file, result, base_root, runner.kind)
+            )
         if failure is not None:
             return fail_closed_outcome(
                 check_id, 1, "base_probe_error", failure, elapsed_ms=result.elapsed_ms
@@ -739,7 +750,7 @@ def _judge_test_run(
     failure = _command_failure(result)
     if failure is not None:
         return _inconclusive_run(failure, result.elapsed_ms)
-    results = _read_results(results_file, result, snapshot.repo_root)
+    results = _read_results(results_file, result, snapshot.repo_root, runner.kind)
     if results is None:
         return _inconclusive_run(
             f"test results were not produced: {_tail(result)}", result.elapsed_ms
@@ -827,7 +838,7 @@ class TypeScriptMutationBackend:
                     timeout_s=timeout_s,
                     env=run_environment(env),
                 )
-                results = _read_results(results_file, result, repo_root)
+                results = _read_results(results_file, result, repo_root, runner.kind)
         finally:
             file_path.write_bytes(original)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
