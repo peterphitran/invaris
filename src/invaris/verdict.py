@@ -83,6 +83,7 @@ class Finding:
     affected_tests: int | None = None
     sample_tests: list[str] = field(default_factory=list)
     minimal_cmd: str = ""
+    details: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.file_path and self.location:

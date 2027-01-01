@@ -18,6 +18,11 @@ from invaris.paths import to_repo_rel_posix
 from invaris.verdict import Finding
 
 MAX_FAILURE_FINDINGS: Final = 25
+MAX_DETAIL_CHARS: Final = 4000
+MAX_SUMMARY_VALUE_CHARS: Final = 80
+_VALUE_LINE_RE: Final = re.compile(r"^(?P<side>Expected|Received)(?: [a-z ]+)?: ?(?P<value>.*)$")
+_DIFF_LEGEND_RE: Final = re.compile(r"^[-+] (?:Expected|Received)\s+[-+] \d+$")
+_STACK_LINE_RE: Final = re.compile(r"^\s+at \S")
 _IGNORED_SEGMENT: Final = "node_modules"
 _VITEST_TOTALS_RE: Final = re.compile(r"^\s*Tests\s+(?P<body>.+)$", re.MULTILINE)
 _JEST_TOTALS_RE: Final = re.compile(r"^\s*Tests:\s+(?P<body>.+)$", re.MULTILINE)
@@ -232,24 +237,74 @@ class TestResults:
         return [failure.finding for failure in self.failures]
 
 
-def _first_line(messages: object) -> str:
+def _message_text(messages: object) -> str:
     if isinstance(messages, list) and messages:
-        text = str(messages[0])
-    elif isinstance(messages, str):
-        text = messages
-    else:
-        return ""
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
+        return str(messages[0])
+    return messages if isinstance(messages, str) else ""
+
+
+def _split_first_line(message: str) -> tuple[str, list[str]]:
+    lines = message.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip():
+            return line.strip(), lines[index + 1 :]
+    return "", []
+
+
+def _assertion_details(message: str) -> dict[str, str]:
+    """Read the expected and received values, or the diff, that follow a matcher's first line.
+
+    Bun and Jest print `Expected: 4` and `Received: 3`, or a diff with a
+    `- Expected  - 1` and `+ Received  + 1` legend. Returns {} when the message has neither.
+    """
+    body: list[str] = []
+    for line in _split_first_line(message)[1]:
+        if _STACK_LINE_RE.match(line):
+            break
+        body.append(line.rstrip())
+    legend = [line for line in body if _DIFF_LEGEND_RE.match(line)]
+    if len(legend) == 2:
+        diff = "\n".join(line for line in body if line not in legend).strip("\n")
+        return {"diff": diff[:MAX_DETAIL_CHARS]} if diff else {}
+    values: dict[str, list[str]] = {}
+    side = ""
+    for line in body:
+        match = _VALUE_LINE_RE.match(line)
+        if match is not None and match.group("side").lower() not in values:
+            side = match.group("side").lower()
+            values[side] = [match.group("value")]
+        elif side and line:
+            values[side].append(line)
+        else:
+            side = ""
+    if set(values) != {"expected", "received"}:
+        return {}
+    return {key: "\n".join(lines)[:MAX_DETAIL_CHARS] for key, lines in values.items()}
+
+
+def _short(text: str) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= MAX_SUMMARY_VALUE_CHARS:
+        return flat
+    return flat[: MAX_SUMMARY_VALUE_CHARS - 3] + "..."
+
+
+def _details_note(details: Mapping[str, str]) -> str:
+    if "diff" in details:
+        changed = [line for line in details["diff"].splitlines() if line.startswith(("-", "+"))]
+        return f"diff (- expected, + received): {_short(' '.join(changed))}"
+    if details:
+        return f"expected {_short(details['expected'])}, received {_short(details['received'])}"
     return ""
 
 
 def _test_failure(
-    rel: str, name: str, detail: str, kind: str, rule: str, rerunnable: TestId | None
+    rel: str, name: str, message: str, kind: str, rule: str, rerunnable: TestId | None
 ) -> TestFailure:
+    detail = _split_first_line(message)[0]
+    details = _assertion_details(message) if kind != "suite" else {}
     label = f"{name}: {detail}" if detail else name
+    note = _details_note(details)
     sample = rerunnable.filter_name if rerunnable is not None else name
     finding = Finding(
         gate=1,
@@ -257,9 +312,10 @@ def _test_failure(
         attribution="patch_introduced",
         location=rel,
         rule=rule,
-        summary=label[:240],
+        summary=(f"{label}; {note}" if note else label)[:240],
         file_path=rel,
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
+        details=details,
     )
     return TestFailure(finding, rerunnable)
 
@@ -298,7 +354,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
                     _test_failure(
                         rel,
                         name,
-                        _first_line(assertion.get("failureMessages")),
+                        _message_text(assertion.get("failureMessages")),
                         "test",
                         "test_failure",
                         TestId(rel, name) if rel else None,
@@ -312,7 +368,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
                     _test_failure(
                         rel,
                         "test suite failed to run",
-                        _first_line(suite.get("message")),
+                        _message_text(suite.get("message")),
                         "suite",
                         "collection_error",
                         None,
@@ -369,10 +425,10 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
         if rel and rel not in failing_files:
             failing_files.append(rel)
         if len(failures) < MAX_FAILURE_FINDINGS:
-            detail = _first_line(problem.attrib.get("message") or problem.text or "")
+            message = problem.attrib.get("message") or problem.text or ""
             rerunnable = TestId(rel, " ".join((*describes, tc_name))) if rel else None
             failures.append(
-                _test_failure(rel or "tests", name, detail, "test", "test_failure", rerunnable)
+                _test_failure(rel or "tests", name, message, "test", "test_failure", rerunnable)
             )
     return TestResults(total, passed, failed, 0, failures, failing_files, failing_tests)
 
