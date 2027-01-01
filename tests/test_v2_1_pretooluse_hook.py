@@ -518,6 +518,41 @@ def test_protected_path_guard_blocks_same_segment_mutations(
 @pytest.mark.parametrize(
     "command",
     [
+        "rm -rf .invaris",
+        "rm -rf .",
+        "rm -rf ./",
+        "mv .invaris /tmp/old-invaris",
+        "git rm -r -q .invaris",
+        "cd .invaris && cd .. && rm -rf .invaris",
+    ],
+)
+def test_protected_path_guard_blocks_removing_a_directory_that_holds_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-tree", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        "Invaris guard: blocked Bash targeting protected path `.invaris/contract.toml` "
+        "(declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["rm -rf node_modules dist", "rm -rf src", "mv build /tmp/old-build"],
+)
+def test_protected_path_guard_allows_removing_a_directory_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-tree-ok", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "sed -i 's/init .invaris\\/contract.toml/x/' src/cli.py",
         "sed -i '' 's|.invaris/contract.toml|x|' src/cli.py",
         "sed -i.bak -e 's|.invaris/contract.toml|x|' src/cli.py",
