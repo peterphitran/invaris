@@ -1333,12 +1333,12 @@ def test_adapter_probe_is_ok_when_any_component_resolves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = make_rig(tmp_path)
-    assert TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with()).ok
+    assert TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with()).ok
     (rig.repo / "node_modules" / ".bin" / "tsc").unlink()
-    assert TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with()).ok
+    assert TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with()).ok
     (rig.repo / "node_modules" / ".bin" / "vitest").unlink()
     hermetic_path(tmp_path, monkeypatch)
-    probe = TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with())
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
     assert not probe.ok and "`tsc`" in (probe.missing_reason or "")
     assert "`vitest`" in (probe.missing_reason or "")
 

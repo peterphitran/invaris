@@ -163,7 +163,7 @@ def execute_generic_gate1(
             [CheckOutcome(check_id=check_id, gate=GATE, status=CHECK_NA, reason="no changes")]
         )
 
-    probe = adapter.probe_toolchain(snapshot.repo_root, contract, env)
+    probe = adapter.probe_toolchain(snapshot, contract, env)
     if not probe.ok:
         return Gate1Run([probe_failure_outcome(check_id, GATE, probe)])
 

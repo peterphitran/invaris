@@ -173,7 +173,7 @@ class LanguageAdapter(Protocol):
 
     def probe_toolchain(
         self,
-        repo_root: Path,
+        snapshot: Snapshot,
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe: ...

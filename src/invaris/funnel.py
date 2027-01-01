@@ -123,7 +123,7 @@ def _run_language_adapter(
     language = adapter.language_id
     run = LanguageRun()
     try:
-        probe = adapter.probe_toolchain(snapshot.repo_root, contract, env)
+        probe = adapter.probe_toolchain(snapshot, contract, env)
         if not probe.ok:
             run.outcomes.append(
                 probe_failure_outcome(namespaced_check_id(language, "toolchain"), 0, probe)
