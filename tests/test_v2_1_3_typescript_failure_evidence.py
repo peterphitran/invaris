@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,12 @@ from invaris.languages.ts_coverage import parse_junit_results_xml
 from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
 from invaris.verdict import FAIL
 from test_v2_0_typescript_adapter import (
+    MATH_PATH,
+    MATH_TEST_PATH,
     Rig,
     change,
+    contract_with,
+    gate1_snapshot,
     install_bin,
     make_rig,
     run_funnel,
@@ -72,6 +77,14 @@ def _bun_rig(tmp_path: Path) -> Rig:
     )
     (rig.repo / TEST_PATH).write_text(TEST_SOURCE, encoding="utf-8")
     return rig
+
+
+def _put_bun_on_path(rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move `bun` out of node_modules onto PATH, where a Bun install puts it."""
+    bin_dir = tmp_path / "bun-bin"
+    bin_dir.mkdir()
+    (rig.repo / "node_modules" / ".bin" / "bun").rename(bin_dir / "bun")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
 
 def test_bun_test_run_keeps_the_runner_output(tmp_path: Path) -> None:
@@ -155,4 +168,52 @@ def test_bun_sample_tests_use_the_full_name_bun_filters_on(tmp_path: Path) -> No
         [f"{TEST_PATH}::{DESCRIBE} drops the oldest chat first when over budget"],
         [f"{TEST_PATH}::{DESCRIBE} counts tokens"],
         [f"{TEST_PATH}::{DESCRIBE} {NESTED_DESCRIBE} throws [plainly]?"],
+    ]
+
+
+def test_bun_test_failures_record_a_command_that_reruns_one_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _bun_rig(tmp_path)
+    _put_bun_on_path(rig, tmp_path, monkeypatch)
+    snapshot = snapshot_for(rig.repo, change(TEST_PATH, TEST_SOURCE))
+
+    outcome = TypeScriptLanguageRunner().run_tests_with_coverage(
+        snapshot, load_contract(rig.repo), [TEST_PATH]
+    )
+
+    assert [f.minimal_cmd for f in outcome.findings] == [
+        "bun test web/context.test.ts -t "
+        "'^buildConversationContext drops the oldest chat first when over budget$'",
+        "bun test web/context.test.ts -t '^buildConversationContext counts tokens$'",
+        "bun test web/context.test.ts -t "
+        "'^buildConversationContext with a \\$0 budget \\(it'\"'\"'s \"empty\"\\) "
+        "throws \\[plainly\\]\\?$'",
+    ]
+
+
+def test_vitest_and_jest_failures_record_a_command_that_reruns_one_test(
+    tmp_path: Path,
+) -> None:
+    failing = f"// mock-assert: {MATH_PATH} :: impossible text\n"
+    vitest = make_rig(tmp_path / "vitest")
+    vitest.write_patch(asserts=failing)
+    jest = make_rig(
+        tmp_path / "jest", runner_name="jest", deps='{"devDependencies": {"jest": "^29"}}'
+    )
+    jest.write_patch(asserts=failing)
+    jest_contract = contract_with('test = ["jest", "--silent"]')
+    runner = TypeScriptLanguageRunner()
+
+    vitest_run = runner.run_tests_with_coverage(
+        gate1_snapshot(vitest), contract_with(), [MATH_TEST_PATH]
+    )
+    jest_run = runner.run_tests_with_coverage(gate1_snapshot(jest), jest_contract, [MATH_TEST_PATH])
+
+    pattern = "'^web/math\\.test\\.ts case 0$'"
+    assert [f.minimal_cmd for f in vitest_run.findings] == [
+        f"node_modules/.bin/vitest run web/math.test.ts -t {pattern}"
+    ]
+    assert [f.minimal_cmd for f in jest_run.findings] == [
+        f"node_modules/.bin/jest --silent --runTestsByPath web/math.test.ts -t {pattern}"
     ]
