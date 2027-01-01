@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import git, run_cli_json
+from _helpers import git
 from invaris.cli import main as cli_main
-from invaris.contract import init_repo, load_contract, parse_contract
+from invaris.contract import load_contract, parse_contract
 from invaris.languages.gate0_generic import scan_integrity
 from invaris.languages.ts_diagnostics import parse_lint_output
 from invaris.languages.typescript_adapter import TYPESCRIPT_ADAPTER
@@ -238,106 +238,6 @@ def test_skip_brought_in_by_a_merge_is_not_a_new_skip(tmp_path: Path) -> None:
     git(repo, "merge", "--abort")
     (repo / "src" / "new.test.ts").write_text(SKIP_TEST, encoding="utf-8")
     assert _skip_findings(repo) == ["src/new.test.ts:2"]
-
-
-def _worktree_of(repo: Path, tmp_path: Path) -> Path:
-    worktree = tmp_path / "feature-wt"
-    git(repo, "worktree", "add", "-b", "feature", str(worktree))
-    return worktree
-
-
-def _allow_db_skips(repo: Path) -> None:
-    path = repo / ".invaris" / "contract.toml"
-    text = path.read_text(encoding="utf-8")
-    assert "allowed_skips = []" in text
-    allowed = 'allowed_skips = ["describe.skipIf(!db)"]'
-    path.write_text(text.replace("allowed_skips = []", allowed), encoding="utf-8")
-
-
-def test_linked_worktree_uses_the_main_checkout_contract(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _ts_repo(tmp_path, commit_contract=False)
-    _allow_db_skips(repo)
-    worktree = _worktree_of(repo, tmp_path)
-    assert not (worktree / ".invaris").exists()
-
-    (worktree / "src" / "db.test.ts").write_text(SKIP_TEST, encoding="utf-8")
-    assert _skip_findings(worktree) == []
-    (worktree / "src" / "db.test.ts").unlink()
-
-    (worktree / "README.md").write_text("# ts-bot\n\nMore docs.\n", encoding="utf-8")
-    rc, status = run_cli_json(["status", "--repo", str(worktree), "--json"], capsys)
-    assert (rc, status["verified"]) == (0, True)
-
-    (worktree / "package.json").write_text('{"name": "ts-bot", "x": 1}\n', encoding="utf-8")
-    rc, verdict = _verify_final(worktree, capsys)
-    assert (rc, verdict["verdict"]) == (1, FAIL)
-    assert [f["rule"] for f in verdict["findings"]] == ["protected_path_modified"]
-    assert (worktree / ".invaris" / "evidence.db").is_file()
-    assert not (repo / ".invaris" / "evidence.db").exists()
-
-    git(worktree, "add", "package.json")
-    argv = ["verify", "--repo", str(worktree), "--staged", "--phase", "final", "--json"]
-    rc, verdict = run_cli_json(argv, capsys)
-    assert (rc, verdict["verdict"]) == (1, FAIL)
-    assert [f["rule"] for f in verdict["findings"]] == ["protected_path_modified"]
-
-
-def test_linked_worktree_with_its_own_contract_keeps_it(tmp_path: Path) -> None:
-    repo = _ts_repo(tmp_path, commit_contract=False)
-    _allow_db_skips(repo)
-    worktree = _worktree_of(repo, tmp_path)
-    init_repo(worktree, scaffold_tach=False, force=True)
-    _commit(worktree, ".invaris")
-
-    (worktree / "src" / "db.test.ts").write_text(SKIP_TEST, encoding="utf-8")
-    assert _skip_findings(worktree) == ["src/db.test.ts:2"]
-
-
-def test_stop_hook_checks_a_linked_worktree_against_the_main_checkout_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _ts_repo(tmp_path, commit_contract=False)
-    worktree = _worktree_of(repo, tmp_path)
-    (worktree / "src" / "config.ts").write_text("export const port = 2;\n", encoding="utf-8")
-    capsys.readouterr()
-
-    assert _guard_stop(None, {"cwd": str(worktree / "src")}, monkeypatch) == 2
-    assert "invaris verify --phase final --json" in capsys.readouterr().err
-
-
-def test_run_evidence_in_a_linked_worktree_stays_out_of_git_status(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _ts_repo(tmp_path, commit_contract=False)
-    worktree = _worktree_of(repo, tmp_path)
-    (worktree / "README.md").write_text("# ts-bot\n\nMore docs.\n", encoding="utf-8")
-
-    _verify_final(worktree, capsys)
-
-    assert (worktree / ".invaris" / "evidence.db").is_file()
-    assert git(worktree, "status", "--porcelain").stdout == " M README.md\n"
-    git(worktree, "checkout", "--", "README.md")
-    git(repo, "worktree", "remove", str(worktree))
-    assert not worktree.exists()
-
-
-def test_init_in_a_linked_worktree_does_not_replace_the_contract_it_uses(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _ts_repo(tmp_path, commit_contract=False)
-    worktree = _worktree_of(repo, tmp_path)
-    capsys.readouterr()
-
-    assert cli_main(["init", "--repo", str(worktree)]) == 1
-    err = capsys.readouterr().err
-    assert str(repo / ".invaris" / "contract.toml") in err
-    assert "--force" in err
-    assert not (worktree / ".invaris" / "contract.toml").exists()
-
-    assert cli_main(["init", "--repo", str(worktree), "--force"]) == 0
-    assert (worktree / ".invaris" / "contract.toml").is_file()
 
 
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:

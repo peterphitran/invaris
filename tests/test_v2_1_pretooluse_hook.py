@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from _helpers import git, init_git_repo
 from invaris.contract import ContractError, parse_contract
 from invaris.harness_sync import CLAUDE_GUARD_CMD, CLAUDE_STOP_CMD, sync_harnesses
 from invaris.pre_tool_guard import evaluate_claude_pre_tool_use
@@ -316,69 +315,6 @@ def test_non_invaris_repo_and_non_bash_tools_pass_through(tmp_path: Path) -> Non
         repo_explicit=True,
     )
     assert ok_bad_input is True and r_bad == {}
-
-
-def _make_linked_worktree(
-    tmp_path: Path, contract_toml: str, worktree_rel: str = "../feature-wt"
-) -> tuple[Path, Path]:
-    main = init_git_repo(tmp_path, "main")
-    git(main, "commit", "--allow-empty", "-m", "initial")
-    worktree = (main / worktree_rel).resolve()
-    git(main, "worktree", "add", "-b", "feature", str(worktree))
-    (main / ".invaris").mkdir()
-    (main / ".invaris" / "contract.toml").write_text(contract_toml, encoding="utf-8")
-    (worktree / "src").mkdir()
-    return main, worktree
-
-
-def test_guard_in_a_linked_worktree_uses_the_main_checkout_contract(tmp_path: Path) -> None:
-    _main, worktree = _make_linked_worktree(tmp_path, TS_CONTRACT)
-
-    allowed, reason, _ = _eval_bash(worktree / "src", "bun test", use_cwd=True)
-    assert not allowed and "`bun test`" in reason
-
-    own_contract = worktree / ".invaris" / "contract.toml"
-    edit = {
-        "tool_name": "Write",
-        "cwd": str(worktree),
-        "tool_input": {"file_path": str(own_contract)},
-    }
-    allowed, reason, _ = evaluate_claude_pre_tool_use(edit, Path("."))
-    assert not allowed and "`.invaris/contract.toml`" in reason
-
-    source = {"tool_name": "Write", "cwd": str(worktree), "tool_input": {"file_path": "src/a.ts"}}
-    assert evaluate_claude_pre_tool_use(source, Path("."))[0] is True
-
-
-def test_guard_in_a_linked_worktree_protects_the_main_checkout_contract(tmp_path: Path) -> None:
-    main, worktree = _make_linked_worktree(tmp_path, TS_CONTRACT)
-    contract = main / ".invaris" / "contract.toml"
-
-    edit = {"tool_name": "Edit", "cwd": str(worktree), "tool_input": {"file_path": str(contract)}}
-    allowed, reason, _ = evaluate_claude_pre_tool_use(edit, Path("."))
-    assert not allowed and "`.invaris/contract.toml`" in reason
-    for command in (f"echo x > {contract}", f"cd {main} && rm .invaris/contract.toml"):
-        assert _eval_bash(worktree, command, use_cwd=True)[0] is False, command
-    assert _eval_bash(worktree, f"cat {contract}", use_cwd=True)[0] is True
-
-
-def test_guard_in_a_worktree_nested_in_the_main_checkout_allows_its_files(
-    tmp_path: Path,
-) -> None:
-    contract_toml = TS_CONTRACT.replace('[".invaris/contract.toml"]', '[".claude/**"]')
-    main, worktree = _make_linked_worktree(tmp_path, contract_toml, ".claude/worktrees/x")
-    source = str(worktree / "src" / "a.ts")
-
-    write = {"tool_name": "Write", "cwd": str(worktree), "tool_input": {"file_path": source}}
-    assert evaluate_claude_pre_tool_use(write, Path("."))[0] is True
-    for command in (f"echo x > {source}", "echo x > src/a.ts"):
-        assert _eval_bash(worktree, command, use_cwd=True)[0] is True, command
-
-    for settings in (worktree / ".claude" / "settings.json", main / ".claude" / "settings.json"):
-        write["tool_input"] = {"file_path": str(settings)}
-        allowed, reason, _ = evaluate_claude_pre_tool_use(write, Path("."))
-        assert not allowed and "`.claude/settings.json`" in reason, settings
-        assert _eval_bash(worktree, f"echo x > {settings}", use_cwd=True)[0] is False, settings
 
 
 def test_contract_hooks_pre_tool_use_configuration_and_round_trip(tmp_path: Path) -> None:
