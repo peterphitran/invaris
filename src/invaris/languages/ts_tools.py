@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 from collections.abc import Mapping, Sequence
@@ -11,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Final, Literal
 
 from invaris.contract import Contract, resolve_repo_tool
+from invaris.languages.ts_package import read_package_json
 from invaris.snapshot import list_repo_files
 
 RunnerKind = Literal["vitest", "jest", "bun"]
@@ -177,14 +177,6 @@ def lint_kind(argv: Sequence[str]) -> LintKind | None:
         if name == "eslint":
             return "eslint"
     return None
-
-
-def read_package_json(repo_root: Path) -> dict[str, object]:
-    try:
-        data = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _declared_dependencies(package: Mapping[str, object]) -> set[str]:

@@ -62,13 +62,22 @@ depends_on = []
 path = "invaris.languages.ids"
 depends_on = []
 
+[[modules]]
+path = "invaris.languages.ts_package"
+depends_on = []
+
 # ---------------------------------------------------------------------------
 # Layer 1: Core repo, git snapshot, contract, AST, and coverage SQLite helpers
 # ---------------------------------------------------------------------------
 
 [[modules]]
 path = "invaris.contract"
-depends_on = ["invaris.languages.ids", "invaris.layout", "invaris.paths"]
+depends_on = [
+    "invaris.languages.ids",
+    "invaris.languages.ts_package",
+    "invaris.layout",
+    "invaris.paths",
+]
 
 [[modules]]
 path = "invaris.pre_tool_guard"
@@ -571,7 +580,7 @@ depends_on = ["invaris.languages.protocol", "invaris.languages.ts_lexer"]
 
 [[modules]]
 path = "invaris.languages.ts_tools"
-depends_on = ["invaris.contract", "invaris.snapshot"]
+depends_on = ["invaris.contract", "invaris.languages.ts_package", "invaris.snapshot"]
 
 [[modules]]
 path = "invaris.languages.ts_diagnostics"

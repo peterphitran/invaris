@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import configparser
-import json
 import os
 import re
 import shutil
@@ -22,6 +21,7 @@ from invaris.languages.ids import (
     detect_repo_languages,
     language_for_path,
 )
+from invaris.languages.ts_package import read_package_json
 from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
 from invaris.paths import strip_dot_slash
 
@@ -709,15 +709,6 @@ def resolve_repo_tool(
     return None
 
 
-def _read_package_json(repo_root: Path) -> dict[str, Any]:
-    """Return the root `package.json` object, or `{}` when it is missing or malformed."""
-    try:
-        data = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _detect_project_meta(
     repo_root: Path, languages: Sequence[LanguageId] = ("python",)
 ) -> tuple[str, str]:
@@ -749,7 +740,7 @@ def _detect_project_meta(
                     break
         return name, pyver
     if "typescript" in languages:
-        pkg_name = _read_package_json(repo_root).get("name")
+        pkg_name = read_package_json(repo_root).get("name")
         if isinstance(pkg_name, str) and pkg_name.strip():
             return pkg_name.strip(), pyver
     cargo_toml = repo_root / "Cargo.toml"
@@ -895,7 +886,7 @@ _START_RUNS_ONE_FILE = re.compile(
 
 def _detect_ts_entrypoints(repo_root: Path) -> tuple[str, ...]:
     """Return the source files the root `package.json` names as what the project runs."""
-    pkg = _read_package_json(repo_root)
+    pkg = read_package_json(repo_root)
     bins = pkg.get("bin")
     named = [pkg.get("main"), pkg.get("module")]
     named.extend(bins.values() if isinstance(bins, dict) else [bins])
