@@ -1499,16 +1499,20 @@ def test_runner_fails_closed_on_crash_timeout_suite_error_and_missing_reports(
     assert broken.failed_tests == 1 and broken.findings[0].kind == "collection_error"
 
 
-def test_runner_falls_back_to_stdout_totals_and_v8_coverage(tmp_path: Path) -> None:
-    rig = make_rig(tmp_path)
+def test_jest_runner_falls_back_to_stdout_totals(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, runner_name="jest", deps='{"devDependencies": {"jest": "^29"}}')
     rig.write_patch()
-    snapshot = gate1_snapshot(rig)
     rig.configure_runner(omit_results=True)
     summary_only = TypeScriptLanguageRunner().run_tests_with_coverage(
-        snapshot, contract_with(), [MATH_TEST_PATH]
+        gate1_snapshot(rig), contract_with(), [MATH_TEST_PATH]
     )
     assert summary_only.passed and summary_only.total_tests == 2
 
+
+def test_runner_reads_v8_coverage(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    snapshot = gate1_snapshot(rig)
     rig.configure_runner(coverage_format="v8", files={MATH_PATH: {"uncovered": [3]}})
     v8 = TypeScriptLanguageRunner().run_tests_with_coverage(
         snapshot, contract_with(), [MATH_TEST_PATH]
@@ -1986,12 +1990,12 @@ def test_run_mutant_text_summary_fallback_handles_empty_failing_tests(tmp_path: 
     src_file = repo / "src" / "calc.ts"
     src_file.write_text("export const ok = (x: number) => x > 1;\n", encoding="utf-8")
     (repo / "tests" / "calc.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
-    fake_vitest = repo / "node_modules" / ".bin" / "vitest"
-    fake_vitest.write_text(
-        "#!/bin/sh\necho 'Tests  1 failed | 1 passed (2)'\nexit 1\n",
+    fake_jest = repo / "node_modules" / ".bin" / "jest"
+    fake_jest.write_text(
+        "#!/bin/sh\necho 'Tests:       1 failed, 1 passed, 2 total'\nexit 1\n",
         encoding="utf-8",
     )
-    fake_vitest.chmod(0o755)
+    fake_jest.chmod(0o755)
     contract = parse_contract('[project]\nname = "ts-fallback"\nlanguages = ["typescript"]\n')
     mutant = GenericMutant(
         mutant_id="m_fallback",
