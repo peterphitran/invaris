@@ -51,8 +51,10 @@ from invaris.languages.ts_tools import (
     RunnerKind,
     TestCommand,
     build_test_argv,
+    dependencies_not_installed,
     detect_lint_command,
     detect_test_command,
+    install_command,
     link_node_modules,
     resolve_argv,
     run_environment,
@@ -171,6 +173,17 @@ def _prepare_roots(snapshot: Snapshot) -> list[Path]:
 
 def _missing_tool_reason(name: str) -> str:
     return f"`{name}` was not found in node_modules/.bin or on PATH"
+
+
+def _unresolved_reason(repo_root: Path, names: Sequence[str], reasons: Sequence[str]) -> str:
+    """Join why tools are missing, or name the install command when dependencies are missing."""
+    if names and dependencies_not_installed(repo_root):
+        listed = ", ".join(f"`{name}`" for name in names)
+        return (
+            "package.json dependencies are not installed "
+            f"(no node_modules; {listed} not found); run `{install_command(repo_root)}`"
+        )
+    return "; ".join(reasons)
 
 
 @dataclass(frozen=True)
@@ -514,6 +527,30 @@ def resolve_runner(
     return ResolvedRunner(command.kind, argv, command.argv[0])
 
 
+def _probe_runner(
+    command: TestCommand,
+    repo_root: Path,
+    roots: Sequence[Path],
+    env: Mapping[str, str] | None,
+) -> ToolchainProbe:
+    if command.kind is None:
+        name = command.argv[0] if command.argv else "vitest"
+        reason = (
+            f"unsupported test runner `{name}`; configure vitest, jest, or bun"
+            if command.argv
+            else "no vitest or jest (or bun) test runner detected"
+        )
+        return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
+    name = command.argv[0]
+    argv = resolve_argv(command.argv, roots, env)
+    if argv is None:
+        reason = _unresolved_reason(repo_root, [name], [_missing_tool_reason(name)])
+        return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
+    return ToolchainProbe(
+        ok=True, tool=name, version=get_tool_version(argv[:1], repo_root, env=env)
+    )
+
+
 def _results_filename(kind: RunnerKind) -> str:
     return "results.xml" if kind == "bun" else "results.json"
 
@@ -527,21 +564,7 @@ class TypeScriptLanguageRunner:
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
         command = plan_gate_commands(repo_root, contract, env).test
-        if command.kind is None:
-            name = command.argv[0] if command.argv else "vitest"
-            reason = (
-                f"unsupported test runner `{name}`; configure vitest, jest, or bun"
-                if command.argv
-                else "no vitest or jest (or bun) test runner detected"
-            )
-            return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
-        argv = resolve_argv(command.argv, [repo_root], env)
-        if argv is None:
-            return ToolchainProbe(
-                ok=False, tool=command.argv[0], missing_reason=_missing_tool_reason(command.argv[0])
-            )
-        version = get_tool_version(argv[:1], repo_root, env=env)
-        return ToolchainProbe(ok=True, tool=command.argv[0], version=version)
+        return _probe_runner(command, repo_root, [repo_root], env)
 
     def discover_tests(self, snapshot: Snapshot, contract: Contract) -> list[str]:
         selected: set[str] = set()
@@ -822,23 +845,35 @@ class TypeScriptLanguageAdapter:
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
+        """Fail when no planned tool resolves, or a Gate 0 tool is missing with no node_modules.
+
+        A missing test runner alone does not block Gate 0: Gate 1 probes it before it runs.
+        """
         repo_root = snapshot.repo_root
-        command, _configured = typecheck_command(contract)
-        argv = resolve_argv(command, _prepare_roots(snapshot), env)
-        runner_probe = TypeScriptLanguageRunner().probe_toolchain(repo_root, contract, env)
-        if argv is not None:
-            return ToolchainProbe(
-                ok=True, tool=command[0], version=get_tool_version(argv[:1], repo_root, env=env)
-            )
-        if runner_probe.ok:
-            return runner_probe
+        roots = _prepare_roots(snapshot)
+        plan = plan_gate_commands(repo_root, contract, env)
+        lint = plan.lint.argv if plan.lint is not None else None
+        static = [(cmd[0], resolve_argv(cmd, roots, env)) for cmd in (plan.typecheck, lint) if cmd]
+        usable = [(name, argv) for name, argv in static if argv is not None]
+        missing = [name for name, argv in static if argv is None]
+        runner = _probe_runner(plan.test, repo_root, roots, env)
+        if not (missing and dependencies_not_installed(repo_root)):
+            if usable:
+                name, argv = usable[0]
+                version = get_tool_version(argv[:1], repo_root, env=env)
+                return ToolchainProbe(ok=True, tool=name, version=version)
+            if runner.ok:
+                return runner
+        reasons = [_missing_tool_reason(name) for name in missing]
+        if not runner.ok and plan.test.kind is not None:
+            missing.append(runner.tool)
+            reasons.append(_missing_tool_reason(runner.tool))
+        elif not runner.ok:
+            reasons.append(runner.missing_reason or "no test runner available")
         return ToolchainProbe(
             ok=False,
-            tool=command[0],
-            missing_reason=(
-                f"{_missing_tool_reason(command[0])}; "
-                f"{runner_probe.missing_reason or 'no test runner available'}"
-            ),
+            tool=", ".join(missing) or runner.tool,
+            missing_reason=_unresolved_reason(repo_root, missing, reasons),
         )
 
 
