@@ -190,10 +190,10 @@ def test_bun_test_failures_record_a_command_that_reruns_one_test(
     )
 
     assert [f.minimal_cmd for f in outcome.findings] == [
-        "bun test web/context.test.ts -t "
+        "CI=true bun test web/context.test.ts -t "
         "'^buildConversationContext drops the oldest chat first when over budget$'",
-        "bun test web/context.test.ts -t '^buildConversationContext counts tokens$'",
-        "bun test web/context.test.ts -t "
+        "CI=true bun test web/context.test.ts -t '^buildConversationContext counts tokens$'",
+        "CI=true bun test web/context.test.ts -t "
         "'^buildConversationContext with a \\$0 budget \\(it'\"'\"'s \"empty\"\\) "
         "throws \\[plainly\\]\\?$'",
     ]
@@ -219,10 +219,10 @@ def test_vitest_and_jest_failures_record_a_command_that_reruns_one_test(
 
     pattern = "'^web/math\\.test\\.ts case 0$'"
     assert [f.minimal_cmd for f in vitest_run.findings] == [
-        f"node_modules/.bin/vitest run web/math.test.ts -t {pattern}"
+        f"CI=true node_modules/.bin/vitest run web/math.test.ts -t {pattern}"
     ]
     assert [f.minimal_cmd for f in jest_run.findings] == [
-        f"node_modules/.bin/jest --silent --runTestsByPath web/math.test.ts -t {pattern}"
+        f"CI=true node_modules/.bin/jest --silent --runTestsByPath web/math.test.ts -t {pattern}"
     ]
 
 
@@ -258,8 +258,8 @@ def test_repro_shows_and_runs_the_command_for_one_failed_bun_test(
 
     assert shown_rc == 0
     assert (
-        "  command:  bun test web/context.test.ts -t '^buildConversationContext counts tokens$'\n"
-        in shown
+        "  command:  CI=true bun test web/context.test.ts "
+        "-t '^buildConversationContext counts tokens$'\n" in shown
     )
     assert (
         f"  log:      invaris query raw_log_slice --run-id {run_id} --artifact {GATE1_LOG}\n"
