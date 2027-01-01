@@ -8,6 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
 from typing import Final
 from urllib.parse import unquote, urlparse
@@ -258,38 +259,41 @@ def _split_first_line(message: str) -> tuple[str, list[str]]:
     return "", []
 
 
-def _assertion_details(message: str) -> Assertion | None:
-    """Read the expected and received values, or the diff, that follow a matcher's first line.
+def _read_assertion(message: str) -> Assertion | None:
+    """Read the diff, or the expected and received values, that follow a matcher's first line.
 
-    Bun and Jest print `Expected: 4` and `Received: 3`, or a diff with a
-    `- Expected  - 1` and `+ Received  + 1` legend. Returns None when the message has neither.
+    Bun and Jest print a diff with a `- Expected  - 1` and `+ Received  + 1` legend, or
+    `Expected: 4` and `Received: 3`. Returns None when the message has neither.
     """
-    body: list[str] = []
-    for line in _split_first_line(message)[1]:
-        if _STACK_LINE_RE.match(line):
-            break
-        body.append(line.rstrip())
-    legend = [line for line in body if _DIFF_LEGEND_RE.match(line)]
-    if len(legend) == 2:
-        diff = "\n".join(line for line in body if line not in legend).strip("\n")
-        return AssertionDiff(diff[:MAX_DETAIL_CHARS]) if diff else None
-    values: dict[str, list[str]] = {}
-    side = ""
-    for line in body:
-        match = _VALUE_LINE_RE.match(line)
-        if match is not None and match.group("side").lower() not in values:
-            side = match.group("side").lower()
-            values[side] = [match.group("value")]
-        elif side and line:
-            values[side].append(line)
-        else:
-            side = ""
-    if set(values) != {"expected", "received"}:
+    body = takewhile(lambda line: not _STACK_LINE_RE.match(line), _split_first_line(message)[1])
+    lines = [line.rstrip() for line in body]
+    return _read_diff(lines) or _read_values(lines)
+
+
+def _read_diff(lines: list[str]) -> AssertionDiff | None:
+    legend = [line for line in lines if _DIFF_LEGEND_RE.match(line)]
+    if len(legend) != 2:
         return None
-    return AssertionValues(
-        "\n".join(values["expected"])[:MAX_DETAIL_CHARS],
-        "\n".join(values["received"])[:MAX_DETAIL_CHARS],
-    )
+    diff = "\n".join(line for line in lines if line not in legend).strip("\n")
+    return AssertionDiff(_capped(diff)) if diff else None
+
+
+def _read_values(lines: list[str]) -> AssertionValues | None:
+    """Read each side's first value line and the non-blank lines it runs on to."""
+    values: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        match = _VALUE_LINE_RE.match(line)
+        if match is None or match.group("side").lower() in values:
+            continue
+        rest = takewhile(lambda more: more and not _VALUE_LINE_RE.match(more), lines[index + 1 :])
+        values[match.group("side").lower()] = _capped("\n".join([match.group("value"), *rest]))
+    if values.keys() != {"expected", "received"}:
+        return None
+    return AssertionValues(values["expected"], values["received"])
+
+
+def _capped(text: str) -> str:
+    return text[:MAX_DETAIL_CHARS]
 
 
 def _short(text: str) -> str:
@@ -312,7 +316,7 @@ def _test_failure(
     rel: str, name: str, message: str, kind: str, rule: str, rerunnable: TestId | None
 ) -> TestFailure:
     detail = _split_first_line(message)[0]
-    assertion = _assertion_details(message) if kind != "suite" else None
+    assertion = _read_assertion(message) if kind != "suite" else None
     label = (f"{name}: {detail}" if detail else name)[:240]
     note = _assertion_note(assertion)
     sample = rerunnable.filter_name if rerunnable is not None else name
