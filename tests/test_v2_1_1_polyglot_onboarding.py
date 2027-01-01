@@ -99,6 +99,67 @@ def test_polyglot_init_repo_detects_python_ts_bun_and_rust(tmp_path: Path) -> No
     assert "rust-toolchain*" in rs_contract.integrity.protected_paths
 
 
+def _init_ts_low_tier(tmp_path: Path, package_json: str) -> tuple[str, ...]:
+    (tmp_path / "outside.ts").write_text("export {};\n", encoding="utf-8")
+    repo = _init_git(tmp_path, "ts-entry")
+    (repo / "package.json").write_text(package_json, encoding="utf-8")
+    (repo / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    for rel in ("src/index.ts", "src/main.ts", "src/cli.ts", "bin/run.sh"):
+        (repo / rel).parent.mkdir(exist_ok=True)
+        (repo / rel).write_text("\n", encoding="utf-8")
+    init_repo(repo, scaffold_tach=False)
+    return load_contract(repo).risk_tiers.low
+
+
+@pytest.mark.parametrize(
+    ("package_json", "entrypoints"),
+    [
+        ('{"scripts": {"start": "bun run src/index.ts"}}', ("src/index.ts",)),
+        ('{"scripts": {"start": "bun --watch run ./src/index.ts"}}', ("src/index.ts",)),
+        ('{"scripts": {"start": "tsx src/main.ts"}}', ("src/main.ts",)),
+        ('{"scripts": {"start": "NODE_ENV=production node src/main.ts"}}', ("src/main.ts",)),
+        ('{"main": "./src/index.ts"}', ("src/index.ts",)),
+        ('{"module": "src/index.ts"}', ("src/index.ts",)),
+        ('{"bin": "src/cli.ts"}', ("src/cli.ts",)),
+        ('{"bin": {"a": "src/cli.ts", "b": "./src/main.ts"}}', ("src/cli.ts", "src/main.ts")),
+        (
+            '{"main": "src/index.ts", "module": "./src/index.ts", "bin": "src/cli.ts", '
+            '"scripts": {"start": "bun src/index.ts"}}',
+            ("src/index.ts", "src/cli.ts"),
+        ),
+    ],
+)
+def test_init_puts_the_typescript_entrypoint_in_the_low_tier(
+    tmp_path: Path, package_json: str, entrypoints: tuple[str, ...]
+) -> None:
+    assert _init_ts_low_tier(tmp_path, package_json) == ("scripts/**", "docs/**", *entrypoints)
+
+
+@pytest.mark.parametrize(
+    "package_json",
+    [
+        "{}",
+        "not json",
+        "[]",
+        '{"main": 1, "module": null, "bin": ["src/cli.ts"], "scripts": {"start": 2}}',
+        '{"scripts": ["bun src/index.ts"]}',
+        '{"scripts": {"dev": "bun src/index.ts"}}',
+        '{"scripts": {"start": "node dist/index.js"}}',
+        '{"scripts": {"start": "next start"}}',
+        '{"scripts": {"start": "bun run serve"}}',
+        '{"scripts": {"start": "bun build src/index.ts"}}',
+        '{"scripts": {"start": "bun src/index.ts && bun src/main.ts"}}',
+        '{"scripts": {"start": "node --import ./src/main.ts src/index.ts"}}',
+        '{"main": "src"}',
+        '{"main": ""}',
+        '{"main": "../outside.ts"}',
+        '{"bin": "bin/run.sh"}',
+    ],
+)
+def test_init_adds_no_entrypoint_it_cannot_tell(tmp_path: Path, package_json: str) -> None:
+    assert _init_ts_low_tier(tmp_path, package_json) == ("scripts/**", "docs/**")
+
+
 def test_invaris_gitignore_initial_creation_exempt_but_tracked_edits_blocked(
     tmp_path: Path,
 ) -> None:
@@ -334,12 +395,12 @@ def test_live_bun_gate1_and_gate2_end_to_end(tmp_path: Path) -> None:
     assert any("gate2" in k for k in payload["gates"]), payload["gates"]
 
 
-def _live_bun_ts_repo(tmp_path: Path) -> Path:
+def _live_bun_ts_repo(tmp_path: Path, scripts: str = '"test": "bun test"') -> Path:
     repo = _init_git(tmp_path, "live-bun-ts")
     (repo / "src").mkdir()
     (repo / "tests").mkdir()
     (repo / "package.json").write_text(
-        '{"name": "live-bun-ts", "type": "module", "scripts": {"test": "bun test"}}\n',
+        f'{{"name": "live-bun-ts", "type": "module", "scripts": {{{scripts}}}}}\n',
         encoding="utf-8",
     )
     (repo / "bun.lock").write_text("{}\n", encoding="utf-8")
@@ -415,3 +476,14 @@ def test_live_bun_gate1_still_flags_runtime_code_no_test_loads(tmp_path: Path) -
             "entrypoint) under [risk_tiers] low: src/main.ts"
         ],
     )
+
+
+@pytest.mark.skipif(shutil.which("bun") is None, reason="bun binary not available on PATH")
+def test_live_bun_gate1_passes_a_change_to_the_entrypoint_init_found(tmp_path: Path) -> None:
+    repo = _live_bun_ts_repo(tmp_path, '"start": "bun run src/main.ts", "test": "bun test"')
+    (repo / "src" / "main.ts").write_text(
+        'import { area } from "./area.ts";\n\nconsole.log(area({ side: 2 }));\n',
+        encoding="utf-8",
+    )
+    status, findings = _live_gate1(repo)
+    assert (status, findings) == (CHECK_PASS, [])
