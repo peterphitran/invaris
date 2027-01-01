@@ -33,7 +33,7 @@ from invaris.contract import (
 )
 from invaris.contract_location import ContractLocation, find_contract_location
 from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
-from invaris.paths import strip_dot_slash, to_repo_rel_posix
+from invaris.paths import literal_glob_prefix, strip_dot_slash, to_repo_rel_posix
 
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
@@ -990,19 +990,10 @@ def _protected_path_inside(
     if directory.startswith("../") or directory == "..":
         return None
     for glob in protected_globs:
-        fixed = _fixed_prefix(glob)
+        fixed = "/".join(literal_glob_prefix(glob)[0])
         if fixed and (directory == "." or fixed.startswith(f"{directory}/")):
             return glob
     return None
-
-
-def _fixed_prefix(glob: str) -> str:
-    fixed: list[str] = []
-    for part in glob.split("/"):
-        if any(ch in part for ch in "*?["):
-            break
-        fixed.append(part)
-    return "/".join(fixed)
 
 
 def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
