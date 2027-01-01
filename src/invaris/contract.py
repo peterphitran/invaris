@@ -697,6 +697,19 @@ def find_contract_path(repo_root: Path) -> Path | None:
     return None
 
 
+def ignore_evidence_without_own_contract(repo_root: Path) -> None:
+    """Hide run evidence from Git in a worktree that uses the main checkout's contract.
+
+    `invaris init` never ran there, so nothing ignores the evidence, and `git worktree remove`
+    refuses a worktree with untracked files. The new `.gitignore` ignores itself too.
+    """
+    gitignore = repo_root / INVARIS_GITIGNORE_REL_PATH
+    if (repo_root / CONTRACT_REL_PATH).is_file() or gitignore.exists():
+        return
+    gitignore.parent.mkdir(exist_ok=True)
+    gitignore.write_text(f"{INVARIS_GITIGNORE}.gitignore\n", encoding="utf-8")
+
+
 def load_contract(repo_root: Path) -> Contract:
     path = find_contract_path(repo_root)
     if path is None:

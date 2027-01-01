@@ -15,6 +15,7 @@ from invaris.contract import (
     Contract,
     ContractError,
     find_contract_path,
+    ignore_evidence_without_own_contract,
     load_contract,
 )
 from invaris.env_file import read_env_file, with_env_file
@@ -435,6 +436,7 @@ def verify_patch(
                 )
             exec_env = with_env_file(exec_env, env_values)
 
+        ignore_evidence_without_own_contract(root)
         try:
             db = EvidenceDB(root)
         except EvidenceDBError as exc:
