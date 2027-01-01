@@ -38,6 +38,7 @@ from invaris.paths import strip_dot_slash, to_repo_rel_posix
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
 _GIT_MUTATORS = frozenset({"checkout", "restore", "rm", "mv"})
+_MOVES_AWAY = frozenset({"rm", "mv"})
 _INLINE_WRITE_RE = re.compile(
     r"(?:\.(?:write(?:_text|_bytes|lines)?|unlink|truncate)\s*\("
     r"|\bopen\s*\([^,)]+,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+][^'\"]*['\"]"
@@ -948,12 +949,7 @@ def _normalize_target_path(raw_path: str, roots: Sequence[Path]) -> str:
     return to_repo_rel_posix(raw_path, root, strip_fallback_slash=True)
 
 
-def _match_protected_token(
-    raw: str,
-    protected_globs: Sequence[str],
-    roots: Sequence[Path] = (),
-    cwd: Path | None = None,
-) -> str | None:
+def _operand_repo_rel(raw: str, roots: Sequence[Path], cwd: Path | None) -> str | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
     if raw.startswith("/") or cwd is not None:
@@ -961,13 +957,52 @@ def _match_protected_token(
         cleaned = to_repo_rel_posix(target, _checkout_holding(target, roots)) if roots else ""
         if not cleaned or cleaned.startswith("/"):
             return None
-    else:
-        cleaned = strip_dot_slash(raw)
+        return cleaned
+    return strip_dot_slash(raw)
+
+
+def _match_protected_token(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path] = (),
+    cwd: Path | None = None,
+) -> str | None:
+    cleaned = _operand_repo_rel(raw, roots, cwd)
+    if cleaned is None:
+        return None
     if matches_any_glob(cleaned, protected_globs) or (
         ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs)
     ):
         return cleaned
     return None
+
+
+def _protected_path_inside(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path] = (),
+    cwd: Path | None = None,
+) -> str | None:
+    cleaned = _operand_repo_rel(raw, roots, cwd)
+    if cleaned is None:
+        return None
+    directory = os.path.normpath(cleaned) if cleaned else "."
+    if directory.startswith("../") or directory == "..":
+        return None
+    for glob in protected_globs:
+        fixed = _fixed_prefix(glob)
+        if fixed and (directory == "." or fixed.startswith(f"{directory}/")):
+            return glob
+    return None
+
+
+def _fixed_prefix(glob: str) -> str:
+    fixed: list[str] = []
+    for part in glob.split("/"):
+        if any(ch in part for ch in "*?["):
+            break
+        fixed.append(part)
+    return "/".join(fixed)
 
 
 def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
@@ -1014,17 +1049,21 @@ def _segment_mutator_hit(
     roots: Sequence[Path],
     cwd: Path | None = None,
 ) -> str | None:
-    def _first(tokens: Sequence[str], *, skip_flags: bool = True) -> str | None:
+    def _first(
+        tokens: Sequence[str], *, skip_flags: bool = True, moves_away: bool = False
+    ) -> str | None:
         for tok in tokens:
-            if not (skip_flags and tok.startswith("-")) and (
-                hit := _match_protected_token(tok, protected_globs, roots, cwd)
-            ):
+            if skip_flags and tok.startswith("-"):
+                continue
+            if hit := _match_protected_token(tok, protected_globs, roots, cwd):
+                return hit
+            if moves_away and (hit := _protected_path_inside(tok, protected_globs, roots, cwd)):
                 return hit
         return None
 
     head, args = _bin_name(argv[0]), argv[1:]
     if head in _SIMPLE_MUTATORS:
-        return _first(args)
+        return _first(args, moves_away=head in _MOVES_AWAY)
     if head == "cp":
         pos = [tok for tok in args if not tok.startswith("-")]
         if len(pos) < 2:
@@ -1044,7 +1083,9 @@ def _segment_mutator_hit(
             return hit
     if head == "git":
         sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))
-        return _first(argv[sub_idx + 1 :]) if sub in _GIT_MUTATORS else None
+        if sub not in _GIT_MUTATORS:
+            return None
+        return _first(argv[sub_idx + 1 :], moves_away=sub in _MOVES_AWAY)
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
