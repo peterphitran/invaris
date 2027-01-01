@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ ESLINT_CONFIGS: Final = (
 TSCONFIG: Final = "tsconfig.json"
 TS_SOURCE_SUFFIXES: Final = (".ts", ".tsx", ".mts", ".cts")
 NODE_MODULES: Final = "node_modules"
+JS_REGEX_SPECIAL: Final = re.compile(r"[\\^$.*+?()[\]{}|]")
 
 
 @dataclass(frozen=True)
@@ -303,6 +305,21 @@ def build_test_argv(
         argv += ["--coverage", "--coverageReporters=json", f"--coverageDirectory={coverage_dir}"]
     argv += ["--runTestsByPath", *targets]
     return argv
+
+
+def build_repro_argv(
+    command: Sequence[str], kind: RunnerKind, target: str, test_name: str
+) -> list[str]:
+    """Return the command that reruns one test: its file, filtered to its exact full name.
+
+    All three runners match `-t` as a regular expression against the describe blocks and the
+    test name joined with spaces.
+    """
+    pattern = "^" + JS_REGEX_SPECIAL.sub(lambda m: "\\" + m.group(0), test_name) + "$"
+    argv = _run_once_command(command, kind)
+    if kind == "jest":
+        return [*argv, "--runTestsByPath", target, "-t", pattern]
+    return [*argv, target, "-t", pattern]
 
 
 def link_node_modules(source_root: Path, target_root: Path) -> list[Path]:

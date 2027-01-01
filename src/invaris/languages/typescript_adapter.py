@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -51,6 +52,7 @@ from invaris.languages.ts_tools import (
     LintCommand,
     RunnerKind,
     TestCommand,
+    build_repro_argv,
     build_test_argv,
     dependencies_not_installed,
     detect_lint_command,
@@ -569,6 +571,29 @@ def _probe_runner(
     )
 
 
+def _repro_head(runner: ResolvedRunner, repo_root: Path) -> str:
+    """Name the runner as a shell in the repo finds it: a path inside the repo, else its name."""
+    binary = Path(runner.argv[0])
+    if binary.is_relative_to(repo_root):
+        return binary.relative_to(repo_root).as_posix()
+    return runner.display
+
+
+def _with_repro_commands(
+    findings: Sequence[Finding], runner: ResolvedRunner, repo_root: Path
+) -> list[Finding]:
+    """Give each test failure the command that reruns just that test."""
+    command = [_repro_head(runner, repo_root), *runner.argv[1:]]
+    out: list[Finding] = []
+    for finding in findings:
+        target, _, name = (finding.sample_tests[:1] or [""])[0].partition("::")
+        if finding.kind == "test_failure" and name and (repo_root / target).is_file():
+            argv = build_repro_argv(command, runner.kind, target, name)
+            finding = replace(finding, minimal_cmd=shlex.join(argv))
+        out.append(finding)
+    return out
+
+
 def _results_filename(kind: RunnerKind) -> str:
     return "results.xml" if kind == "bun" else "results.json"
 
@@ -760,7 +785,7 @@ def _judge_test_run(
             inconclusive=False,
             total_tests=results.total,
             failed_tests=results.failed + results.suite_errors,
-            findings=results.findings,
+            findings=_with_repro_commands(results.findings, runner, snapshot.repo_root),
             coverage=coverage,
             summary=(
                 f"{results.failed} test(s) failed, {results.suite_errors} suite error(s) "
