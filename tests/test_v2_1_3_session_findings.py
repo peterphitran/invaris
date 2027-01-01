@@ -288,7 +288,7 @@ def test_linked_worktree_with_its_own_contract_keeps_it(tmp_path: Path) -> None:
     repo = _ts_repo(tmp_path, commit_contract=False)
     _allow_db_skips(repo)
     worktree = _worktree_of(repo, tmp_path)
-    init_repo(worktree, scaffold_tach=False)
+    init_repo(worktree, scaffold_tach=False, force=True)
     _commit(worktree, ".invaris")
 
     (worktree / "src" / "db.test.ts").write_text(SKIP_TEST, encoding="utf-8")

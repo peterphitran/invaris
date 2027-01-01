@@ -949,6 +949,12 @@ def init_repo(
     contract_path = root / CONTRACT_REL_PATH
     if contract_path.exists() and not force:
         raise ContractError(f"{contract_path} already exists (pass --force to overwrite)")
+    borrowed = None if force else find_contract_path(root)
+    if borrowed is not None:
+        raise ContractError(
+            f"this worktree already uses {borrowed} "
+            "(pass --force to create a separate contract here)"
+        )
 
     languages: tuple[LanguageId, ...] = detect_repo_languages(root) or ("python",)
     has_python = "python" in languages
