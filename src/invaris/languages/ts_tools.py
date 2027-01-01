@@ -49,6 +49,7 @@ TSCONFIG: Final = "tsconfig.json"
 TS_SOURCE_SUFFIXES: Final = (".ts", ".tsx", ".mts", ".cts")
 NODE_MODULES: Final = "node_modules"
 JS_REGEX_SPECIAL: Final = re.compile(r"[\\^$.*+?()[\]{}|]")
+RUN_ENV: Final = {"CI": "true"}
 
 
 @dataclass(frozen=True)
@@ -77,9 +78,7 @@ def configured_command(contract: Contract, key: str) -> tuple[str, ...] | None:
 
 
 def run_environment(env: Mapping[str, str] | None) -> dict[str, str]:
-    merged = dict(os.environ if env is None else env)
-    merged.setdefault("CI", "true")
-    return merged
+    return {**RUN_ENV, **(os.environ if env is None else env)}
 
 
 def resolve_node_tool(
@@ -307,19 +306,23 @@ def build_test_argv(
     return argv
 
 
-def build_repro_argv(
+def build_repro_command(
     command: Sequence[str], kind: RunnerKind, target: str, test_name: str
-) -> list[str]:
-    """Return the command that reruns one test: its file, filtered to its exact full name.
+) -> str:
+    """Return the shell command that reruns one test: its file, filtered to its exact full name.
 
     All three runners match `-t` as a regular expression against the describe blocks and the
-    test name joined with spaces.
+    test name joined with spaces. The command starts with the variables Gate 1 sets, such as
+    `CI=true`, so it runs the test as Gate 1 did.
     """
     pattern = "^" + JS_REGEX_SPECIAL.sub(lambda m: "\\" + m.group(0), test_name) + "$"
-    argv = _run_once_command(command, kind)
+    argv = [f"{name}={value}" for name, value in RUN_ENV.items()]
+    argv += _run_once_command(command, kind)
     if kind == "jest":
-        return [*argv, "--runTestsByPath", target, "-t", pattern]
-    return [*argv, target, "-t", pattern]
+        argv += ["--runTestsByPath", target]
+    else:
+        argv.append(target)
+    return shlex.join([*argv, "-t", pattern])
 
 
 def link_node_modules(source_root: Path, target_root: Path) -> list[Path]:

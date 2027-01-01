@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -53,7 +52,7 @@ from invaris.languages.ts_tools import (
     LintCommand,
     RunnerKind,
     TestCommand,
-    build_repro_argv,
+    build_repro_command,
     build_test_argv,
     dependencies_not_installed,
     detect_lint_command,
@@ -589,10 +588,10 @@ def _with_repro_commands(
     for failure in failures:
         finding = failure.finding
         if failure.test is not None:
-            argv = build_repro_argv(
+            repro = build_repro_command(
                 command, runner.kind, failure.test.file, failure.test.filter_name
             )
-            finding = replace(finding, minimal_cmd=shlex.join(argv))
+            finding = replace(finding, minimal_cmd=repro)
         out.append(finding)
     return out
 
