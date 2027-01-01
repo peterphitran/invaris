@@ -91,6 +91,21 @@ class LanguageRun:
     stopped_at_gate: int = 0
 
 
+def _persist_language_logs(
+    db: EvidenceDB, run_id: str, outcomes: Sequence[CheckOutcome]
+) -> tuple[int, int]:
+    """Save each language check's raw output as `<language>.<check>.log`; return bytes, tokens."""
+    raw_bytes = raw_tokens = 0
+    for outcome in outcomes:
+        if not outcome.raw_output:
+            continue
+        name = f"{outcome.check_id.replace(':', '.')}.log"
+        outcome.artifact_path, written = db.write_artifact(run_id, name, outcome.raw_output)
+        raw_bytes += written
+        raw_tokens += outcome.raw_tokens_est
+    return raw_bytes, raw_tokens
+
+
 def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
     live = [o for o in outcomes if o.status != CHECK_NA]
     return aggregate_verdict(live)[0] if live else PASS
@@ -636,6 +651,9 @@ def verify_patch(
                     [*pre_existing_objs, *(pf for pf, _art in g0.pre_existing)],
                     wt_dir,
                 )
+            lang_bytes, lang_tokens = _persist_language_logs(db, run_id, lang_run.outcomes)
+            raw_bytes_suppressed += lang_bytes
+            raw_tokens_suppressed += lang_tokens
 
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             return assemble_and_persist_verdict(
