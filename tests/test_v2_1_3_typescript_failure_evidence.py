@@ -79,6 +79,11 @@ def _bun_rig(tmp_path: Path) -> Rig:
     return rig
 
 
+def _bun_calls(rig: Rig) -> list[list[str]]:
+    path = rig.state / "bun.calls"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
 def _put_bun_on_path(rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Move `bun` out of node_modules onto PATH, where a Bun install puts it."""
     bin_dir = tmp_path / "bun-bin"
@@ -217,3 +222,37 @@ def test_vitest_and_jest_failures_record_a_command_that_reruns_one_test(
     assert [f.minimal_cmd for f in jest_run.findings] == [
         f"node_modules/.bin/jest --silent --runTestsByPath web/math.test.ts -t {pattern}"
     ]
+
+
+def test_repro_shows_and_runs_the_command_for_one_failed_bun_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _bun_rig(tmp_path)
+    _put_bun_on_path(rig, tmp_path, monkeypatch)
+    verdict = _failed_bun_verdict(rig)
+    run_id = verdict["run_id"]
+    finding = _finding(verdict, "counts tokens")
+    capsys.readouterr()
+
+    shown_rc = cli_main(["repro", run_id, finding["id"], "--repo", str(rig.repo)])
+    shown = capsys.readouterr().out
+    ran_rc = cli_main(["repro", run_id, finding["id"], "--repo", str(rig.repo), "--exec"])
+    ran = capsys.readouterr()
+
+    assert shown_rc == 0
+    assert (
+        "  command:  bun test web/context.test.ts -t '^buildConversationContext counts tokens$'\n"
+        in shown
+    )
+    assert (
+        f"  log:      invaris query raw_log_slice --run-id {run_id} --artifact {GATE1_LOG}\n"
+        in shown
+    )
+    assert ran_rc == 1, ran.err
+    assert _bun_calls(rig)[-1] == [
+        "test",
+        TEST_PATH,
+        "-t",
+        "^buildConversationContext counts tokens$",
+    ]
+    assert "Expected: 4" in ran.err
