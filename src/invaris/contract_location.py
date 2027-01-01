@@ -1,5 +1,3 @@
-"""Where a repo's `.invaris/contract.toml` lives: in the repo, or borrowed from a main checkout."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,8 +14,6 @@ _SELF_IGNORING_GITIGNORE = INVARIS_GITIGNORE + ".gitignore\n"
 
 @dataclass(frozen=True)
 class ContractLocation:
-    """The contract `repo_root` runs under, and `home`, the checkout whose `.invaris/` has it."""
-
     repo_root: Path
     home: Path
 
@@ -27,12 +23,10 @@ class ContractLocation:
 
     @property
     def borrowed(self) -> bool:
-        """True when `repo_root` is a linked worktree using its main checkout's contract."""
         return self.home != self.repo_root
 
     @property
     def checkouts(self) -> tuple[Path, ...]:
-        """Return the checkouts whose protected paths apply, `repo_root` first."""
         return (self.repo_root, self.home) if self.borrowed else (self.repo_root,)
 
 
@@ -58,10 +52,6 @@ def _main_checkout_of(repo_root: Path) -> Path | None:
 
 
 def find_contract_location(repo_root: Path) -> ContractLocation | None:
-    """Return `repo_root`'s own contract, else its main checkout's if it is a linked worktree.
-
-    Worktrees check out only committed files, and many projects keep the contract untracked.
-    """
     if (repo_root / CONTRACT_REL_PATH).is_file():
         return ContractLocation(repo_root, repo_root)
     main_checkout = _main_checkout_of(repo_root)

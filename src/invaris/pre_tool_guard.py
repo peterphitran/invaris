@@ -199,10 +199,6 @@ def deny_response(reason: str) -> dict:
 
 
 def find_enclosing_contract(start_dir: Path) -> ContractLocation | None:
-    """Walk upward from `start_dir` to the repo root that has a contract, stopping at `.git`.
-
-    A linked worktree without its own contract counts when its main checkout has one.
-    """
     try:
         current = start_dir.resolve()
     except OSError:
@@ -933,12 +929,6 @@ def format_block_reason(blocked: BlockedCommand) -> str:
 
 
 def _checkout_holding(target: str, roots: Sequence[Path]) -> Path:
-    """Return the first of `roots` that holds the absolute `target`, else the first root.
-
-    `roots` lists the worktree before the main checkout it borrows a contract from, so a
-    worktree nested in its main checkout, as Claude Code's `.claude/worktrees/<name>` is, is
-    checked as its own repo and not as a path under the main checkout's `.claude/`.
-    """
     path = Path(target)
     if path.is_absolute():
         try:

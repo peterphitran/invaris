@@ -1,5 +1,3 @@
-"""A linked Git worktree without its own contract runs under its main checkout's contract."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,7 +16,6 @@ from test_v2_1_pretooluse_hook import _eval_bash
 
 @pytest.fixture
 def main(tmp_path: Path) -> Path:
-    """A TypeScript main checkout whose contract is untracked, as many projects keep it."""
     return _ts_repo(tmp_path, commit_contract=False)
 
 
