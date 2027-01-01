@@ -96,9 +96,20 @@ class LanguageRun:
     stopped_at_gate: int = 0
 
 
+@dataclass(frozen=True)
+class SuppressedRawOutput:
+    raw_bytes_suppressed: int
+    raw_tokens_est: int
+
+
+def _check_artifact(log_path: str, findings_path: str) -> str:
+    """The findings file names the log, so a check that wrote one points at it."""
+    return findings_path or log_path
+
+
 def _persist_language_evidence(
     db: EvidenceDB, run_id: str, outcomes: Sequence[CheckOutcome]
-) -> tuple[int, int]:
+) -> SuppressedRawOutput:
     raw_bytes = raw_tokens = 0
     for outcome in outcomes:
         stem = outcome.check_id.replace(":", ".")
@@ -123,9 +134,10 @@ def _persist_language_evidence(
             findings_path, _written = db.write_artifact(
                 run_id, f"{stem}{LANGUAGE_FINDINGS_SUFFIX}", serialize_language_findings(records)
             )
-        if findings_path or log_path:
-            outcome.artifact_path = findings_path or log_path
-    return raw_bytes, raw_tokens
+        artifact_path = _check_artifact(log_path, findings_path)
+        if artifact_path:
+            outcome.artifact_path = artifact_path
+    return SuppressedRawOutput(raw_bytes_suppressed=raw_bytes, raw_tokens_est=raw_tokens)
 
 
 def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
@@ -673,9 +685,9 @@ def verify_patch(
                     [*pre_existing_objs, *(pf for pf, _art in g0.pre_existing)],
                     wt_dir,
                 )
-            lang_bytes, lang_tokens = _persist_language_evidence(db, run_id, lang_run.outcomes)
-            raw_bytes_suppressed += lang_bytes
-            raw_tokens_suppressed += lang_tokens
+            lang_output = _persist_language_evidence(db, run_id, lang_run.outcomes)
+            raw_bytes_suppressed += lang_output.raw_bytes_suppressed
+            raw_tokens_suppressed += lang_output.raw_tokens_est
 
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             return assemble_and_persist_verdict(
