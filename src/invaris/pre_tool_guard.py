@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from invaris.contract import (
-    CONTRACT_REL_PATH,
     Contract,
     ContractError,
     PreToolUseHookConfig,
+    find_contract_path,
     load_contract,
     matches_any_glob,
 )
@@ -199,7 +199,10 @@ def deny_response(reason: str) -> dict:
 
 
 def find_contract_root(start_dir: Path) -> Path | None:
-    """Walk upward from `start_dir` to find `.invaris/contract.toml`, stopping at `.git`."""
+    """Walk upward from `start_dir` to the repo root that has a contract, stopping at `.git`.
+
+    A linked worktree without its own contract counts when its main checkout has one.
+    """
     try:
         current = start_dir.resolve()
     except OSError:
@@ -207,7 +210,7 @@ def find_contract_root(start_dir: Path) -> Path | None:
     if current.is_file():
         current = current.parent
     while True:
-        if (current / CONTRACT_REL_PATH).is_file():
+        if find_contract_path(current) is not None:
             return current
         if (current / ".git").exists():
             return None
