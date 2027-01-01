@@ -1501,6 +1501,19 @@ def test_verify_patch_gate1_missing_runner_is_inconclusive(
     assert any(f["rule"] == "toolchain_missing" for f in verdict["findings"])
 
 
+def test_verify_patch_staged_finds_tools_installed_only_in_node_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    _git(rig.repo, "add", MATH_PATH, MATH_TEST_PATH)
+    (rig.repo / "web" / "seed.ts").write_text("export const seed = 2;\n", encoding="utf-8")
+    hermetic_path(tmp_path, monkeypatch)
+    verdict = run_funnel(rig, 1, staged=True)
+    assert verdict["verdict"] == PASS, verdict
+    assert verdict["gates"]["typescript:gate1_behavior_coverage"].startswith(PASS)
+
+
 def test_verify_patch_gate1_inconclusive_when_runner_crashes_or_reports_no_coverage(
     tmp_path: Path,
 ) -> None:
