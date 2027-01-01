@@ -185,6 +185,23 @@ def _unresolved_reason(repo_root: Path, names: Sequence[str], reasons: Sequence[
     return "; ".join(reasons)
 
 
+def _unresolved_probe(
+    repo_root: Path, missing: list[str], runner: ToolchainProbe, test: TestCommand
+) -> ToolchainProbe:
+    names = list(missing)
+    reasons = [_missing_tool_reason(name) for name in names]
+    if not runner.ok and test.kind is not None:
+        names.append(runner.tool)
+        reasons.append(_missing_tool_reason(runner.tool))
+    elif not runner.ok:
+        reasons.append(runner.missing_reason or "no test runner available")
+    return ToolchainProbe(
+        ok=False,
+        tool=", ".join(names) or runner.tool,
+        missing_reason=_unresolved_reason(repo_root, names, reasons),
+    )
+
+
 @dataclass(frozen=True)
 class GateCommands:
     typecheck: tuple[str, ...] | None
@@ -849,24 +866,16 @@ class TypeScriptLanguageAdapter:
         usable = [(name, argv) for name, argv in static if argv is not None]
         missing = [name for name, argv in static if argv is None]
         runner = _probe_runner(plan.test, repo_root, roots, env)
-        if not (missing and dependencies_not_installed(repo_root)):
-            if usable:
-                name, argv = usable[0]
-                version = get_tool_version(argv[:1], repo_root, env=env)
-                return ToolchainProbe(ok=True, tool=name, version=version)
-            if runner.ok:
-                return runner
-        reasons = [_missing_tool_reason(name) for name in missing]
-        if not runner.ok and plan.test.kind is not None:
-            missing.append(runner.tool)
-            reasons.append(_missing_tool_reason(runner.tool))
-        elif not runner.ok:
-            reasons.append(runner.missing_reason or "no test runner available")
-        return ToolchainProbe(
-            ok=False,
-            tool=", ".join(missing) or runner.tool,
-            missing_reason=_unresolved_reason(repo_root, missing, reasons),
-        )
+        gate0_tool_uninstalled = bool(missing) and dependencies_not_installed(repo_root)
+        if gate0_tool_uninstalled:
+            return _unresolved_probe(repo_root, missing, runner, plan.test)
+        if usable:
+            name, argv = usable[0]
+            version = get_tool_version(argv[:1], repo_root, env=env)
+            return ToolchainProbe(ok=True, tool=name, version=version)
+        if runner.ok:
+            return runner
+        return _unresolved_probe(repo_root, missing, runner, plan.test)
 
 
 TYPESCRIPT_ADAPTER = TypeScriptLanguageAdapter()
