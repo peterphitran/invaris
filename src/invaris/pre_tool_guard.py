@@ -21,6 +21,7 @@ import re
 import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple
 
@@ -48,6 +49,7 @@ _INLINE_WRITE_RE = re.compile(
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _REDIR_OP_RE = re.compile(r"^\d*(?:>>?|>\||<<?|<&|>&|<>|&>>?)")
 _SHORT_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+_GLOB_CHARS = frozenset("*?[")
 
 _SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n", "(", ")"})
 _SHELL_KEYWORDS = frozenset(
@@ -983,23 +985,47 @@ def _match_protected_token(
 
 
 def _protected_path_inside(
-    raw: str, protected_globs: Sequence[str], roots: Sequence[Path], bases: Sequence[Path]
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path],
+    bases: Sequence[Path],
+    git_pathspec: bool,
 ) -> _ProtectedHit | None:
     """Return the first protected path whose fixed part lies inside `raw`, read from any base.
 
     A glob's fixed part is its components up to the first wildcard. A glob with none has the
-    checkout root as its fixed part, so removing a root or an ancestor of it always counts.
+    checkout root as its fixed part, so removing a root or an ancestor of it always counts. A
+    wildcard in `raw` matches one component, as the shell expands it; in a git pathspec it
+    also matches dotfiles and, as the whole pathspec, across `/`.
     """
     if not raw or raw in ("-", "/dev/null"):
         return None
     resolved_roots = [root.resolve() for root in roots]
     for base in bases:
-        parts = _operand_abs_path(raw, base).parts
-        for glob in protected_globs:
-            fixed = literal_glob_prefix(glob)[0]
-            if any(root.joinpath(*fixed).parts[: len(parts)] == parts for root in resolved_roots):
-                return _ProtectedHit(glob, removed=raw)
+        target = _operand_abs_path(raw, base)
+        for root in resolved_roots:
+            spec = os.path.relpath(target, root)
+            for glob in protected_globs:
+                fixed = literal_glob_prefix(glob)[0]
+                fixed_parts = root.joinpath(*fixed).parts
+                if len(target.parts) <= len(fixed_parts) and all(
+                    _glob_part_matches(name, pattern, git_pathspec)
+                    for name, pattern in zip(fixed_parts, target.parts, strict=False)
+                ):
+                    return _ProtectedHit(glob, removed=raw)
+                if git_pathspec and any(
+                    fnmatchcase("/".join(fixed[:depth]), spec) for depth in range(1, len(fixed) + 1)
+                ):
+                    return _ProtectedHit(glob, removed=raw)
     return None
+
+
+def _glob_part_matches(name: str, pattern: str, git_pathspec: bool) -> bool:
+    if name == pattern or _GLOB_CHARS.isdisjoint(pattern):
+        return name == pattern
+    # The shell's wildcards skip a leading dot unless the pattern starts with one.
+    skips_dotfile = not git_pathspec and name.startswith(".") and not pattern.startswith(".")
+    return not skips_dotfile and fnmatchcase(name, pattern)
 
 
 def _operand_abs_path(raw: str, base: Path) -> Path:
@@ -1086,12 +1112,21 @@ def _segment_mutator_hit(
     def _overwritten(tok: str) -> _ProtectedHit | None:
         return _match_protected_token(tok, protected_globs, roots, cwd)
 
-    def _removed(tok: str) -> _ProtectedHit | None:
-        if hit := _overwritten(tok):
-            return hit
-        if not roots:
-            return None
-        return _protected_path_inside(tok, protected_globs, roots, bases)
+    def _removed_by(git_pathspec: bool) -> Callable[[str], _ProtectedHit | None]:
+        def removed(tok: str) -> _ProtectedHit | None:
+            inside = (
+                _protected_path_inside(tok, protected_globs, roots, bases, git_pathspec)
+                if roots
+                else None
+            )
+            # For a glob operand, name the protected path it covers, not the glob text.
+            if _GLOB_CHARS.isdisjoint(tok):
+                return _overwritten(tok) or inside
+            return inside or _overwritten(tok)
+
+        return removed
+
+    _removed, _git_removed = _removed_by(git_pathspec=False), _removed_by(git_pathspec=True)
 
     def _first(
         tokens: Sequence[str],
@@ -1106,7 +1141,7 @@ def _segment_mutator_hit(
 
     head, args = _bin_name(argv[0]), argv[1:]
     if head == "mv":
-        return _first(args) or _first(_mv_sources(args), _removed, skip_flags=False)
+        return _first(_mv_sources(args), _removed, skip_flags=False) or _first(args)
     if head in _SIMPLE_MUTATORS:
         return _first(args, _removed if head == "rm" else _overwritten)
     if head == "cp":
@@ -1132,9 +1167,11 @@ def _segment_mutator_hit(
             return None
         rest = argv[sub_idx + 1 :]
         if sub == "mv":
-            return _first(rest) or _first(_mv_sources(rest), _removed, skip_flags=False)
+            return _first(_mv_sources(rest), _git_removed, skip_flags=False) or _first(rest)
         # `git rm --cached` only unstages: the files stay on disk.
-        return _first(rest, _removed if sub == "rm" and "--cached" not in rest else _overwritten)
+        return _first(
+            rest, _git_removed if sub == "rm" and "--cached" not in rest else _overwritten
+        )
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
