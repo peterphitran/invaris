@@ -127,7 +127,7 @@ env_file = ".env"  # optional: KEY=VALUE settings loaded for every tool run
 [risk_tiers]
 high = ["src/auth/**", "src/billing/**", "src/uploader.py"]
 medium = ["src/**"]
-low = ["scripts/**", "docs/**"]
+low = ["scripts/**", "docs/**", "src/index.ts"]  # a file named exactly wins over any pattern
 ```
 
 ### B. Compact verdict (`verify_patch` and `invaris verify --json`)
