@@ -119,7 +119,6 @@ def _test_failure_outcome(check_id: str, result: TestRunOutcome) -> CheckOutcome
         tool_elapsed_ms=result.elapsed_ms,
         reason=result.summary[:160],
         findings=findings,
-        raw_output=result.raw_output,
     )
 
 
@@ -184,10 +183,34 @@ def execute_generic_gate1(
             [fail_closed_outcome(check_id, GATE, "no_tests", "no tests were discovered")]
         )
     result = runner.run_tests_with_coverage(snapshot, contract, targets, env=env)
+    run = _judge_test_run(adapter, snapshot, contract, env, check_id, probe.version, t0, result)
+    return _with_runner_output(run, check_id, result.raw_output)
+
+
+def _with_runner_output(run: Gate1Run, check_id: str, raw_output: str) -> Gate1Run:
+    """Give the test run's outcome the runner's output, however the run was judged."""
+    outcomes = [
+        replace(outcome, raw_output=raw_output) if outcome.check_id == check_id else outcome
+        for outcome in run.outcomes
+    ]
+    return replace(run, outcomes=outcomes)
+
+
+def _judge_test_run(
+    adapter: LanguageAdapter,
+    snapshot: Snapshot,
+    contract: Contract,
+    env: Mapping[str, str] | None,
+    check_id: str,
+    tool_version: str,
+    t0: float,
+    result: TestRunOutcome,
+) -> Gate1Run:
     gaps = list(result.gaps)
     if result.inconclusive:
-        outcome = fail_closed_outcome(check_id, GATE, "runner_error", result.summary)
-        return Gate1Run([replace(outcome, raw_output=result.raw_output)], None, gaps)
+        return Gate1Run(
+            [fail_closed_outcome(check_id, GATE, "runner_error", result.summary)], None, gaps
+        )
     if not result.passed or result.failed_tests > 0:
         return Gate1Run([_test_failure_outcome(check_id, result)], result.coverage, gaps)
 
@@ -203,10 +226,9 @@ def execute_generic_gate1(
             status=CHECK_FAIL,
             elapsed_ms=elapsed_ms,
             tool_elapsed_ms=result.elapsed_ms,
-            tool_version=probe.version,
+            tool_version=tool_version,
             reason=f"diff coverage below tier threshold in {len(verdict.findings)} file(s)",
             findings=verdict.findings,
-            raw_output=result.raw_output,
         )
         return Gate1Run([outcome], result.coverage, gaps)
     if verdict.unmeasured:
@@ -215,10 +237,11 @@ def execute_generic_gate1(
             "Add tests that load them, or list files tests cannot reach (such as an entrypoint) "
             f"under [risk_tiers] low: {', '.join(verdict.unmeasured)}"
         )
-        outcome = fail_closed_outcome(
-            check_id, GATE, NO_COVERAGE_RULE, summary, elapsed_ms=elapsed_ms
+        return Gate1Run(
+            [fail_closed_outcome(check_id, GATE, NO_COVERAGE_RULE, summary, elapsed_ms=elapsed_ms)],
+            result.coverage,
+            gaps,
         )
-        return Gate1Run([replace(outcome, raw_output=result.raw_output)], result.coverage, gaps)
 
     pct = verdict.pct
     coverage_note = f", diff coverage {pct}%" if pct is not None else ""
@@ -229,9 +252,8 @@ def execute_generic_gate1(
             status=CHECK_PASS,
             elapsed_ms=elapsed_ms,
             tool_elapsed_ms=result.elapsed_ms,
-            tool_version=probe.version,
+            tool_version=tool_version,
             reason=f"{result.total_tests} test(s) passed{coverage_note}",
-            raw_output=result.raw_output,
         )
     ]
     base_probe = _finish_base_probe(adapter, contract, snapshot, env, gaps)
