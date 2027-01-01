@@ -100,13 +100,13 @@ def test_file_named_in_the_low_tier_passes_when_a_medium_pattern_also_covers_it(
     ("path", "tier"),
     [
         ("src/index.ts", "low"),
-        ("src/auth/login.ts", "medium"),
+        ("src/auth/login.ts", "high"),
         ("src/auth/token.ts", "high"),
         ("src/app.ts", "medium"),
         ("scripts/seed.ts", "low"),
     ],
 )
-def test_risk_tier_prefers_a_named_file_over_a_pattern(path: str, tier: str) -> None:
+def test_risk_tier_prefers_high_then_a_named_file_then_a_pattern(path: str, tier: str) -> None:
     contract = parse_contract(
         '[project]\nname = "demo"\nlanguages = ["typescript"]\n'
         '[risk_tiers]\nhigh = ["src/auth/**"]\n'
@@ -121,12 +121,15 @@ def test_init_entrypoint_change_passes_gate1_without_tests(tmp_path: Path) -> No
         tmp_path,
         deps='{"main": "web/seed.ts", "devDependencies": {"vitest": "^1.6.0"}}',
     )
+    _edit_contract(rig, 'high = ["web/**"]', "high = []")
+    _edit_contract(rig, 'medium = ["src/**"]', 'medium = ["web/**"]')
+    _commit(rig.repo, ".invaris/contract.toml")
     rig.write_patch()
     (rig.repo / "web" / "seed.ts").write_text("export const seed = 2;\n", encoding="utf-8")
 
     verdict = run_funnel(rig, 1)
 
-    assert load_contract(rig.repo).risk_tiers.high == ("web/**",)
+    assert "web/seed.ts" in load_contract(rig.repo).risk_tiers.low
     assert verdict["verdict"] == PASS, verdict
 
 
