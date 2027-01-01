@@ -516,29 +516,58 @@ def test_protected_path_guard_blocks_same_segment_mutations(
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("command", "removed"),
     [
-        "rm -rf .invaris",
-        "rm -rf .",
-        "rm -rf ./",
-        "mv .invaris /tmp/old-invaris",
-        "mv -t /tmp/attic .invaris",
-        "mv --target-directory=/tmp/attic src .invaris",
-        "git rm -r -q .invaris",
-        "git mv .invaris old-invaris",
-        "cd .invaris && cd .. && rm -rf .invaris",
+        ("rm -rf .invaris", ".invaris"),
+        ("rm -rf .", "."),
+        ("rm -rf ./", "./"),
+        ("mv .invaris /tmp/old-invaris", ".invaris"),
+        ("mv -t /tmp/attic .invaris", ".invaris"),
+        ("mv --target-directory=/tmp/attic src .invaris", ".invaris"),
+        ("git rm -r -q .invaris", ".invaris"),
+        ("git mv .invaris old-invaris", ".invaris"),
+        ("cd .invaris && cd .. && rm -rf .invaris", ".invaris"),
     ],
 )
 def test_protected_path_guard_blocks_removing_a_directory_that_holds_one(
-    tmp_path: Path, command: str
+    tmp_path: Path, command: str, removed: str
 ) -> None:
     repo = _make_repo(tmp_path, "py-tree", PY_CONTRACT)
     allowed, reason, _ = _eval_bash(repo, command)
     assert allowed is False, f"expected block for {command!r}"
     assert reason == (
-        "Invaris guard: blocked Bash targeting protected path `.invaris/contract.toml` "
-        "(declared in .invaris/contract.toml)."
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        "`.invaris/contract.toml` (declared in .invaris/contract.toml)."
     )
+
+
+def test_protected_path_guard_blocks_removing_the_fixed_part_of_a_glob(tmp_path: Path) -> None:
+    contract = PY_CONTRACT.replace('"pyproject.toml"', '"config/**"')
+    repo = _make_repo(tmp_path, "py-config", contract)
+    allowed, reason, _ = _eval_bash(repo, "rm -rf config")
+    assert allowed is False
+    assert reason == (
+        "Invaris guard: blocked Bash removing `config`, which covers protected path "
+        "`config/**` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "allowed_expected"),
+    [("rm -rf src", True), ("rm -rf src/tests", True), ("rm src/a.test.ts", False)],
+)
+def test_protected_path_guard_matches_a_leading_wildcard_glob_file_by_file(
+    tmp_path: Path, command: str, allowed_expected: bool
+) -> None:
+    contract = TS_CONTRACT.replace('.toml"]', '.toml", "**/*.test.ts"]')
+    repo = _make_repo(tmp_path, "ts-tests", contract)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is allowed_expected, reason
+    if not allowed_expected:
+        assert reason == (
+            "Invaris guard: blocked Bash targeting protected path `src/a.test.ts` "
+            "(declared in .invaris/contract.toml)."
+        )
 
 
 @pytest.mark.parametrize(
