@@ -490,7 +490,7 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     if location is None:
         if session_id is None:
             return 0
-        return _tell_session_once_there_is_no_contract(repo, session_id)
+        return _block_only_first_stop_as_no_verify_can_pass(repo, session_id)
     contract_root = location.repo_root
     status = evaluate_final_status(contract_root)
     if status["ok"]:
@@ -557,17 +557,21 @@ _NO_CONTRACT_NOTICE = (
 )
 
 
-def _tell_session_once_there_is_no_contract(repo: Path, session_id: str) -> int:
+def _block_only_first_stop_as_no_verify_can_pass(repo: Path, session_id: str) -> int:
     marker = _stop_marker_in_git_dir(repo, _NO_CONTRACT_STOP_MARKER)
-    if marker is None:
+    if marker is None or not _record_first_stop_of_session(marker, session_id):
         return 0
-    told = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
-    if session_id in told:
-        return 0
-    kept = [*told[-(_NO_CONTRACT_SESSIONS_KEPT - 1) :], session_id]
-    marker.write_text("\n".join(kept) + "\n", encoding="utf-8")
     print(_NO_CONTRACT_NOTICE, file=sys.stderr)
     return 2
+
+
+def _record_first_stop_of_session(marker: Path, session_id: str) -> bool:
+    told = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
+    if session_id in told:
+        return False
+    kept = [*told[-(_NO_CONTRACT_SESSIONS_KEPT - 1) :], session_id]
+    marker.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return True
 
 
 _GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}
