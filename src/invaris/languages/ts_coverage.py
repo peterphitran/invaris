@@ -6,7 +6,7 @@ import bisect
 import json
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -297,6 +297,25 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
     return TestResults(total, passed, failed, suite_errors, findings, failing_files, failing_tests)
 
 
+def _junit_testcases(
+    element: ET.Element, describes: tuple[str, ...] = ()
+) -> Iterator[tuple[ET.Element, tuple[str, ...]]]:
+    """Yield each testcase with the describe blocks around it, outermost first.
+
+    Bun nests one testsuite per describe block inside the file's testsuite, whose name is the
+    file. Its `classname` lists the blocks innermost first, so it is not used.
+    """
+    for child in element:
+        if child.tag == "testcase":
+            yield child, describes
+        elif child.tag == "testsuite":
+            name = (child.attrib.get("name") or "").strip()
+            inner = (
+                describes if not name or name == child.attrib.get("file") else (*describes, name)
+            )
+            yield from _junit_testcases(child, inner)
+
+
 def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
     try:
         root = ET.fromstring(payload)
@@ -306,15 +325,14 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
     failing_files: list[str] = []
     failing_tests: list[str] = []
     total = passed = failed = 0
-    for testcase in root.iter("testcase"):
+    for testcase, describes in _junit_testcases(root):
         if testcase.find("skipped") is not None:
             continue
         total += 1
         raw_file = testcase.attrib.get("file") or ""
         rel = to_repo_rel_posix(raw_file, repo_root) if raw_file else ""
-        classname = (testcase.attrib.get("classname") or "").strip()
         tc_name = (testcase.attrib.get("name") or "test").strip()
-        name = f"{classname} > {tc_name}" if classname and classname != rel else tc_name
+        name = " > ".join((*describes, tc_name))
         problem = testcase.find("failure")
         if problem is None:
             problem = testcase.find("error")
