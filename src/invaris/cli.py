@@ -360,7 +360,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             print("error: no executable minimal command recorded for this finding", file=sys.stderr)
             return 1
         argv = shlex.split(minimal_cmd)
-        if argv and Path(argv[0]).name.startswith("pytest"):
+        is_pytest = bool(argv) and Path(argv[0]).name.startswith("pytest")
+        if is_pytest:
             argv = [py_exe, "-m", "pytest", *argv[1:]]
         elif argv:
             from invaris.adapters.base import resolve_command
@@ -369,6 +370,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         from invaris.pytest_targets import build_pytest_env
 
         env = build_pytest_env(root, include_plugin=False)
+        if not is_pytest:
+            env.setdefault("CI", "true")
         proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, check=False)
         if proc.stdout:
             sys.stdout.write(proc.stdout)
