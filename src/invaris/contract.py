@@ -664,9 +664,42 @@ def resolve_repo_python(repo_root: Path, contract: Contract) -> str:
     return sys.executable
 
 
+def _main_checkout_of(repo_root: Path) -> Path | None:
+    """Return the main checkout when `repo_root` is a linked Git worktree, else None.
+
+    Reads the files behind `git rev-parse --git-common-dir` (the worktree's `.git` file names
+    its Git directory, whose `commondir` names the shared one) so the guard runs no subprocess.
+    """
+    try:
+        dot_git = (repo_root / ".git").read_text(encoding="utf-8")
+        if not dot_git.startswith("gitdir:"):
+            return None
+        git_dir = repo_root / dot_git.removeprefix("gitdir:").strip()
+        common_dir = (
+            git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+        ).resolve()
+    except (OSError, ValueError):
+        return None
+    return common_dir.parent if common_dir.name == ".git" else None
+
+
+def find_contract_path(repo_root: Path) -> Path | None:
+    """Return `repo_root`'s own contract, else its main checkout's if it is a linked worktree.
+
+    Worktrees check out only committed files, and many projects keep the contract untracked.
+    """
+    own = repo_root / CONTRACT_REL_PATH
+    if own.is_file():
+        return own
+    main_checkout = _main_checkout_of(repo_root)
+    if main_checkout is not None and (main_checkout / CONTRACT_REL_PATH).is_file():
+        return main_checkout / CONTRACT_REL_PATH
+    return None
+
+
 def load_contract(repo_root: Path) -> Contract:
-    path = repo_root / CONTRACT_REL_PATH
-    if not path.is_file():
+    path = find_contract_path(repo_root)
+    if path is None:
         raise ContractError(f"missing {CONTRACT_REL_PATH}; run `invaris init` first")
     try:
         text = path.read_text(encoding="utf-8")

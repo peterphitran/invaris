@@ -10,7 +10,13 @@ from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
 from invaris.base_probe import run_gate1_base_probe
-from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
+from invaris.contract import (
+    CONTRACT_REL_PATH,
+    Contract,
+    ContractError,
+    find_contract_path,
+    load_contract,
+)
 from invaris.env_file import read_env_file, with_env_file
 from invaris.evidence.schema import EvidenceDBError
 from invaris.evidence.store import EvidenceDB
@@ -278,7 +284,7 @@ def _load_staged_contract(
     contract_deleted = any(
         ch.path == contract_posix and ch.status == "D" for ch in snapshot.changes
     )
-    if not contract_deleted and (real_root / CONTRACT_REL_PATH).is_file():
+    if not contract_deleted and find_contract_path(real_root) is not None:
         return load_contract(real_root)
     return load_contract(wt_dir)
 
