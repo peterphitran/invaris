@@ -487,7 +487,7 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
         return 0
     message = f"invaris: {status['reason']}. {status['next_step']}"
     if status["attempt_verdict"] == "INCONCLUSIVE":
-        mark = _mark_inconclusive_tree(contract_root, status["candidate_hash"])
+        mark = _mark_stop(contract_root, "invaris-stop-ack", status["candidate_hash"])
         if mark is _StopMark.ALREADY_BLOCKED:
             return 0
         if mark is _StopMark.RECORDED:
@@ -505,17 +505,17 @@ class _StopMark(Enum):
     NO_GIT_DIR = "no_git_dir"
 
 
-def _mark_inconclusive_tree(repo: Path, candidate_hash: str) -> _StopMark:
-    marker = _stop_marker_in_git_dir(repo)
+def _mark_stop(repo: Path, marker_name: str, key: str) -> _StopMark:
+    marker = _stop_marker_in_git_dir(repo, marker_name)
     if marker is None:
         return _StopMark.NO_GIT_DIR
-    if marker.is_file() and marker.read_text(encoding="utf-8") == candidate_hash:
+    if marker.is_file() and marker.read_text(encoding="utf-8") == key:
         return _StopMark.ALREADY_BLOCKED
-    marker.write_text(candidate_hash, encoding="utf-8")
+    marker.write_text(key, encoding="utf-8")
     return _StopMark.RECORDED
 
 
-def _stop_marker_in_git_dir(repo: Path) -> Path | None:
+def _stop_marker_in_git_dir(repo: Path, marker_name: str) -> Path | None:
     import subprocess
 
     try:
@@ -531,7 +531,7 @@ def _stop_marker_in_git_dir(repo: Path) -> Path | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     git_dir = out.stdout.strip()
-    return Path(git_dir) / "invaris-stop-ack" if out.returncode == 0 and git_dir else None
+    return Path(git_dir) / marker_name if out.returncode == 0 and git_dir else None
 
 
 _GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}
