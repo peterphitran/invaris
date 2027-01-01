@@ -487,7 +487,7 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
         return 0
     message = f"invaris: {status['reason']}. {status['next_step']}"
     if status["attempt_verdict"] == "INCONCLUSIVE":
-        mark = _mark_stop(contract_root, "invaris-stop-ack", status["candidate_hash"])
+        mark = _mark_stop(contract_root, _INCONCLUSIVE_STOP_MARKER, status["candidate_hash"])
         if mark is _StopMark.ALREADY_BLOCKED:
             return 0
         if mark is _StopMark.RECORDED:
@@ -497,6 +497,10 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
             )
     print(" ".join(message.split()), file=sys.stderr)
     return 2
+
+
+_INCONCLUSIVE_STOP_MARKER = "invaris-stop-ack"
+_NO_CONTRACT_STOP_MARKER = "invaris-no-contract-ack"
 
 
 class _StopMark(Enum):
@@ -549,7 +553,7 @@ def _tell_session_once_there_is_no_contract(repo: Path, session_id: object) -> i
     verify run can ever pass.
     """
     key = session_id if isinstance(session_id, str) else ""
-    if _mark_stop(repo, "invaris-no-contract-ack", key) is not _StopMark.RECORDED:
+    if _mark_stop(repo, _NO_CONTRACT_STOP_MARKER, key) is not _StopMark.RECORDED:
         return 0
     print(_NO_CONTRACT_NOTICE, file=sys.stderr)
     return 2
