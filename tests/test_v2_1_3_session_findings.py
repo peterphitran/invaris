@@ -307,6 +307,22 @@ def test_stop_hook_checks_a_linked_worktree_against_the_main_checkout_contract(
     assert "invaris verify --phase final --json" in capsys.readouterr().err
 
 
+def test_run_evidence_in_a_linked_worktree_stays_out_of_git_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=False)
+    worktree = _worktree_of(repo, tmp_path)
+    (worktree / "README.md").write_text("# ts-bot\n\nMore docs.\n", encoding="utf-8")
+
+    _verify_final(worktree, capsys)
+
+    assert (worktree / ".invaris" / "evidence.db").is_file()
+    assert git(worktree, "status", "--porcelain").stdout == " M README.md\n"
+    git(worktree, "checkout", "--", "README.md")
+    git(repo, "worktree", "remove", str(worktree))
+    assert not worktree.exists()
+
+
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli_main(["--help"])
