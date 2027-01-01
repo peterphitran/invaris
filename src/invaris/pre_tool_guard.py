@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -978,10 +978,7 @@ def _match_protected_token(
 
 
 def _protected_path_inside(
-    raw: str,
-    protected_globs: Sequence[str],
-    roots: Sequence[Path] = (),
-    cwd: Path | None = None,
+    raw: str, protected_globs: Sequence[str], roots: Sequence[Path], cwd: Path | None
 ) -> str | None:
     cleaned = _operand_repo_rel(raw, roots, cwd)
     if cleaned is None:
@@ -1040,21 +1037,26 @@ def _segment_mutator_hit(
     roots: Sequence[Path],
     cwd: Path | None = None,
 ) -> str | None:
+    def _overwritten(tok: str) -> str | None:
+        return _match_protected_token(tok, protected_globs, roots, cwd)
+
+    def _removed(tok: str) -> str | None:
+        return _overwritten(tok) or _protected_path_inside(tok, protected_globs, roots, cwd)
+
     def _first(
-        tokens: Sequence[str], *, skip_flags: bool = True, moves_away: bool = False
+        tokens: Sequence[str],
+        match: Callable[[str], str | None] = _overwritten,
+        *,
+        skip_flags: bool = True,
     ) -> str | None:
         for tok in tokens:
-            if skip_flags and tok.startswith("-"):
-                continue
-            if hit := _match_protected_token(tok, protected_globs, roots, cwd):
-                return hit
-            if moves_away and (hit := _protected_path_inside(tok, protected_globs, roots, cwd)):
+            if not (skip_flags and tok.startswith("-")) and (hit := match(tok)):
                 return hit
         return None
 
     head, args = _bin_name(argv[0]), argv[1:]
     if head in _SIMPLE_MUTATORS:
-        return _first(args, moves_away=head in _MOVES_AWAY)
+        return _first(args, _removed if head in _MOVES_AWAY else _overwritten)
     if head == "cp":
         pos = [tok for tok in args if not tok.startswith("-")]
         if len(pos) < 2:
@@ -1076,7 +1078,7 @@ def _segment_mutator_hit(
         sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))
         if sub not in _GIT_MUTATORS:
             return None
-        return _first(argv[sub_idx + 1 :], moves_away=sub in _MOVES_AWAY)
+        return _first(argv[sub_idx + 1 :], _removed if sub in _MOVES_AWAY else _overwritten)
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
