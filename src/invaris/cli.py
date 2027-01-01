@@ -263,9 +263,11 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             from invaris.artifacts import (
                 GATE1_FINDINGS_ARTIFACT,
                 GATE2_MUTANTS_ARTIFACT,
+                LANGUAGE_FINDINGS_SUFFIX,
                 ArtifactError,
                 read_gate1_findings,
                 read_gate2_mutants,
+                read_language_findings,
             )
 
             try:
@@ -285,13 +287,18 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                             if nodeids:
                                 minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
                             break
+                elif dpath.name.endswith(LANGUAGE_FINDINGS_SUFFIX):
+                    for lang_rec in read_language_findings(dpath):
+                        if lang_rec.root_cause_hash == row["root_cause_hash"]:
+                            minimal_cmd = lang_rec.minimal_command
+                            log_artifact = lang_rec.log_artifact
+                            break
                 else:
                     details = json.loads(dpath.read_text(encoding="utf-8"))
                     if isinstance(details, list):
                         for rec in details:
                             if rec.get("root_cause_hash") == row["root_cause_hash"]:
                                 minimal_cmd = str(rec.get("minimal_command") or "")
-                                log_artifact = str(rec.get("log_artifact") or "")
                                 nodeids = list(
                                     rec.get("nodeids") or rec.get("impacted_tests") or []
                                 )

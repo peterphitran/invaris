@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -10,6 +9,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
+from invaris.artifacts import (
+    LANGUAGE_FINDINGS_SUFFIX,
+    LanguageFindingRecord,
+    serialize_language_findings,
+)
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.contract_location import find_contract_location, ignore_borrowed_contract_evidence
@@ -106,18 +110,18 @@ def _persist_language_evidence(
             raw_tokens += outcome.raw_tokens_est
         if outcome.findings:
             records = [
-                {
-                    "root_cause_hash": finding.root_cause_hash,
-                    "kind": finding.kind,
-                    "location": finding.location,
-                    "sample_tests": finding.sample_tests,
-                    "minimal_command": finding.minimal_cmd,
-                    "log_artifact": log_name,
-                }
+                LanguageFindingRecord(
+                    root_cause_hash=finding.root_cause_hash,
+                    kind=finding.kind,
+                    location=finding.location,
+                    sample_tests=tuple(finding.sample_tests),
+                    minimal_command=finding.minimal_cmd,
+                    log_artifact=log_name,
+                )
                 for finding in outcome.findings
             ]
             findings_path, _written = db.write_artifact(
-                run_id, f"{stem}.findings.json", json.dumps(records, indent=2) + "\n"
+                run_id, f"{stem}{LANGUAGE_FINDINGS_SUFFIX}", serialize_language_findings(records)
             )
         if findings_path or log_path:
             outcome.artifact_path = findings_path or log_path

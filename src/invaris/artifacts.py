@@ -11,6 +11,7 @@ from typing import Any
 GATE1_FINDINGS_ARTIFACT = "gate1.findings.json"
 GATE1_DIFF_COVERAGE_ARTIFACT = "gate1.diff_coverage.json"
 GATE2_MUTANTS_ARTIFACT = "gate2.mutants.json"
+LANGUAGE_FINDINGS_SUFFIX = ".findings.json"
 
 _DIFF_COV_KNOWN_KEYS = frozenset(
     {
@@ -74,6 +75,41 @@ class Gate1FindingRecord:
             nodeids=nodeids,
             minimal_command=str(data.get("minimal_command") or ""),
             longrepr_sample=str(data.get("longrepr_sample") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class LanguageFindingRecord:
+    """One finding of a language check persisted in `<language>.<check>.findings.json`."""
+
+    root_cause_hash: str
+    kind: str
+    location: str
+    sample_tests: tuple[str, ...]
+    minimal_command: str
+    log_artifact: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root_cause_hash": self.root_cause_hash,
+            "kind": self.kind,
+            "location": self.location,
+            "sample_tests": list(self.sample_tests),
+            "minimal_command": self.minimal_command,
+            "log_artifact": self.log_artifact,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LanguageFindingRecord:
+        raw_tests = data.get("sample_tests") or ()
+        tests = tuple(str(t) for t in raw_tests) if isinstance(raw_tests, (list, tuple)) else ()
+        return cls(
+            root_cause_hash=str(data.get("root_cause_hash") or ""),
+            kind=str(data.get("kind") or ""),
+            location=str(data.get("location") or ""),
+            sample_tests=tests,
+            minimal_command=str(data.get("minimal_command") or ""),
+            log_artifact=str(data.get("log_artifact") or ""),
         )
 
 
@@ -260,6 +296,16 @@ def read_gate1_findings(path: Path) -> list[Gate1FindingRecord]:
     """Read and parse `gate1.findings.json` into typed `Gate1FindingRecord` objects."""
     rows = _read_json_list(path, "Gate 1 findings artifact")
     return [Gate1FindingRecord.from_dict(row) for row in rows]
+
+
+def serialize_language_findings(records: Sequence[LanguageFindingRecord]) -> str:
+    return json.dumps([rec.to_dict() for rec in records], indent=2) + "\n"
+
+
+def read_language_findings(path: Path) -> list[LanguageFindingRecord]:
+    """Read a language check's findings file into typed `LanguageFindingRecord` objects."""
+    rows = _read_json_list(path, "language findings artifact")
+    return [LanguageFindingRecord.from_dict(row) for row in rows]
 
 
 def serialize_gate1_diff_coverage(records: Sequence[DiffCoverageRecord]) -> str:
