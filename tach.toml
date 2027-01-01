@@ -64,7 +64,7 @@ depends_on = []
 
 [[modules]]
 path = "invaris.languages.ts_package"
-depends_on = []
+depends_on = ["invaris.languages.ids"]
 
 # ---------------------------------------------------------------------------
 # Layer 1: Core repo, git snapshot, contract, AST, and coverage SQLite helpers

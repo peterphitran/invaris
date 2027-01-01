@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Final, Literal
 
 from invaris.contract import Contract, resolve_repo_tool
-from invaris.languages.ts_package import read_package_json
+from invaris.languages.ts_package import read_package_json, tool_name
 from invaris.snapshot import list_repo_files
 
 RunnerKind = Literal["vitest", "jest", "bun"]
@@ -150,16 +150,9 @@ def resolve_argv(
     return [resolved, *argv[1:]]
 
 
-def _tool_name(token: str) -> str:
-    name = PurePosixPath(token.replace("\\", "/")).name.lower()
-    for suffix in (".cmd", ".exe", ".js", ".mjs", ".cjs"):
-        name = name.removesuffix(suffix)
-    return name
-
-
 def runner_kind(argv: Sequence[str]) -> RunnerKind | None:
     for i, token in enumerate(argv):
-        name = _tool_name(token)
+        name = tool_name(token)
         if name == "vitest":
             return "vitest"
         if name == "jest":
@@ -171,7 +164,7 @@ def runner_kind(argv: Sequence[str]) -> RunnerKind | None:
 
 def lint_kind(argv: Sequence[str]) -> LintKind | None:
     for token in argv:
-        name = _tool_name(token)
+        name = tool_name(token)
         if name == "biome":
             return "biome"
         if name == "eslint":
@@ -251,7 +244,7 @@ def build_test_argv(
     argv = list(command)
     if kind == "vitest":
         if "run" not in argv:
-            position = next(i for i, tok in enumerate(argv) if _tool_name(tok) == "vitest")
+            position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
             argv.insert(position + 1, "run")
         argv += ["--reporter=json", f"--outputFile={results_file}"]
         if coverage_dir is not None:

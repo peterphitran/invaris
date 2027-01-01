@@ -19,9 +19,8 @@ from invaris.languages.ids import (
     SUPPORTED_LANGUAGES,
     LanguageId,
     detect_repo_languages,
-    language_for_path,
 )
-from invaris.languages.ts_package import read_package_json
+from invaris.languages.ts_package import read_package_json, start_script_entrypoint
 from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
 from invaris.paths import strip_dot_slash
 
@@ -879,33 +878,6 @@ def _detect_protected_paths(repo_root: Path, languages: Sequence[LanguageId]) ->
     return tuple(dict.fromkeys(paths))
 
 
-_START_RUNS_ONE_FILE = re.compile(
-    r"(?:\w+=\S+\s+)*(?:bun|node|tsx|ts-node)(?:\s+(?:-\S+|run|watch))*\s+(\S+)"
-)
-
-
-def _detect_ts_entrypoints(repo_root: Path) -> tuple[str, ...]:
-    """Return the source files the root `package.json` names as what the project runs."""
-    pkg = read_package_json(repo_root)
-    bins = pkg.get("bin")
-    named = [pkg.get("main"), pkg.get("module")]
-    named.extend(bins.values() if isinstance(bins, dict) else [bins])
-    scripts = pkg.get("scripts")
-    start = scripts.get("start") if isinstance(scripts, dict) else None
-    if isinstance(start, str) and (match := _START_RUNS_ONE_FILE.fullmatch(start.strip())):
-        named.append(match.group(1))
-
-    root = repo_root.resolve()
-    found: list[str] = []
-    for raw in named:
-        if not isinstance(raw, str) or language_for_path(raw) != "typescript":
-            continue
-        path = (root / raw).resolve()
-        if path.is_relative_to(root) and path.is_file():
-            found.append(path.relative_to(root).as_posix())
-    return tuple(dict.fromkeys(found))
-
-
 def _detect_inline_suppressions(languages: Sequence[LanguageId]) -> tuple[str, ...]:
     if tuple(languages) == ("python",):
         return ("# noqa", "# type: ignore", "# tach-ignore")
@@ -968,7 +940,7 @@ def init_repo(
     if "rust" in languages:
         test_globs_list.append("tests/**/*.rs")
     test_globs = tuple(dict.fromkeys(test_globs_list)) or ("tests/**/*.py",)
-    entrypoints = _detect_ts_entrypoints(root) if "typescript" in languages else ()
+    entrypoint = start_script_entrypoint(root) if "typescript" in languages else None
 
     contract = Contract(
         project=ProjectConfig(
@@ -984,7 +956,9 @@ def init_repo(
         ),
         tools=tools,
         risk_tiers=RiskTiersConfig(
-            high=(), medium=medium_globs, low=("scripts/**", "docs/**", *entrypoints)
+            high=(),
+            medium=medium_globs,
+            low=("scripts/**", "docs/**", *([entrypoint] if entrypoint else [])),
         ),
         gate2=Gate2Config(mutate_medium=True),
         source_path=contract_path,
