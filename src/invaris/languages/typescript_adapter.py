@@ -47,7 +47,9 @@ from invaris.languages.ts_mutator import generate_ts_mutants
 from invaris.languages.ts_tools import (
     TS_SOURCE_SUFFIXES,
     TSCONFIG,
+    LintCommand,
     RunnerKind,
+    TestCommand,
     build_test_argv,
     detect_lint_command,
     detect_test_command,
@@ -171,6 +173,27 @@ def _missing_tool_reason(name: str) -> str:
     return f"`{name}` was not found in node_modules/.bin or on PATH"
 
 
+@dataclass(frozen=True)
+class GateCommands:
+    """The typecheck, lint and test commands Gates 0 and 1 run, before resolution."""
+
+    typecheck: tuple[str, ...] | None
+    lint: LintCommand | None
+    test: TestCommand
+
+
+def plan_gate_commands(
+    repo_root: Path, contract: Contract, env: Mapping[str, str] | None
+) -> GateCommands:
+    """Plan the commands the gates run; typecheck is None without a tsconfig or contract entry."""
+    command, configured = typecheck_command(contract)
+    return GateCommands(
+        typecheck=command if configured or (repo_root / TSCONFIG).is_file() else None,
+        lint=detect_lint_command(repo_root, contract),
+        test=detect_test_command([repo_root], contract, env=env),
+    )
+
+
 def _merge_reports(reports: Sequence[CoverageReport]) -> CoverageReport:
     covered: dict[str, set[int]] = {}
     executable: dict[str, set[int]] = {}
@@ -278,22 +301,23 @@ class TypeScriptStaticRunner:
         if not owned:
             return []
         roots = _prepare_roots(snapshot)
+        plan = plan_gate_commands(snapshot.repo_root, contract, env)
         return [
-            self._typecheck(snapshot, contract, owned, roots, env),
-            self._lint(snapshot, contract, owned, roots, env),
+            self._typecheck(snapshot, plan.typecheck, contract, owned, roots, env),
+            self._lint(snapshot, plan.lint, contract, owned, roots, env),
         ]
 
     def _typecheck(
         self,
         snapshot: Snapshot,
+        command: tuple[str, ...] | None,
         contract: Contract,
         owned: Sequence[FileChange],
         roots: Sequence[Path],
         env: Mapping[str, str] | None,
     ) -> CheckOutcome:
         check_id = namespaced_check_id(LANGUAGE, "typecheck")
-        command, configured = typecheck_command(contract)
-        if not configured and not (snapshot.repo_root / TSCONFIG).is_file():
+        if command is None:
             if any(c.path.endswith(TS_SOURCE_SUFFIXES) for c in owned):
                 return fail_closed_outcome(
                     check_id,
@@ -358,13 +382,13 @@ class TypeScriptStaticRunner:
     def _lint(
         self,
         snapshot: Snapshot,
+        lint: LintCommand | None,
         contract: Contract,
         owned: Sequence[FileChange],
         roots: Sequence[Path],
         env: Mapping[str, str] | None,
     ) -> CheckOutcome:
         check_id = namespaced_check_id(LANGUAGE, "lint")
-        lint = detect_lint_command(snapshot.repo_root, contract)
         if lint is None:
             return CheckOutcome(
                 check_id=check_id, gate=0, status=CHECK_NA, reason="no biome or eslint config"
@@ -481,7 +505,7 @@ def resolve_runner(
     contract: Contract,
     env: Mapping[str, str] | None,
 ) -> ResolvedRunner | str:
-    command = detect_test_command([repo_root], contract, env=env)
+    command = plan_gate_commands(repo_root, contract, env).test
     if command.kind is None:
         return "no supported test runner (vitest, jest, or bun) is configured"
     argv = resolve_argv(command.argv, roots, env)
@@ -502,7 +526,7 @@ class TypeScriptLanguageRunner:
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        command = detect_test_command([repo_root], contract, env=env)
+        command = plan_gate_commands(repo_root, contract, env).test
         if command.kind is None:
             name = command.argv[0] if command.argv else "vitest"
             reason = (
