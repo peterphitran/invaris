@@ -7,6 +7,7 @@ import pytest
 
 from invaris.cli import main as cli_main
 from invaris.contract import load_contract
+from invaris.languages.ts_coverage import parse_junit_results_xml
 from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
 from invaris.verdict import FAIL
 from test_v2_0_typescript_adapter import (
@@ -23,6 +24,8 @@ BUN_STDERR = FIXTURES / "bun-1.4-test-failure.stderr.txt"
 BUN_JUNIT = FIXTURES / "bun-1.4-test-failure.junit.xml"
 TEST_PATH = "web/context.test.ts"
 GATE1_LOG = "typescript.gate1.log"
+DESCRIBE = "buildConversationContext"
+NESTED_DESCRIBE = 'with a $0 budget (it\'s "empty")'
 TEST_SOURCE = (
     'import { describe, expect, test } from "bun:test";\n'
     "\n"
@@ -130,3 +133,16 @@ def test_failed_bun_run_log_is_a_run_artifact(
     ]
     assert repro_rc == 0
     assert GATE1_LOG in repro_out
+
+
+def test_bun_junit_names_nested_tests_from_the_outer_describe_in(tmp_path: Path) -> None:
+    results = parse_junit_results_xml(BUN_JUNIT.read_text(encoding="utf-8"), tmp_path)
+
+    assert results.failing_tests == [
+        f"{TEST_PATH}::{DESCRIBE} > drops the oldest chat first when over budget",
+        f"{TEST_PATH}::{DESCRIBE} > counts tokens",
+        f"{TEST_PATH}::{DESCRIBE} > {NESTED_DESCRIBE} > throws [plainly]?",
+    ]
+    assert results.findings[2].summary == (
+        f"{DESCRIBE} > {NESTED_DESCRIBE} > throws [plainly]?: boom went the thing"
+    )
