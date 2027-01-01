@@ -708,6 +708,15 @@ def resolve_repo_tool(
     return None
 
 
+def _read_package_json(repo_root: Path) -> dict[str, Any]:
+    """Return the root `package.json` object, or `{}` when it is missing or malformed."""
+    try:
+        data = json.loads((repo_root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _detect_project_meta(
     repo_root: Path, languages: Sequence[LanguageId] = ("python",)
 ) -> tuple[str, str]:
@@ -738,14 +747,10 @@ def _detect_project_meta(
                     pyver = m.group(1)
                     break
         return name, pyver
-    pkg_json = repo_root / "package.json"
-    if "typescript" in languages and pkg_json.is_file():
-        try:
-            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pkg = {}
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"].strip():
-            return pkg["name"].strip(), pyver
+    if "typescript" in languages:
+        pkg_name = _read_package_json(repo_root).get("name")
+        if isinstance(pkg_name, str) and pkg_name.strip():
+            return pkg_name.strip(), pyver
     cargo_toml = repo_root / "Cargo.toml"
     if "rust" in languages and cargo_toml.is_file():
         try:
