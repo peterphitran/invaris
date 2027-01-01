@@ -522,7 +522,10 @@ def test_protected_path_guard_blocks_same_segment_mutations(
         "rm -rf .",
         "rm -rf ./",
         "mv .invaris /tmp/old-invaris",
+        "mv -t /tmp/attic .invaris",
+        "mv --target-directory=/tmp/attic src .invaris",
         "git rm -r -q .invaris",
+        "git mv .invaris old-invaris",
         "cd .invaris && cd .. && rm -rf .invaris",
     ],
 )
@@ -540,7 +543,19 @@ def test_protected_path_guard_blocks_removing_a_directory_that_holds_one(
 
 @pytest.mark.parametrize(
     "command",
-    ["rm -rf node_modules dist", "rm -rf src", "mv build /tmp/old-build"],
+    [
+        "rm -rf node_modules dist",
+        "rm -rf src",
+        "mv build /tmp/old-build",
+        "mv /tmp/file.txt .",
+        "mv src/a.py ./",
+        "mv -t . src/a.py",
+        "mv --target-directory . src/a.py",
+        "git mv src/a.py .",
+        "mv sub .invaris",
+        "git rm -r --cached .",
+        "git rm --cached -r -q .invaris",
+    ],
 )
 def test_protected_path_guard_allows_removing_a_directory_without_one(
     tmp_path: Path, command: str
