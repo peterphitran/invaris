@@ -605,6 +605,51 @@ def test_protected_path_guard_blocks_removing_the_repo_root_or_an_ancestor(
     )
 
 
+@pytest.mark.parametrize(
+    ("command", "removed", "protected"),
+    [
+        ("rm -rf .inv*", ".inv*", ".invaris/contract.toml"),
+        ("rm -rf ./.invari?/", "./.invari?/", ".invaris/contract.toml"),
+        ("rm -rf .[i]nvaris", ".[i]nvaris", ".invaris/contract.toml"),
+        ("rm -rf .??*", ".??*", ".invaris/contract.toml"),
+        ("rm -rf .*", ".*", ".invaris/contract.toml"),
+        ("rm .invaris/*.toml", ".invaris/*.toml", ".invaris/contract.toml"),
+        ("rm -rf *", "*", "pyproject.toml"),
+        ("rm pyproject.*", "pyproject.*", "pyproject.toml"),
+        ("git rm -r '*'", "*", ".invaris/contract.toml"),
+        ("git rm '*.toml'", "*.toml", ".invaris/contract.toml"),
+    ],
+)
+def test_protected_path_guard_blocks_removing_a_glob_that_covers_one(
+    tmp_path: Path, command: str, removed: str, protected: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-glob", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        f"`{protected}` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf *",
+        "rm -rf src/*.pyc",
+        "rm -f .coverage*",
+        "rm -rf build/* .pytest_cache",
+        "git rm 'src/*.py'",
+    ],
+)
+def test_protected_path_guard_allows_removing_a_glob_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "ts-glob", TS_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
 @pytest.mark.parametrize("command", ["rm -rf ../other", "rm -rf {parent}/other", "rm -rf /tmp/x"])
 def test_protected_path_guard_allows_removing_outside_the_repo(
     tmp_path: Path, command: str
