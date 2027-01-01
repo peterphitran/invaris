@@ -1389,6 +1389,34 @@ def test_adapter_probe_names_the_install_command_when_dependencies_are_missing(
     assert reason.endswith(f"; run `{install}`")
 
 
+@pytest.mark.parametrize(
+    ("package_manager", "install"),
+    [
+        ("pnpm@9.1.0", "pnpm install"),
+        ("yarn@4.2.2", "yarn install"),
+        ("bun@1.1.0", "bun install"),
+        ("npm@10.8.0", "npm install"),
+    ],
+)
+def test_adapter_probe_names_the_package_manager_field_without_a_lockfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package_manager: str, install: str
+) -> None:
+    deps = f'{{"packageManager": "{package_manager}", {UNINSTALLED_DEPS[1:]}'
+    rig = uninstalled_rig(tmp_path, monkeypatch, deps=deps)
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
+    assert not probe.ok
+    assert (probe.missing_reason or "").endswith(f"; run `{install}`")
+
+
+def test_adapter_probe_prefers_the_lockfile_to_the_package_manager_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deps = f'{{"packageManager": "pnpm@9.1.0", {UNINSTALLED_DEPS[1:]}'
+    rig = uninstalled_rig(tmp_path, monkeypatch, "yarn.lock", deps=deps)
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
+    assert (probe.missing_reason or "").endswith("; run `yarn install`")
+
+
 def test_adapter_probe_keeps_tool_reasons_without_declared_dependencies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
