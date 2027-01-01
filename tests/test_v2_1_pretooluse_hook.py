@@ -348,6 +348,18 @@ def test_guard_in_a_linked_worktree_uses_the_main_checkout_contract(tmp_path: Pa
     assert evaluate_claude_pre_tool_use(source, Path("."))[0] is True
 
 
+def test_guard_in_a_linked_worktree_protects_the_main_checkout_contract(tmp_path: Path) -> None:
+    main, worktree = _make_linked_worktree(tmp_path, TS_CONTRACT)
+    contract = main / ".invaris" / "contract.toml"
+
+    edit = {"tool_name": "Edit", "cwd": str(worktree), "tool_input": {"file_path": str(contract)}}
+    allowed, reason, _ = evaluate_claude_pre_tool_use(edit, Path("."))
+    assert not allowed and "`.invaris/contract.toml`" in reason
+    for command in (f"echo x > {contract}", f"cd {main} && rm .invaris/contract.toml"):
+        assert _eval_bash(worktree, command, use_cwd=True)[0] is False, command
+    assert _eval_bash(worktree, f"cat {contract}", use_cwd=True)[0] is True
+
+
 def test_contract_hooks_pre_tool_use_configuration_and_round_trip(tmp_path: Path) -> None:
     disabled_toml = PY_CONTRACT + "\n[hooks.pre_tool_use]\nenabled = false\n"
     disabled_repo = _make_repo(tmp_path, "disabled", disabled_toml)
