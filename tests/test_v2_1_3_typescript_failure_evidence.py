@@ -1,0 +1,82 @@
+"""What an agent can read about a failed TypeScript test, checked against real Bun 1.4 output."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from invaris.contract import load_contract
+from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
+from test_v2_0_typescript_adapter import (
+    Rig,
+    change,
+    install_bin,
+    make_rig,
+    snapshot_for,
+)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+BUN_STDERR = FIXTURES / "bun-1.4-test-failure.stderr.txt"
+BUN_JUNIT = FIXTURES / "bun-1.4-test-failure.junit.xml"
+TEST_PATH = "web/context.test.ts"
+TEST_SOURCE = (
+    'import { describe, expect, test } from "bun:test";\n'
+    "\n"
+    'describe("buildConversationContext", () => {\n'
+    '  test("drops the oldest chat first when over budget", () => {\n'
+    '    expect(["b", "c"]).toEqual(["a", "b", "c"]);\n'
+    "  });\n"
+    '  test("counts tokens", () => {\n'
+    "    expect(3).toBe(4);\n"
+    "  });\n"
+    '  describe("with a $0 budget (it\'s \\"empty\\")", () => {\n'
+    '    test("throws [plainly]?", () => {\n'
+    '      throw new Error("boom went the thing");\n'
+    "    });\n"
+    "  });\n"
+    "});\n"
+)
+
+MOCK_BUN = """#!__PYTHON__
+import json, os, sys
+STATE = __STATE__
+args = sys.argv[1:]
+if "--version" in args:
+    print("1.4.5")
+    sys.exit(0)
+with open(os.path.join(STATE, "bun.calls"), "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+fixtures = json.load(open(os.path.join(STATE, "bun.json")))
+for arg in args:
+    if arg.startswith("--reporter-outfile="):
+        with open(arg.split("=", 1)[1], "w") as out:
+            out.write(open(fixtures["junit"]).read())
+sys.stdout.write("bun test v1.4.5 (a7733435c)\\n")
+sys.stderr.write(open(fixtures["stderr"]).read().replace("__ROOT__", os.getcwd()))
+sys.exit(1)
+"""
+
+
+def _bun_rig(tmp_path: Path) -> Rig:
+    """A Bun repo whose `bun` replays what Bun 1.4.5 printed for TEST_SOURCE."""
+    rig = make_rig(tmp_path, runner_name="bun", deps='{"scripts": {"test": "bun test"}}\n')
+    install_bin(rig.repo, "bun", MOCK_BUN, rig.state)
+    (rig.state / "bun.json").write_text(
+        json.dumps({"junit": str(BUN_JUNIT), "stderr": str(BUN_STDERR)}), encoding="utf-8"
+    )
+    (rig.repo / TEST_PATH).write_text(TEST_SOURCE, encoding="utf-8")
+    return rig
+
+
+def test_bun_test_run_keeps_the_runner_output(tmp_path: Path) -> None:
+    rig = _bun_rig(tmp_path)
+    snapshot = snapshot_for(rig.repo, change(TEST_PATH, TEST_SOURCE))
+
+    outcome = TypeScriptLanguageRunner().run_tests_with_coverage(
+        snapshot, load_contract(rig.repo), [TEST_PATH]
+    )
+
+    assert outcome.failed_tests == 3
+    assert "bun test v1.4.5" in outcome.raw_output
+    assert "Expected: 4\nReceived: 3\n" in outcome.raw_output
+    assert "(fail) buildConversationContext > counts tokens" in outcome.raw_output
