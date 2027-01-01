@@ -323,6 +323,23 @@ def test_run_evidence_in_a_linked_worktree_stays_out_of_git_status(
     assert not worktree.exists()
 
 
+def test_init_in_a_linked_worktree_does_not_replace_the_contract_it_uses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _ts_repo(tmp_path, commit_contract=False)
+    worktree = _worktree_of(repo, tmp_path)
+    capsys.readouterr()
+
+    assert cli_main(["init", "--repo", str(worktree)]) == 1
+    err = capsys.readouterr().err
+    assert str(repo / ".invaris" / "contract.toml") in err
+    assert "--force" in err
+    assert not (worktree / ".invaris" / "contract.toml").exists()
+
+    assert cli_main(["init", "--repo", str(worktree), "--force"]) == 0
+    assert (worktree / ".invaris" / "contract.toml").is_file()
+
+
 def test_help_does_not_say_python_only(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli_main(["--help"])
