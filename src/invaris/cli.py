@@ -480,7 +480,7 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
 
     location = find_enclosing_contract(repo)
     if location is None:
-        return 0
+        return _tell_session_once_there_is_no_contract(repo, payload.get("session_id"))
     contract_root = location.repo_root
     status = evaluate_final_status(contract_root)
     if status["ok"]:
@@ -532,6 +532,27 @@ def _stop_marker_in_git_dir(repo: Path, marker_name: str) -> Path | None:
         return None
     git_dir = out.stdout.strip()
     return Path(git_dir) / marker_name if out.returncode == 0 and git_dir else None
+
+
+_NO_CONTRACT_NOTICE = (
+    "invaris: Invaris hooks are running, but this repo has no .invaris/contract.toml, so nothing "
+    "was verified. Tell the user: restore the project's contract if it was deleted, run "
+    "`invaris init` to create one, or remove the Invaris hooks if this repo does not use "
+    "Invaris. This hook will not block again in this session."
+)
+
+
+def _tell_session_once_there_is_no_contract(repo: Path, session_id: object) -> int:
+    """Block the first stop of a session in a Git repo with no contract, then allow.
+
+    Blocking every stop would trap a session that moved to a repo without Invaris, where no
+    verify run can ever pass.
+    """
+    key = session_id if isinstance(session_id, str) else ""
+    if _mark_stop(repo, "invaris-no-contract-ack", key) is not _StopMark.RECORDED:
+        return 0
+    print(_NO_CONTRACT_NOTICE, file=sys.stderr)
+    return 2
 
 
 _GUARD_HOOKS = {"claude-pre-tool-use": _run_claude_guard, "claude-stop": _run_claude_stop}
