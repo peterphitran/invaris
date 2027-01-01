@@ -475,12 +475,14 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
     cwd = payload.get("cwd")
     if not repo_explicit and isinstance(cwd, str) and cwd.strip():
         repo = Path(cwd)
+    raw_session_id = payload.get("session_id")
+    session_id = raw_session_id if isinstance(raw_session_id, str) else ""
     from invaris.final_status import evaluate_final_status
     from invaris.pre_tool_guard import find_enclosing_contract
 
     location = find_enclosing_contract(repo)
     if location is None:
-        return _tell_session_once_there_is_no_contract(repo, payload.get("session_id"))
+        return _tell_session_once_there_is_no_contract(repo, session_id)
     contract_root = location.repo_root
     status = evaluate_final_status(contract_root)
     if status["ok"]:
@@ -500,7 +502,8 @@ def _run_claude_stop(repo: Path, *, repo_explicit: bool) -> int:
 
 
 _INCONCLUSIVE_STOP_MARKER = "invaris-stop-ack"
-_NO_CONTRACT_STOP_MARKER = "invaris-no-contract-ack"
+_NO_CONTRACT_STOP_MARKER = "invaris-no-contract-sessions"
+_NO_CONTRACT_SESSIONS_KEPT = 100
 
 
 class _StopMark(Enum):
@@ -546,15 +549,23 @@ _NO_CONTRACT_NOTICE = (
 )
 
 
-def _tell_session_once_there_is_no_contract(repo: Path, session_id: object) -> int:
-    """Block the first stop of a session in a Git repo with no contract, then allow.
+def _tell_session_once_there_is_no_contract(repo: Path, session_id: str) -> int:
+    """Block the first stop of each session in a Git repo with no contract, then allow.
 
     Blocking every stop would trap a session that moved to a repo without Invaris, where no
-    verify run can ever pass.
+    verify run can ever pass. A stop without a session id is allowed, since it could not be
+    told only once. The marker keeps the latest session ids, one per line, so it stays small.
     """
-    key = session_id if isinstance(session_id, str) else ""
-    if _mark_stop(repo, _NO_CONTRACT_STOP_MARKER, key) is not _StopMark.RECORDED:
+    if not session_id.strip() or not session_id.isprintable():
         return 0
+    marker = _stop_marker_in_git_dir(repo, _NO_CONTRACT_STOP_MARKER)
+    if marker is None:
+        return 0
+    told = marker.read_text(encoding="utf-8").splitlines() if marker.is_file() else []
+    if session_id in told:
+        return 0
+    kept = [*told[-(_NO_CONTRACT_SESSIONS_KEPT - 1) :], session_id]
+    marker.write_text("\n".join(kept) + "\n", encoding="utf-8")
     print(_NO_CONTRACT_NOTICE, file=sys.stderr)
     return 2
 
