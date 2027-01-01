@@ -165,6 +165,18 @@ class _ShellDir(NamedTuple):
 _UNKNOWN_DIR = _ShellDir(None)
 
 
+class _ProtectedHit(NamedTuple):
+    """A protected path a command would change, and the operand that removes it, if any."""
+
+    path: str
+    removed: str | None = None
+
+    def describe(self) -> str:
+        if self.removed is None:
+            return f"targeting protected path `{self.path}`"
+        return f"removing `{self.removed}`, which covers protected path `{self.path}`"
+
+
 class _DirChange(NamedTuple):
     changes_dir: bool
     new_dir: Path | None
@@ -965,20 +977,20 @@ def _match_protected_token(
     protected_globs: Sequence[str],
     roots: Sequence[Path] = (),
     cwd: Path | None = None,
-) -> str | None:
+) -> _ProtectedHit | None:
     cleaned = _operand_repo_rel(raw, roots, cwd)
     if cleaned is None:
         return None
     if matches_any_glob(cleaned, protected_globs) or (
         ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs)
     ):
-        return cleaned
+        return _ProtectedHit(cleaned)
     return None
 
 
 def _protected_path_inside(
     raw: str, protected_globs: Sequence[str], roots: Sequence[Path], cwd: Path | None
-) -> str | None:
+) -> _ProtectedHit | None:
     cleaned = _operand_repo_rel(raw, roots, cwd)
     if cleaned is None:
         return None
@@ -987,8 +999,8 @@ def _protected_path_inside(
         return None
     for glob in protected_globs:
         fixed = "/".join(literal_glob_prefix(glob)[0])
-        if fixed and (directory == "." or fixed.startswith(f"{directory}/")):
-            return glob
+        if fixed and (directory in (".", fixed) or fixed.startswith(f"{directory}/")):
+            return _ProtectedHit(glob, removed=raw)
     return None
 
 
@@ -1057,19 +1069,19 @@ def _segment_mutator_hit(
     protected_globs: Sequence[str],
     roots: Sequence[Path],
     cwd: Path | None = None,
-) -> str | None:
-    def _overwritten(tok: str) -> str | None:
+) -> _ProtectedHit | None:
+    def _overwritten(tok: str) -> _ProtectedHit | None:
         return _match_protected_token(tok, protected_globs, roots, cwd)
 
-    def _removed(tok: str) -> str | None:
+    def _removed(tok: str) -> _ProtectedHit | None:
         return _overwritten(tok) or _protected_path_inside(tok, protected_globs, roots, cwd)
 
     def _first(
         tokens: Sequence[str],
-        match: Callable[[str], str | None] = _overwritten,
+        match: Callable[[str], _ProtectedHit | None] = _overwritten,
         *,
         skip_flags: bool = True,
-    ) -> str | None:
+    ) -> _ProtectedHit | None:
         for tok in tokens:
             if not (skip_flags and tok.startswith("-")) and (hit := match(tok)):
                 return hit
@@ -1118,7 +1130,7 @@ def _inline_script_hit(
     protected_globs: Sequence[str],
     roots: Sequence[Path],
     cwd: Path | None = None,
-) -> str | None:
+) -> _ProtectedHit | None:
     if not _INLINE_WRITE_RE.search(script):
         return None
     for tok in re.findall(r"""[^\s'"`;&|><(),=:+]+""", script):
@@ -1168,7 +1180,7 @@ def _bash_targets_protected(
     _depth: int = 0,
     *,
     here: _ShellDir = _UNKNOWN_DIR,
-) -> str | None:
+) -> _ProtectedHit | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
     command, substitutions, scripts = _without_heredoc_bodies(command)
@@ -1282,7 +1294,7 @@ def evaluate_claude_pre_tool_use(
     if not isinstance(tool_input, dict):
         return True, "allowed", {}
 
-    blocked_path: str | None = None
+    blocked: _ProtectedHit | None = None
     if tool_name in ("Edit", "Write", "MultiEdit"):
         candidates: list[str] = []
         for key in ("file_path", "path"):
@@ -1296,23 +1308,27 @@ def evaluate_claude_pre_tool_use(
         for raw in candidates:
             rel = _normalize_target_path(raw, roots)
             if matches_any_glob(rel, protected):
-                blocked_path = rel
+                blocked = _ProtectedHit(rel)
                 break
     elif tool_name == "Bash":
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-        here = _ShellDir(shell_cwd or contract_root.resolve())
-        blocked_path = _bash_targets_protected(cmd, protected, roots, here=here)
-        if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
+        blocked = _bash_targets_protected(
+            cmd,
+            protected,
+            roots,
+            here=_ShellDir(shell_cwd or contract_root.resolve()),
+        )
+        if blocked is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
             if blocked_cmd is not None:
                 reason = format_block_reason(blocked_cmd)
                 return False, reason, deny_response(reason)
 
-    if blocked_path is not None:
+    if blocked is not None:
         reason = (
-            f"Invaris guard: blocked {tool_name} targeting protected path `{blocked_path}` "
+            f"Invaris guard: blocked {tool_name} {blocked.describe()} "
             "(declared in .invaris/contract.toml)."
         )
         return False, reason, deny_response(reason)
