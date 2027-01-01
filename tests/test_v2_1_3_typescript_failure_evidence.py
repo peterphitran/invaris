@@ -376,3 +376,16 @@ def test_finding_detail_shows_the_expected_and_received_values(
     metadata = json.loads(query.out)["metadata"]
     assert (metadata.get("expected"), metadata.get("received")) == ("4", "3")
     assert finding["summary"].endswith("; expected 4, received 3")
+
+
+def test_root_cause_hash_ignores_the_values_a_failure_prints(tmp_path: Path) -> None:
+    junit = BUN_JUNIT.read_text(encoding="utf-8")
+    later = junit.replace("Received: 3", "Received: 1767225600000").replace(
+        "-   &quot;a&quot;,", "-   &quot;z&quot;,"
+    )
+
+    first = parse_junit_results_xml(junit, tmp_path).findings
+    second = parse_junit_results_xml(later, tmp_path).findings
+
+    assert [f.summary for f in first] != [f.summary for f in second]
+    assert [f.root_cause_hash for f in first] == [f.root_cause_hash for f in second]
