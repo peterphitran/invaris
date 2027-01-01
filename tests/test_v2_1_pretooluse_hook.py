@@ -650,6 +650,40 @@ def test_protected_path_guard_allows_removing_a_glob_without_one(
     assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
 
 
+@pytest.mark.parametrize(
+    ("command", "removed"),
+    [
+        ("rm -rf $PWD", "$PWD"),
+        ('rm -rf "${PWD}/.invaris"', "${PWD}/.invaris"),
+        ("rm -rf ~+", "~+"),
+        ("rm -rf ~+/.invaris", "~+/.invaris"),
+        ("rm -rf $(pwd)", "$PWD"),
+        ("rm -rf `pwd`/.invaris", "$PWD/.invaris"),
+        ("git rm -r :/", ":/"),
+        ("git rm -r -q ':/.invaris'", ":/.invaris"),
+    ],
+)
+def test_protected_path_guard_reads_the_current_directory_and_git_root_spellings(
+    tmp_path: Path, command: str, removed: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-pwd", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command, use_cwd=True)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        "`.invaris/contract.toml` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize("command", ["rm -rf $PWD/build", "rm -rf ~+/dist", "git rm -r :/src"])
+def test_protected_path_guard_allows_current_directory_spellings_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-pwd-ok", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command, use_cwd=True)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
 @pytest.mark.parametrize("command", ["rm -rf ../other", "rm -rf {parent}/other", "rm -rf /tmp/x"])
 def test_protected_path_guard_allows_removing_outside_the_repo(
     tmp_path: Path, command: str
