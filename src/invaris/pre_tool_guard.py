@@ -38,7 +38,6 @@ from invaris.paths import literal_glob_prefix, strip_dot_slash, to_repo_rel_posi
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
 _GIT_MUTATORS = frozenset({"checkout", "restore", "rm", "mv"})
-_MOVES_AWAY = frozenset({"rm", "mv"})
 _INLINE_WRITE_RE = re.compile(
     r"(?:\.(?:write(?:_text|_bytes|lines)?|unlink|truncate)\s*\("
     r"|\bopen\s*\([^,)]+,\s*(?:mode\s*=\s*)?['\"][^'\"]*[wax+][^'\"]*['\"]"
@@ -993,6 +992,28 @@ def _protected_path_inside(
     return None
 
 
+def _mv_sources(args: Sequence[str]) -> list[str]:
+    """Return the operands mv moves away: all but the last, or all of them after `-t DIR`."""
+    operands: list[str] = []
+    target_given = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            operands.extend(args[i:])
+            break
+        if tok == "--target-directory" or tok.startswith("--target-directory="):
+            target_given = True
+            i += 0 if "=" in tok else 1
+        elif tok.startswith("-") and not tok.startswith("--") and "t" in tok[1:]:
+            target_given = True
+            i += 0 if tok[1:].split("t", 1)[1] else 1
+        elif not tok.startswith("-"):
+            operands.append(tok)
+    return operands if target_given else operands[:-1]
+
+
 def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
     """Return the files an in-place sed, perl or ruby edit writes, leaving out its script.
 
@@ -1055,8 +1076,10 @@ def _segment_mutator_hit(
         return None
 
     head, args = _bin_name(argv[0]), argv[1:]
+    if head == "mv":
+        return _first(args) or _first(_mv_sources(args), _removed, skip_flags=False)
     if head in _SIMPLE_MUTATORS:
-        return _first(args, _removed if head in _MOVES_AWAY else _overwritten)
+        return _first(args, _removed if head == "rm" else _overwritten)
     if head == "cp":
         pos = [tok for tok in args if not tok.startswith("-")]
         if len(pos) < 2:
@@ -1078,7 +1101,11 @@ def _segment_mutator_hit(
         sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))
         if sub not in _GIT_MUTATORS:
             return None
-        return _first(argv[sub_idx + 1 :], _removed if sub in _MOVES_AWAY else _overwritten)
+        rest = argv[sub_idx + 1 :]
+        if sub == "mv":
+            return _first(rest) or _first(_mv_sources(rest), _removed, skip_flags=False)
+        # `git rm --cached` only unstages: the files stay on disk.
+        return _first(rest, _removed if sub == "rm" and "--cached" not in rest else _overwritten)
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
