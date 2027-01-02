@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -148,3 +149,42 @@ def is_pure_doc_or_meta_file(rel_path: str) -> bool:
     if p.name in _PURE_DOC_NAMES:
         return True
     return norm.startswith("docs/") and p.suffix.lower() == ".txt"
+
+
+_SUBMODULE_MODE = "160000"
+_SYMLINK_MODE = "120000"
+
+
+def second_paths(repo_root: Path) -> list[str]:
+    """Tracked submodules and links to folders inside the repo, from Git's index.
+
+    A submodule holds another project's code and tests. A link to an in-repo folder is a
+    second path to files a tool already reaches, so tools that walk the repo skip both.
+    """
+    try:
+        listing = subprocess.run(
+            ["git", "ls-files", "--stage", "-z"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if listing.returncode != 0:
+        return []
+    resolved_root = repo_root.resolve()
+    found: list[str] = []
+    for entry in listing.stdout.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        mode = meta.split(" ", 1)[0]
+        if not rel or mode not in (_SUBMODULE_MODE, _SYMLINK_MODE):
+            continue
+        if mode == _SYMLINK_MODE:
+            target = (repo_root / rel).resolve()
+            if not target.is_dir() or not target.is_relative_to(resolved_root):
+                continue
+        found.append(rel)
+    return found
