@@ -51,6 +51,7 @@ class TestRunOutcome:
     summary: str = ""
     elapsed_ms: int = 0
     gaps: list[str] = field(default_factory=list)
+    raw_output: str = ""
 
 
 @dataclass(frozen=True)

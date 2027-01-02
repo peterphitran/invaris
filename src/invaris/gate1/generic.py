@@ -183,6 +183,28 @@ def execute_generic_gate1(
             [fail_closed_outcome(check_id, GATE, "no_tests", "no tests were discovered")]
         )
     result = runner.run_tests_with_coverage(snapshot, contract, targets, env=env)
+    run = _judge_test_run(adapter, snapshot, contract, env, check_id, probe.version, t0, result)
+    return _with_runner_output(run, check_id, result.raw_output)
+
+
+def _with_runner_output(run: Gate1Run, check_id: str, raw_output: str) -> Gate1Run:
+    outcomes = [
+        replace(outcome, raw_output=raw_output) if outcome.check_id == check_id else outcome
+        for outcome in run.outcomes
+    ]
+    return replace(run, outcomes=outcomes)
+
+
+def _judge_test_run(
+    adapter: LanguageAdapter,
+    snapshot: Snapshot,
+    contract: Contract,
+    env: Mapping[str, str] | None,
+    check_id: str,
+    tool_version: str,
+    t0: float,
+    result: TestRunOutcome,
+) -> Gate1Run:
     gaps = list(result.gaps)
     if result.inconclusive:
         return Gate1Run(
@@ -203,7 +225,7 @@ def execute_generic_gate1(
             status=CHECK_FAIL,
             elapsed_ms=elapsed_ms,
             tool_elapsed_ms=result.elapsed_ms,
-            tool_version=probe.version,
+            tool_version=tool_version,
             reason=f"diff coverage below tier threshold in {len(verdict.findings)} file(s)",
             findings=verdict.findings,
         )
@@ -229,7 +251,7 @@ def execute_generic_gate1(
             status=CHECK_PASS,
             elapsed_ms=elapsed_ms,
             tool_elapsed_ms=result.elapsed_ms,
-            tool_version=probe.version,
+            tool_version=tool_version,
             reason=f"{result.total_tests} test(s) passed{coverage_note}",
         )
     ]

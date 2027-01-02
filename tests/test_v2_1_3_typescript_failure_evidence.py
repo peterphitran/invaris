@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from invaris.cli import main as cli_main
+from invaris.contract import load_contract
+from invaris.languages.typescript_adapter import TypeScriptLanguageRunner
+from invaris.verdict import FAIL
+from test_v2_0_typescript_adapter import (
+    Rig,
+    change,
+    install_bin,
+    make_rig,
+    run_funnel,
+    snapshot_for,
+)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+BUN_STDERR = FIXTURES / "bun-1.4-test-failure.stderr.txt"
+BUN_JUNIT = FIXTURES / "bun-1.4-test-failure.junit.xml"
+TEST_PATH = "web/context.test.ts"
+GATE1_LOG = "typescript.gate1.log"
+TEST_SOURCE = (
+    'import { describe, expect, test } from "bun:test";\n'
+    "\n"
+    'describe("buildConversationContext", () => {\n'
+    '  test("drops the oldest chat first when over budget", () => {\n'
+    '    expect(["b", "c"]).toEqual(["a", "b", "c"]);\n'
+    "  });\n"
+    '  test("counts tokens", () => {\n'
+    "    expect(3).toBe(4);\n"
+    "  });\n"
+    '  describe("with a $0 budget (it\'s \\"empty\\")", () => {\n'
+    '    test("throws [plainly]?", () => {\n'
+    '      throw new Error("boom went the thing");\n'
+    "    });\n"
+    "  });\n"
+    "});\n"
+)
+
+MOCK_BUN = """#!__PYTHON__
+import json, os, sys
+STATE = __STATE__
+args = sys.argv[1:]
+if "--version" in args:
+    print("1.4.5")
+    sys.exit(0)
+with open(os.path.join(STATE, "bun.calls"), "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+fixtures = json.load(open(os.path.join(STATE, "bun.json")))
+for arg in args:
+    if arg.startswith("--reporter-outfile="):
+        with open(arg.split("=", 1)[1], "w") as out:
+            out.write(open(fixtures["junit"]).read())
+sys.stdout.write("bun test v1.4.5 (a7733435c)\\n")
+sys.stderr.write(open(fixtures["stderr"]).read().replace("__ROOT__", os.getcwd()))
+sys.exit(1)
+"""
+
+
+def _bun_rig(tmp_path: Path) -> Rig:
+    rig = make_rig(tmp_path, runner_name="bun", deps='{"scripts": {"test": "bun test"}}\n')
+    install_bin(rig.repo, "bun", MOCK_BUN, rig.state)
+    (rig.state / "bun.json").write_text(
+        json.dumps({"junit": str(BUN_JUNIT), "stderr": str(BUN_STDERR)}), encoding="utf-8"
+    )
+    (rig.repo / TEST_PATH).write_text(TEST_SOURCE, encoding="utf-8")
+    return rig
+
+
+def test_bun_test_run_keeps_the_runner_output(tmp_path: Path) -> None:
+    rig = _bun_rig(tmp_path)
+    snapshot = snapshot_for(rig.repo, change(TEST_PATH, TEST_SOURCE))
+
+    outcome = TypeScriptLanguageRunner().run_tests_with_coverage(
+        snapshot, load_contract(rig.repo), [TEST_PATH]
+    )
+
+    assert outcome.failed_tests == 3
+    assert "bun test v1.4.5" in outcome.raw_output
+    assert "Expected: 4\nReceived: 3\n" in outcome.raw_output
+    assert "(fail) buildConversationContext > counts tokens" in outcome.raw_output
+
+
+def _failed_bun_verdict(rig: Rig) -> dict:
+    verdict = run_funnel(rig, 1)
+    assert verdict["verdict"] == FAIL, verdict
+    return verdict
+
+
+def _finding(verdict: dict, test_name: str) -> dict:
+    return next(f for f in verdict["findings"] if test_name in f["summary"])
+
+
+def test_failed_bun_run_log_is_a_run_artifact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rig = _bun_rig(tmp_path)
+    verdict = _failed_bun_verdict(rig)
+    run_id = verdict["run_id"]
+    capsys.readouterr()
+
+    rc = cli_main(
+        [
+            "query",
+            "raw_log_slice",
+            "--repo",
+            str(rig.repo),
+            "--run-id",
+            run_id,
+            "--artifact",
+            GATE1_LOG,
+            "--pattern",
+            "^(Expected|Received):",
+        ]
+    )
+    query = capsys.readouterr()
+    assert rc == 0, query.err
+    sliced = json.loads(query.out)
+    finding = _finding(verdict, "counts tokens")
+    repro_rc = cli_main(["repro", run_id, finding["id"], "--repo", str(rig.repo)])
+    repro_out = capsys.readouterr().out
+
+    assert [line.split(": ", 1)[1] for line in sliced["content"].splitlines()] == [
+        "Expected: 4",
+        "Received: 3",
+    ]
+    assert repro_rc == 0
+    assert GATE1_LOG in repro_out

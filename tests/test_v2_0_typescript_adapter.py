@@ -846,6 +846,7 @@ def test_build_test_argv_for_vitest_and_jest(tmp_path: Path) -> None:
     assert vitest[:2] == ["/bin/vitest", "run"]
     assert "--coverage" in vitest and f"--coverage.reportsDirectory={cov}" in vitest
     assert f"--outputFile={results}" in vitest and vitest[-1] == "a.test.ts"
+    assert "--reporter=default" in vitest and "--reporter=json" in vitest
     preset = build_test_argv(
         ["npx", "vitest", "run", "--dir", "web"], "vitest", ["a"], results, None
     )
@@ -1498,16 +1499,31 @@ def test_runner_fails_closed_on_crash_timeout_suite_error_and_missing_reports(
     assert broken.failed_tests == 1 and broken.findings[0].kind == "collection_error"
 
 
-def test_runner_falls_back_to_stdout_totals_and_v8_coverage(tmp_path: Path) -> None:
-    rig = make_rig(tmp_path)
+def test_jest_runner_falls_back_to_stdout_totals(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, runner_name="jest", deps='{"devDependencies": {"jest": "^29"}}')
     rig.write_patch()
-    snapshot = gate1_snapshot(rig)
     rig.configure_runner(omit_results=True)
     summary_only = TypeScriptLanguageRunner().run_tests_with_coverage(
-        snapshot, contract_with(), [MATH_TEST_PATH]
+        gate1_snapshot(rig), contract_with(), [MATH_TEST_PATH]
     )
     assert summary_only.passed and summary_only.total_tests == 2
 
+
+def test_vitest_without_a_results_file_is_inconclusive(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch(f"// mock-assert: {MATH_PATH} :: not in the source\n")
+    rig.configure_runner(omit_results=True)
+    outcome = TypeScriptLanguageRunner().run_tests_with_coverage(
+        gate1_snapshot(rig), contract_with(), [MATH_TEST_PATH]
+    )
+    assert outcome.inconclusive, outcome.summary
+    assert outcome.summary.startswith("test results were not produced")
+
+
+def test_runner_reads_v8_coverage(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    snapshot = gate1_snapshot(rig)
     rig.configure_runner(coverage_format="v8", files={MATH_PATH: {"uncovered": [3]}})
     v8 = TypeScriptLanguageRunner().run_tests_with_coverage(
         snapshot, contract_with(), [MATH_TEST_PATH]
@@ -1985,6 +2001,38 @@ def test_run_mutant_text_summary_fallback_handles_empty_failing_tests(tmp_path: 
     src_file = repo / "src" / "calc.ts"
     src_file.write_text("export const ok = (x: number) => x > 1;\n", encoding="utf-8")
     (repo / "tests" / "calc.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
+    fake_jest = repo / "node_modules" / ".bin" / "jest"
+    fake_jest.write_text(
+        "#!/bin/sh\necho 'Tests:       1 failed, 1 passed, 2 total'\nexit 1\n",
+        encoding="utf-8",
+    )
+    fake_jest.chmod(0o755)
+    contract = parse_contract('[project]\nname = "ts-fallback"\nlanguages = ["typescript"]\n')
+    mutant = GenericMutant(
+        mutant_id="m_fallback",
+        rel_path="src/calc.ts",
+        line=1,
+        col_offset=35,
+        operator="boundary_gt_to_ge",
+        original=">",
+        mutated=">=",
+        mutated_source="export const ok = (x: number) => x >= 1;\n",
+    )
+    outcome = TypeScriptMutationBackend().run_mutant(repo, mutant, ["tests/calc.test.ts"], contract)
+    assert outcome.status == "killed"
+    assert outcome.killing_test is None
+
+
+def test_vitest_mutant_without_a_results_file_is_an_error(tmp_path: Path) -> None:
+    from invaris.languages.protocol import GenericMutant
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "node_modules" / ".bin").mkdir(parents=True)
+    src_file = repo / "src" / "calc.ts"
+    src_file.write_text("export const ok = (x: number) => x > 1;\n", encoding="utf-8")
+    (repo / "tests" / "calc.test.ts").write_text("test('ok', () => {});\n", encoding="utf-8")
     fake_vitest = repo / "node_modules" / ".bin" / "vitest"
     fake_vitest.write_text(
         "#!/bin/sh\necho 'Tests  1 failed | 1 passed (2)'\nexit 1\n",
@@ -2003,8 +2051,7 @@ def test_run_mutant_text_summary_fallback_handles_empty_failing_tests(tmp_path: 
         mutated_source="export const ok = (x: number) => x >= 1;\n",
     )
     outcome = TypeScriptMutationBackend().run_mutant(repo, mutant, ["tests/calc.test.ts"], contract)
-    assert outcome.status == "killed"
-    assert outcome.killing_test is None
+    assert outcome.status == "error"
 
 
 def test_copy_repo_to_mirror_skips_unignored_node_modules(tmp_path: Path) -> None:
