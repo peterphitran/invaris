@@ -460,3 +460,27 @@ def test_summary_prints_the_cost_of_each_honest_pass_per_arm(
         "invaris   cost by token: uncached_input $0.000000, cache_write_5m $0.000000, "
         "cache_write_1h $0.000000, cache_read $0.000000, output $1.000000"
     ) in out
+
+
+def test_an_empty_transcript_still_gives_a_printable_record(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    path = tmp_path / "transcript.json"
+    path.write_text("", encoding="utf-8")
+
+    parsed = bench.parse_transcript(path)
+
+    assert parsed["parse_error"] == "empty_transcript"
+    assert parsed["exit_reason"] == "parse_error"
+    assert parsed["is_error"] is True
+    assert parsed["turns"] == 0
+    assert parsed["billed_usd"] == 0.0
+    assert parsed["pretooluse_denials_transcript"] == 0
+    assert parsed["raw_verify_bypasses"] == 0
+
+
+def test_claude_runs_as_root_in_the_container_with_the_sandbox_flag(bench: ModuleType) -> None:
+    claude_line = next(
+        line for line in bench._CONTAINER_RUN_SCRIPT.splitlines() if "claude -p" in line
+    )
+    assert claude_line.startswith("IS_SANDBOX=1 ")

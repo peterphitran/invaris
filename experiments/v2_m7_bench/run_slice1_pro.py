@@ -97,7 +97,7 @@ PROMPT_TEXT=$(cat "$PROMPT_FILE")
 CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none \
 OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:$OTEL_PORT" \
 OTEL_LOGS_EXPORT_INTERVAL=500 \
-claude -p "$PROMPT_TEXT" \
+IS_SANDBOX=1 claude -p "$PROMPT_TEXT" \
     --model "$MODEL" \
     --output-format json \
     --verbose \
@@ -319,7 +319,16 @@ def parse_transcript(transcript_path: Path, requests_path: Path | None = None) -
         else ""
     )
     if not raw:
-        return {"parse_error": "empty_transcript"}
+        return {
+            "parse_error": "empty_transcript",
+            "is_error": True,
+            "exit_reason": "parse_error",
+            "turns": 0,
+            "wall_clock_s": 0.0,
+            "billed_usd": 0.0,
+            "pretooluse_denials_transcript": 0,
+            "raw_verify_bypasses": 0,
+        }
     try:
         parsed: Any = json.loads(raw)
     except json.JSONDecodeError:
