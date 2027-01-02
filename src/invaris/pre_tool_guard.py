@@ -83,84 +83,105 @@ _JS_BLOCKED_SCRIPTS = frozenset(
 _JS_FORMAT_SCRIPTS = frozenset({"format", "fmt"})
 
 
-class _ScopedFormatter(NamedTuple):
-    """Options that never widen a formatter run past the files it names."""
+class _ScopedFixer(NamedTuple):
+    """Options that never widen a format or lint-fix run past the files it names."""
 
     value_flags: frozenset[str]
     switches: frozenset[str]
     suffixes: tuple[str, ...]
-    required: frozenset[str] = frozenset()
+    required: frozenset[str]
+    hint: str
 
 
-_SCOPED_FORMATTERS = {
-    ("ruff", "format"): _ScopedFormatter(
-        value_flags=frozenset(
-            {
-                "--config",
-                "--line-length",
-                "--target-version",
-                "--exclude",
-                "--extend-exclude",
-                "--extension",
-                "--cache-dir",
-                "--range",
-                "--output-format",
-                "--color",
-            }
-        ),
-        switches=frozenset(
-            {
-                "--preview",
-                "--no-preview",
-                "--no-cache",
-                "--force-exclude",
-                "--no-force-exclude",
-                "--isolated",
-                "-q",
-                "--quiet",
-                "-s",
-                "--silent",
-                "-v",
-                "--verbose",
-                "-n",
-            }
-        ),
+_RUFF_SHARED_VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--line-length",
+        "--target-version",
+        "--exclude",
+        "--extend-exclude",
+        "--cache-dir",
+        "--output-format",
+        "--color",
+    }
+)
+_RUFF_SHARED_SWITCHES = frozenset(
+    {
+        "--preview",
+        "--no-preview",
+        "--no-cache",
+        "--force-exclude",
+        "--no-force-exclude",
+        "--isolated",
+        "-q",
+        "--quiet",
+        "-s",
+        "--silent",
+        "-v",
+        "--verbose",
+        "-n",
+    }
+)
+_BIOME_VALUE_FLAGS = frozenset(
+    {
+        "--config-path",
+        "--indent-style",
+        "--indent-width",
+        "--line-width",
+        "--line-ending",
+        "--log-level",
+        "--log-kind",
+        "--max-diagnostics",
+        "--colors",
+    }
+)
+_BIOME_SWITCHES = frozenset({"--write", "--fix", "--verbose", "--no-errors-on-unmatched"})
+_BIOME_SUFFIXES = (
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".json",
+    ".jsonc",
+    ".css",
+)
+_BIOME_WRITE = frozenset({"--write", "--fix"})
+# `--add-noqa` and `--unsafe-fixes` are left out on purpose: one inserts suppressions and the
+# other may change behavior.
+_SCOPED_FIXERS = {
+    ("ruff", "format"): _ScopedFixer(
+        value_flags=_RUFF_SHARED_VALUE_FLAGS | {"--extension", "--range"},
+        switches=_RUFF_SHARED_SWITCHES,
         suffixes=(".py", ".pyi"),
+        required=frozenset(),
+        hint="ruff format",
     ),
-    ("biome", "format"): _ScopedFormatter(
-        value_flags=frozenset(
-            {
-                "--config-path",
-                "--indent-style",
-                "--indent-width",
-                "--line-width",
-                "--line-ending",
-                "--log-level",
-                "--log-kind",
-                "--max-diagnostics",
-                "--colors",
-            }
-        ),
-        switches=frozenset({"--write", "--fix", "--verbose", "--no-errors-on-unmatched"}),
-        suffixes=(
-            ".js",
-            ".jsx",
-            ".mjs",
-            ".cjs",
-            ".ts",
-            ".tsx",
-            ".mts",
-            ".cts",
-            ".json",
-            ".jsonc",
-            ".css",
-        ),
-        required=frozenset({"--write", "--fix"}),
+    ("ruff", "check"): _ScopedFixer(
+        value_flags=_RUFF_SHARED_VALUE_FLAGS
+        | {"--select", "--extend-select", "--ignore", "--extend-ignore", "--extension"},
+        switches=_RUFF_SHARED_SWITCHES
+        | {"--fix", "--fix-only", "--show-fixes", "-e", "--exit-zero"},
+        suffixes=(".py", ".pyi"),
+        required=frozenset({"--fix", "--fix-only"}),
+        hint="ruff check --fix",
+    ),
+    ("biome", "format"): _ScopedFixer(
+        _BIOME_VALUE_FLAGS, _BIOME_SWITCHES, _BIOME_SUFFIXES, _BIOME_WRITE, "biome format --write"
+    ),
+    ("biome", "check"): _ScopedFixer(
+        _BIOME_VALUE_FLAGS, _BIOME_SWITCHES, _BIOME_SUFFIXES, _BIOME_WRITE, "biome check --write"
+    ),
+    ("biome", "lint"): _ScopedFixer(
+        _BIOME_VALUE_FLAGS, _BIOME_SWITCHES, _BIOME_SUFFIXES, _BIOME_WRITE, "biome lint --write"
     ),
 }
+_NAMED_FILE_HINTS = {f"{tool} {sub}": fixer.hint for (tool, sub), fixer in _SCOPED_FIXERS.items()}
 _SUBCOMMAND_VALUE_FLAGS = {"ruff": frozenset({"--config"}), "biome": frozenset({"--config-path"})}
 _UNSAFE_PATH_CHARS = frozenset("*?[$`")
-_FILE_SCOPED_FORMATTERS = frozenset({"ruff format", "biome format"})
 _RUFF_NON_VERIFY_SUBCMDS = frozenset(
     {"rule", "linter", "clean", "version", "help", "server", "analyze", "config"}
 )
@@ -898,13 +919,13 @@ def _first_subcommand(
     return None, n
 
 
-def _named_format_files(argv: Sequence[str]) -> list[str] | None:
-    """The files a formatter run writes, when it can write nothing but them."""
+def _scoped_fix_files(argv: Sequence[str]) -> list[str] | None:
+    """The files a format or lint-fix run writes, when it can write nothing but them."""
     head = _bin_name(argv[0])
     if head not in _SUBCOMMAND_VALUE_FLAGS:
         return None
     sub, sub_idx = _first_subcommand(argv, value_flags=_SUBCOMMAND_VALUE_FLAGS[head])
-    spec = _SCOPED_FORMATTERS.get((head, sub or ""))
+    spec = _SCOPED_FIXERS.get((head, sub or ""))
     if spec is None:
         return None
     tail = argv[sub_idx + 1 :]
@@ -941,9 +962,9 @@ def _match_builtin_block(
     argv: Sequence[str],
     active_languages: frozenset[str],
     *,
-    may_format_named_files: bool = True,
+    may_fix_named_files: bool = True,
 ) -> BlockedCommand | None:
-    if may_format_named_files and _named_format_files(argv) is not None:
+    if may_fix_named_files and _scoped_fix_files(argv) is not None:
         return None
     head = _bin_name(argv[0])
     rest = argv[1:]
@@ -1062,7 +1083,7 @@ def find_blocked_command(
         hit = _match_builtin_block(
             argv,
             active_languages,
-            may_format_named_files=not any(_bin_name(tok) == "xargs" for tok in segment),
+            may_fix_named_files=not any(_bin_name(tok) == "xargs" for tok in segment),
         )
         if hit is not None:
             return hit
@@ -1070,23 +1091,23 @@ def find_blocked_command(
 
 
 def format_block_reason(blocked: BlockedCommand) -> str:
+    hint = _NAMED_FILE_HINTS.get(blocked.label)
+    named_files = (
+        f" Fixing named files is allowed: run `{hint}` with the paths of the files you changed."
+        if hint
+        else ""
+    )
     if blocked.is_formatter:
         return (
             f"Invaris guard: blocked raw formatter `{blocked.label}` to prevent un-scoped "
             "formatting churn outside your diff. Run `invaris verify --phase iterate --json` "
             "for diff-scoped formatting and lint checks, or `invaris verify --phase final --json` "
-            "for full Gate 0-2 verification."
-            + (
-                f" Formatting named files is allowed: run `{blocked.label}` with the paths "
-                "of the files you changed."
-                if blocked.label in _FILE_SCOPED_FORMATTERS
-                else ""
-            )
+            "for full Gate 0-2 verification." + named_files
         )
     return (
         f"Invaris guard: blocked raw verification command `{blocked.label}`. "
         "Run `invaris verify --phase iterate --json` for fast Gate 0-1 feedback while editing, "
-        "or `invaris verify --phase final --json` for full Gate 0-2 verification."
+        "or `invaris verify --phase final --json` for full Gate 0-2 verification." + named_files
     )
 
 
@@ -1315,7 +1336,7 @@ def _segment_mutator_hit(
                 return hit
         return None
 
-    if (formatted := _named_format_files(argv)) is not None:
+    if (formatted := _scoped_fix_files(argv)) is not None:
         return _first(formatted)
     head, args = _bin_name(argv[0]), argv[1:]
     if head == "mv":
