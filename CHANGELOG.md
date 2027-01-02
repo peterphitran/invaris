@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **Base-commit checks can read files inside git submodules.**
+  - To tell which findings and test failures were already there, Invaris checks out the base commit in a separate worktree. `git worktree add` leaves submodules empty, so a tool that reads them failed there. In a SWE-bench Pro run on internetarchive/openlibrary, whose `infogami` folder links into a submodule, mypy stopped with "can't read file", the comparison was skipped, and 59 existing mypy errors were blamed on the agent.
+  - Each empty submodule folder in that worktree now links to the project's own copy, when that copy is at the commit the base commit records. A submodule checkout is checked by its own HEAD. Files copied in without `.git`, as in SWE-bench images, count when the project still records the base commit's pointer. Any other submodule is left empty, as before.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
