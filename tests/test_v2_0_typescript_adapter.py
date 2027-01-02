@@ -1914,6 +1914,16 @@ def test_execute_generic_gate1_namespaces_and_reports_no_tests(tmp_path: Path) -
     assert run.outcomes[0].findings[0].rule == "no_tests"
 
 
+def test_execute_generic_gate1_reports_the_test_runner_version(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path)
+    rig.configure_runner()
+    rig.write_patch()
+    run = execute_generic_gate1(TYPESCRIPT_ADAPTER, gate1_snapshot(rig), contract_with(), "run_g1")
+    gate1 = outcome_by_id(run.outcomes, "typescript:gate1")
+    assert gate1.status == CHECK_PASS, gate1.findings
+    assert gate1.tool_version == "mock-runner 1.0.0"
+
+
 def test_polyglot_python_and_typescript_run_cleanly_in_one_verify_patch(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, languages='["python", "typescript"]', with_python=True)
     rig.write_patch()
