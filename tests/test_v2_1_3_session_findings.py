@@ -7,7 +7,7 @@ import pytest
 
 from _helpers import git
 from invaris.cli import main as cli_main
-from invaris.contract import load_contract
+from invaris.contract import load_contract, parse_contract
 from invaris.languages.gate0_generic import scan_integrity
 from invaris.languages.ts_diagnostics import parse_lint_output
 from invaris.languages.typescript_adapter import TYPESCRIPT_ADAPTER
@@ -77,6 +77,59 @@ def test_uncovered_file_in_the_low_tier_passes(tmp_path: Path) -> None:
 
     verdict = run_funnel(rig, 1)
 
+    assert verdict["verdict"] == PASS, verdict
+
+
+def test_file_named_in_the_low_tier_passes_when_a_medium_pattern_also_covers_it(
+    tmp_path: Path,
+) -> None:
+    rig = make_rig(tmp_path)
+    _edit_contract(rig, 'high = ["web/**"]', "high = []")
+    _edit_contract(rig, 'medium = ["src/**"]', 'medium = ["web/**"]')
+    _edit_contract(rig, 'low = ["scripts/**"', f'low = ["{ENTRY_PATH}", "scripts/**"')
+    _commit(rig.repo, ".invaris/contract.toml")
+    rig.write_patch()
+    (rig.repo / ENTRY_PATH).write_text(ENTRY_SOURCE, encoding="utf-8")
+
+    verdict = run_funnel(rig, 1)
+
+    assert verdict["verdict"] == PASS, verdict
+
+
+@pytest.mark.parametrize(
+    ("path", "tier"),
+    [
+        ("src/index.ts", "low"),
+        ("src/auth/login.ts", "high"),
+        ("src/auth/token.ts", "high"),
+        ("src/app.ts", "medium"),
+        ("scripts/seed.ts", "low"),
+    ],
+)
+def test_risk_tier_prefers_high_then_a_named_file_then_a_pattern(path: str, tier: str) -> None:
+    contract = parse_contract(
+        '[project]\nname = "demo"\nlanguages = ["typescript"]\n'
+        '[risk_tiers]\nhigh = ["src/auth/**"]\n'
+        'medium = ["src/**", "src/auth/login.ts"]\nlow = ["./src/index.ts", "scripts/**"]\n'
+    )
+
+    assert contract.risk_tier_for(path) == tier
+
+
+def test_init_entrypoint_change_passes_gate1_without_tests(tmp_path: Path) -> None:
+    rig = make_rig(
+        tmp_path,
+        deps='{"scripts": {"start": "bun web/seed.ts"}, "devDependencies": {"vitest": "^1.6.0"}}',
+    )
+    _edit_contract(rig, 'high = ["web/**"]', "high = []")
+    _edit_contract(rig, 'medium = ["src/**"]', 'medium = ["web/**"]')
+    _commit(rig.repo, ".invaris/contract.toml")
+    rig.write_patch()
+    (rig.repo / "web" / "seed.ts").write_text("export const seed = 2;\n", encoding="utf-8")
+
+    verdict = run_funnel(rig, 1)
+
+    assert "web/seed.ts" in load_contract(rig.repo).risk_tiers.low
     assert verdict["verdict"] == PASS, verdict
 
 

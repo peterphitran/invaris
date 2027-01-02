@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import configparser
-import json
 import os
 import re
 import shutil
@@ -21,6 +20,7 @@ from invaris.languages.ids import (
     LanguageId,
     detect_repo_languages,
 )
+from invaris.languages.ts_package import read_package_json, start_script_entrypoint
 from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
 from invaris.paths import strip_dot_slash
 
@@ -196,13 +196,19 @@ class Contract:
     source_path: Path | None = None
 
     def risk_tier_for(self, rel_path: str) -> str:
-        if matches_any_glob(rel_path, self.risk_tiers.high):
-            return "high"
-        if matches_any_glob(rel_path, self.risk_tiers.medium):
-            return "medium"
-        if matches_any_glob(rel_path, self.risk_tiers.low):
-            return "low"
-        return "low"
+        norm = strip_dot_slash(rel_path)
+        high, medium, low = self.risk_tiers.high, self.risk_tiers.medium, self.risk_tiers.low
+
+        def named(patterns: Sequence[str]) -> bool:
+            return any(strip_dot_slash(pattern) == norm for pattern in patterns)
+
+        ranking = (
+            ("high", named(high) or matches_any_glob(norm, high)),
+            ("medium", named(medium)),
+            ("low", named(low)),
+            ("medium", matches_any_glob(norm, medium)),
+        )
+        return next((tier for tier, hit in ranking if hit), "low")
 
     def to_toml(self) -> str:
         def _q(s: str) -> str:
@@ -731,14 +737,10 @@ def _detect_project_meta(
                     pyver = m.group(1)
                     break
         return name, pyver
-    pkg_json = repo_root / "package.json"
-    if "typescript" in languages and pkg_json.is_file():
-        try:
-            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pkg = {}
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"].strip():
-            return pkg["name"].strip(), pyver
+    if "typescript" in languages:
+        pkg_name = read_package_json(repo_root).get("name")
+        if isinstance(pkg_name, str) and pkg_name.strip():
+            return pkg_name.strip(), pyver
     cargo_toml = repo_root / "Cargo.toml"
     if "rust" in languages and cargo_toml.is_file():
         try:
@@ -937,6 +939,7 @@ def init_repo(
     if "rust" in languages:
         test_globs_list.append("tests/**/*.rs")
     test_globs = tuple(dict.fromkeys(test_globs_list)) or ("tests/**/*.py",)
+    entrypoint = start_script_entrypoint(root) if "typescript" in languages else None
 
     contract = Contract(
         project=ProjectConfig(
@@ -951,7 +954,11 @@ def init_repo(
             forbid_inline_suppressions=_detect_inline_suppressions(languages),
         ),
         tools=tools,
-        risk_tiers=RiskTiersConfig(high=(), medium=medium_globs, low=("scripts/**", "docs/**")),
+        risk_tiers=RiskTiersConfig(
+            high=(),
+            medium=medium_globs,
+            low=("scripts/**", "docs/**", *([entrypoint] if entrypoint else [])),
+        ),
         gate2=Gate2Config(mutate_medium=True),
         source_path=contract_path,
     )
