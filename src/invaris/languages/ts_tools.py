@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ ESLINT_CONFIGS: Final = (
 TSCONFIG: Final = "tsconfig.json"
 TS_SOURCE_SUFFIXES: Final = (".ts", ".tsx", ".mts", ".cts")
 NODE_MODULES: Final = "node_modules"
+JS_REGEX_SPECIAL: Final = re.compile(r"[\\^$.*+?()[\]{}|]")
+RUN_ENV: Final = {"CI": "true"}
 
 
 @dataclass(frozen=True)
@@ -75,9 +78,7 @@ def configured_command(contract: Contract, key: str) -> tuple[str, ...] | None:
 
 
 def run_environment(env: Mapping[str, str] | None) -> dict[str, str]:
-    merged = dict(os.environ if env is None else env)
-    merged.setdefault("CI", "true")
-    return merged
+    return {**RUN_ENV, **(os.environ if env is None else env)}
 
 
 def resolve_node_tool(
@@ -256,6 +257,16 @@ def typecheck_command(contract: Contract) -> tuple[tuple[str, ...], bool]:
     return (configured, True) if configured is not None else (DEFAULT_TYPECHECK, False)
 
 
+def _run_once_command(command: Sequence[str], kind: RunnerKind) -> list[str]:
+    argv = list(command)
+    if kind == "vitest" and "run" not in argv:
+        position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
+        argv.insert(position + 1, "run")
+    elif kind == "bun" and "test" not in argv[1:]:
+        argv.append("test")
+    return argv
+
+
 PRINTED_TOTALS_FALLBACK_KINDS: Final[frozenset[RunnerKind]] = frozenset({"jest", "bun"})
 
 
@@ -270,11 +281,8 @@ def build_test_argv(
     then appear even when the JSON reporter wrote nothing, so it is not in
     `PRINTED_TOTALS_FALLBACK_KINDS`.
     """
-    argv = list(command)
+    argv = _run_once_command(command, kind)
     if kind == "vitest":
-        if "run" not in argv:
-            position = next(i for i, tok in enumerate(argv) if tool_name(tok) == "vitest")
-            argv.insert(position + 1, "run")
         argv += ["--reporter=default", "--reporter=json", f"--outputFile={results_file}"]
         if coverage_dir is not None:
             argv += [
@@ -285,8 +293,6 @@ def build_test_argv(
         argv += list(targets)
         return argv
     if kind == "bun":
-        if "test" not in argv[1:]:
-            argv.append("test")
         argv += ["--reporter=junit", f"--reporter-outfile={results_file}"]
         if coverage_dir is not None:
             argv += ["--coverage", "--coverage-reporter=lcov", f"--coverage-dir={coverage_dir}"]
@@ -297,6 +303,22 @@ def build_test_argv(
         argv += ["--coverage", "--coverageReporters=json", f"--coverageDirectory={coverage_dir}"]
     argv += ["--runTestsByPath", *targets]
     return argv
+
+
+def build_repro_command(
+    command: Sequence[str], kind: RunnerKind, target: str, test_name: str
+) -> str:
+    """All three runners match `-t` as a regular expression against the describe blocks and the
+    test name joined with spaces.
+    """
+    pattern = "^" + JS_REGEX_SPECIAL.sub(lambda m: "\\" + m.group(0), test_name) + "$"
+    argv = [f"{name}={value}" for name, value in RUN_ENV.items()]
+    argv += _run_once_command(command, kind)
+    if kind == "jest":
+        argv += ["--runTestsByPath", target]
+    else:
+        argv.append(target)
+    return shlex.join([*argv, "-t", pattern])
 
 
 def link_node_modules(source_root: Path, target_root: Path) -> list[Path]:

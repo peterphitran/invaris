@@ -711,6 +711,7 @@ depends_on = [
 path = "invaris.funnel"
 depends_on = [
     "invaris.adapters.pytest_cov",
+    "invaris.artifacts",
     "invaris.base_probe",
     "invaris.contract",
     "invaris.contract_location",

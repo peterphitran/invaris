@@ -225,6 +225,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_repro(args: argparse.Namespace) -> int:
+    import re
     import shlex
     import subprocess
     import time
@@ -250,6 +251,7 @@ def _cmd_repro(args: argparse.Namespace) -> int:
         return 1
 
     minimal_cmd = ""
+    log_artifact = ""
     nodeids: list[str] = []
     unified_diff = ""
     probe_base_sha = ""
@@ -262,9 +264,11 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             from invaris.artifacts import (
                 GATE1_FINDINGS_ARTIFACT,
                 GATE2_MUTANTS_ARTIFACT,
+                LANGUAGE_FINDINGS_SUFFIX,
                 ArtifactError,
                 read_gate1_findings,
                 read_gate2_mutants,
+                read_language_findings,
             )
 
             try:
@@ -283,6 +287,12 @@ def _cmd_repro(args: argparse.Namespace) -> int:
                             unified_diff = m_rec.unified_diff
                             if nodeids:
                                 minimal_cmd = f"pytest -q {shlex.quote(nodeids[0])}"
+                            break
+                elif dpath.name.endswith(LANGUAGE_FINDINGS_SUFFIX):
+                    for lang_rec in read_language_findings(dpath):
+                        if lang_rec.root_cause_hash == row["root_cause_hash"]:
+                            minimal_cmd = lang_rec.minimal_command
+                            log_artifact = lang_rec.log_artifact
                             break
                 else:
                     details = json.loads(dpath.read_text(encoding="utf-8"))
@@ -306,6 +316,8 @@ def _cmd_repro(args: argparse.Namespace) -> int:
     if not minimal_cmd and row["kind"] == "format" and row["file_path"]:
         minimal_cmd = f"ruff format --check {shlex.quote(row['file_path'])}"
     row["minimal_command"] = minimal_cmd
+    if log_artifact:
+        row["log_artifact"] = log_artifact
     if nodeids:
         row["nodeids_total"] = len(nodeids)
         row["nodeids"] = nodeids[:10]
@@ -356,6 +368,10 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             print("error: no executable minimal command recorded for this finding", file=sys.stderr)
             return 1
         argv = shlex.split(minimal_cmd)
+        assignments: dict[str, str] = {}
+        while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0], re.DOTALL):
+            name, _, value = argv.pop(0).partition("=")
+            assignments[name] = value
         if argv and Path(argv[0]).name.startswith("pytest"):
             argv = [py_exe, "-m", "pytest", *argv[1:]]
         elif argv:
@@ -364,7 +380,7 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             argv = resolve_command(argv, repo_root=root)
         from invaris.pytest_targets import build_pytest_env
 
-        env = build_pytest_env(root, include_plugin=False)
+        env = {**build_pytest_env(root, include_plugin=False), **assignments}
         proc = subprocess.run(argv, cwd=root, env=env, capture_output=True, text=True, check=False)
         if proc.stdout:
             sys.stdout.write(proc.stdout)
@@ -397,6 +413,11 @@ def _cmd_repro(args: argparse.Namespace) -> int:
             )
         if minimal_cmd:
             lines.append(f"  command:  {minimal_cmd}")
+        if log_artifact:
+            lines.append(
+                f"  log:      invaris query raw_log_slice --run-id {args.run_id} "
+                f"--artifact {log_artifact}"
+            )
         if nodeids:
             lines.append(f"  affected: {len(nodeids)} test(s), e.g. {', '.join(nodeids[:3])}")
         if unified_diff:

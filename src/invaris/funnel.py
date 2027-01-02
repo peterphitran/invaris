@@ -9,6 +9,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from invaris.adapters.pytest_cov import Gate1Result, run_gate1
+from invaris.artifacts import (
+    LANGUAGE_FINDINGS_SUFFIX,
+    LanguageFindingRecord,
+    serialize_language_findings,
+)
 from invaris.base_probe import run_gate1_base_probe
 from invaris.contract import CONTRACT_REL_PATH, Contract, ContractError, load_contract
 from invaris.contract_location import find_contract_location, ignore_borrowed_contract_evidence
@@ -91,18 +96,48 @@ class LanguageRun:
     stopped_at_gate: int = 0
 
 
-def _persist_language_logs(
+@dataclass(frozen=True)
+class SuppressedRawOutput:
+    raw_bytes_suppressed: int
+    raw_tokens_est: int
+
+
+def _check_artifact(log_path: str, findings_path: str) -> str:
+    """The findings file names the log, so a check that wrote one points at it."""
+    return findings_path or log_path
+
+
+def _persist_language_evidence(
     db: EvidenceDB, run_id: str, outcomes: Sequence[CheckOutcome]
-) -> tuple[int, int]:
+) -> SuppressedRawOutput:
     raw_bytes = raw_tokens = 0
     for outcome in outcomes:
-        if not outcome.raw_output:
-            continue
-        name = f"{outcome.check_id.replace(':', '.')}.log"
-        outcome.artifact_path, written = db.write_artifact(run_id, name, outcome.raw_output)
-        raw_bytes += written
-        raw_tokens += outcome.raw_tokens_est
-    return raw_bytes, raw_tokens
+        stem = outcome.check_id.replace(":", ".")
+        log_name = log_path = findings_path = ""
+        if outcome.raw_output:
+            log_name = f"{stem}.log"
+            log_path, written = db.write_artifact(run_id, log_name, outcome.raw_output)
+            raw_bytes += written
+            raw_tokens += outcome.raw_tokens_est
+        if outcome.findings:
+            records = [
+                LanguageFindingRecord(
+                    root_cause_hash=finding.root_cause_hash,
+                    kind=finding.kind,
+                    location=finding.location,
+                    sample_tests=tuple(finding.sample_tests),
+                    minimal_command=finding.minimal_cmd,
+                    log_artifact=log_name,
+                )
+                for finding in outcome.findings
+            ]
+            findings_path, _written = db.write_artifact(
+                run_id, f"{stem}{LANGUAGE_FINDINGS_SUFFIX}", serialize_language_findings(records)
+            )
+        artifact_path = _check_artifact(log_path, findings_path)
+        if artifact_path:
+            outcome.artifact_path = artifact_path
+    return SuppressedRawOutput(raw_bytes_suppressed=raw_bytes, raw_tokens_est=raw_tokens)
 
 
 def _gate_verdict(outcomes: Sequence[CheckOutcome]) -> str:
@@ -650,9 +685,9 @@ def verify_patch(
                     [*pre_existing_objs, *(pf for pf, _art in g0.pre_existing)],
                     wt_dir,
                 )
-            lang_bytes, lang_tokens = _persist_language_logs(db, run_id, lang_run.outcomes)
-            raw_bytes_suppressed += lang_bytes
-            raw_tokens_suppressed += lang_tokens
+            lang_output = _persist_language_evidence(db, run_id, lang_run.outcomes)
+            raw_bytes_suppressed += lang_output.raw_bytes_suppressed
+            raw_tokens_suppressed += lang_output.raw_tokens_est
 
             elapsed_ms = int((time.monotonic() - t_start) * 1000)
             return assemble_and_persist_verdict(
