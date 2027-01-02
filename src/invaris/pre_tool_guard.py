@@ -33,7 +33,7 @@ from invaris.contract import (
     matches_any_glob,
 )
 from invaris.contract_location import ContractLocation, find_contract_location
-from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
+from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES, detect_repo_languages
 from invaris.paths import literal_glob_prefix, strip_dot_slash, to_repo_rel_posix
 
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
@@ -187,20 +187,6 @@ _RUFF_NON_VERIFY_SUBCMDS = frozenset(
 )
 _RUST_BLOCKED_SUBCMDS = frozenset({"test", "check", "clippy", "llvm-cov", "nextest"})
 _HELP_VERSION_FLAGS = frozenset({"--help", "-h", "--version", "-V"})
-_AUTO_MARKERS: dict[str, tuple[str, ...]] = {
-    "python": ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pytest.ini"),
-    "typescript": (
-        "package.json",
-        "tsconfig.json",
-        "vitest.config.ts",
-        "vitest.config.js",
-        "jest.config.js",
-        "jest.config.ts",
-        "biome.json",
-        "biome.jsonc",
-    ),
-    "rust": ("Cargo.toml",),
-}
 _HEREDOC_RUNNERS = (
     _SHELL_BINARIES | _PYTHON_BINARIES | {"node", "deno", "bun", "ruby", "perl", "php"}
 ) | {"eval", "xargs", "/dev/stdin"}
@@ -348,11 +334,8 @@ def resolve_guard_languages(repo_root: Path, contract: Contract) -> frozenset[st
     configured = contract.project.languages
     if configured != (AUTO_LANGUAGES,):
         return frozenset(configured)
-    detected = {
-        lang
-        for lang, markers in _AUTO_MARKERS.items()
-        if any((repo_root / name).is_file() for name in markers)
-    }
+    # Same detection `invaris verify` uses, so the guard blocks every language verify checks.
+    detected = detect_repo_languages(repo_root)
     return frozenset(detected) if detected else frozenset(SUPPORTED_LANGUAGES)
 
 
