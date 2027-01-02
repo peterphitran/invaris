@@ -298,7 +298,7 @@ def _preflight_claude_auth(claude_bin: Path, model: str) -> tuple[bool, str]:
         return True, f"auth_mode={auth_mode} ok"
 
 
-def parse_transcript(transcript_path: Path) -> dict[str, Any]:
+def parse_transcript(transcript_path: Path, requests_path: Path | None = None) -> dict[str, Any]:
     raw = (
         transcript_path.read_text(encoding="utf-8", errors="replace").strip()
         if transcript_path.is_file()
@@ -365,7 +365,9 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
                     if tid:
                         denied_ids.add(tid)
 
-    turns_by_cause, usd_by_cause = _split_turns_by_cause(events, billed)
+    turns_by_cause, usd_by_cause, cost_split_source = _split_turns_by_cause(
+        events, billed, _load_requests(requests_path)
+    )
 
     raw_verify_bypasses = 0
     for tid, cmd in bash_calls.items():
@@ -399,6 +401,7 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
         "bash_calls": len(bash_calls),
         "turns_by_cause": turns_by_cause,
         "usd_by_cause": usd_by_cause,
+        "cost_split_source": cost_split_source,
     }
 
 
@@ -491,14 +494,31 @@ def _verdict_cause(tool_result_text: str) -> str | None:
     return payload["verdict"].lower()
 
 
+def _load_requests(path: Path | None) -> dict[str, dict[str, Any]]:
+    if path is None or not path.is_file():
+        return {}
+    requests: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(request, dict) and request.get("request_id"):
+            requests[str(request["request_id"])] = request
+    return requests
+
+
 def _split_turns_by_cause(
-    events: Sequence[dict[str, Any]], billed_usd: float
-) -> tuple[dict[str, int], dict[str, float]]:
+    events: Sequence[dict[str, Any]],
+    billed_usd: float,
+    requests: dict[str, dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, float], str]:
     cause = "working"
     verify_ids: set[str] = set()
     seen: set[str] = set()
     turns: dict[str, int] = {}
     weights: dict[str, float] = {}
+    request_cause: dict[str, str] = {}
     for ev in events:
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
         content = msg.get("content") if isinstance(msg.get("content"), list) else []
@@ -509,6 +529,7 @@ def _split_turns_by_cause(
                 turns[cause] = turns.get(cause, 0) + 1
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
                 weights[cause] = weights.get(cause, 0.0) + _weighted_tokens(usage)
+                request_cause[str(ev.get("request_id") or "")] = cause
         for item in content:
             if not isinstance(item, dict):
                 continue
@@ -519,12 +540,18 @@ def _split_turns_by_cause(
             elif item.get("type") == "tool_result" and item.get("tool_use_id") in verify_ids:
                 if (next_cause := _verdict_cause(_tool_result_text(item))) is not None:
                     cause = next_cause
+    if request_cause and set(request_cause) <= set(requests):
+        exact: dict[str, float] = {}
+        for request_id, request in requests.items():
+            name = request_cause.get(request_id, "overhead")
+            exact[name] = exact.get(name, 0.0) + float(request.get("cost_usd") or 0.0)
+        return turns, {name: round(usd, 4) for name, usd in exact.items()}, "telemetry"
     total = sum(weights.values())
     usd = {
         name: round(billed_usd * weight / total, 4) if total else 0.0
         for name, weight in weights.items()
     }
-    return turns, usd
+    return turns, usd, "estimated"
 
 
 def _tool_result_text(item: dict[str, Any]) -> str:
@@ -707,7 +734,7 @@ def run_arm(
             timed_out = True
     wall_s = round(time.perf_counter() - t0, 2)
 
-    parsed = parse_transcript(run_out / "transcript.json")
+    parsed = parse_transcript(run_out / "transcript.json", run_out / "otel_requests.jsonl")
     if parsed.get("wall_clock_s", 0.0) <= 0.0:
         parsed["wall_clock_s"] = wall_s
     if timed_out:
