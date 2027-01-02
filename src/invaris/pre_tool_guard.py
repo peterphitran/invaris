@@ -81,6 +81,48 @@ _JS_BLOCKED_SCRIPTS = frozenset(
     {"test", "lint", "typecheck", "type-check", "check", "format", "fmt"}
 )
 _JS_FORMAT_SCRIPTS = frozenset({"format", "fmt"})
+_PY_SOURCE_SUFFIXES = (".py", ".pyi")
+_JS_SOURCE_SUFFIXES = (
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".json",
+    ".jsonc",
+    ".css",
+)
+_RUFF_FORMAT_VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--line-length",
+        "--target-version",
+        "--exclude",
+        "--extension",
+        "--stdin-filename",
+        "--cache-dir",
+        "--range",
+    }
+)
+_BIOME_FORMAT_VALUE_FLAGS = frozenset(
+    {
+        "--config-path",
+        "--stdin-file-path",
+        "--indent-style",
+        "--indent-width",
+        "--line-width",
+        "--line-ending",
+        "--max-diagnostics",
+        "--log-level",
+        "--log-kind",
+        "--colors",
+        "--vcs-root",
+    }
+)
+_FILE_SCOPED_FORMATTERS = frozenset({"ruff format", "biome format"})
 _RUFF_NON_VERIFY_SUBCMDS = frozenset(
     {"rule", "linter", "clean", "version", "help", "server", "analyze", "config"}
 )
@@ -815,6 +857,27 @@ def _first_subcommand(
     return None, n
 
 
+def _names_only_source_files(
+    tail: Sequence[str], value_flags: frozenset[str], suffixes: tuple[str, ...]
+) -> bool:
+    """A formatter run limited to named source files cannot churn the rest of the repo."""
+    files: list[str] = []
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--":
+            files.extend(tail[i + 1 :])
+            break
+        if tok.startswith("-"):
+            i += 2 if tok in value_flags else 1
+            continue
+        files.append(tok)
+        i += 1
+    return bool(files) and all(
+        f.endswith(suffixes) and not any(c in f for c in "*?[") for f in files
+    )
+
+
 def _match_builtin_block(
     argv: Sequence[str],
     active_languages: frozenset[str],
@@ -837,6 +900,8 @@ def _match_builtin_block(
                 tail = argv[sub_idx + 1 :]
                 if "--check" in tail or "--diff" in tail:
                     return BlockedCommand("ruff format --check", is_formatter=False)
+                if _names_only_source_files(tail, _RUFF_FORMAT_VALUE_FLAGS, _PY_SOURCE_SUFFIXES):
+                    return None
                 return BlockedCommand("ruff format", is_formatter=True)
             if sub == "check":
                 return BlockedCommand("ruff check")
@@ -857,6 +922,10 @@ def _match_builtin_block(
             if sub == "format":
                 tail = argv[sub_idx + 1 :]
                 is_mutating = "--write" in tail or "--check" not in tail
+                if is_mutating and _names_only_source_files(
+                    tail, _BIOME_FORMAT_VALUE_FLAGS, _JS_SOURCE_SUFFIXES
+                ):
+                    return None
                 return BlockedCommand("biome format", is_formatter=is_mutating)
         if head in _JS_PKG_MANAGERS:
             sub, sub_idx = _first_subcommand(
@@ -946,6 +1015,12 @@ def format_block_reason(blocked: BlockedCommand) -> str:
             "formatting churn outside your diff. Run `invaris verify --phase iterate --json` "
             "for diff-scoped formatting and lint checks, or `invaris verify --phase final --json` "
             "for full Gate 0-2 verification."
+            + (
+                f" Formatting named files is allowed: run `{blocked.label}` with the paths "
+                "of the files you changed."
+                if blocked.label in _FILE_SCOPED_FORMATTERS
+                else ""
+            )
         )
     return (
         f"Invaris guard: blocked raw verification command `{blocked.label}`. "
