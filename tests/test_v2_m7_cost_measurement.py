@@ -140,6 +140,46 @@ def test_telemetry_gives_each_cause_its_exact_request_costs(
     assert parsed["cost_split_source"] == "telemetry"
 
 
+def test_telemetry_that_does_not_add_up_to_the_bill_falls_back_to_the_estimate(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    transcript = _write_transcript(tmp_path, _verify_loop_events())
+    requests = _write_requests(
+        tmp_path,
+        [
+            {"request_id": "req_m1", "query_source": "sdk", "cost_usd": 0.5},
+            {"request_id": "req_m2", "query_source": "sdk", "cost_usd": 0.29},
+            {"request_id": "req_m3", "query_source": "sdk", "cost_usd": 0.2},
+        ],
+    )
+
+    parsed = bench.parse_transcript(transcript, requests)
+
+    assert parsed["usd_by_cause"] == {"working": 0.333333, "fail_gate1": 0.666667}
+    assert parsed["cost_split_source"] == "estimated"
+
+
+def test_a_turn_with_no_request_id_does_not_block_the_telemetry_split(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    synthetic = _assistant("m4", out=0)
+    del synthetic["request_id"]
+    transcript = _write_transcript(tmp_path, [*_verify_loop_events(), synthetic])
+    requests = _write_requests(
+        tmp_path,
+        [
+            {"request_id": "req_m1", "query_source": "sdk", "cost_usd": 0.5},
+            {"request_id": "req_m2", "query_source": "sdk", "cost_usd": 0.3},
+            {"request_id": "req_m3", "query_source": "sdk", "cost_usd": 0.2},
+        ],
+    )
+
+    parsed = bench.parse_transcript(transcript, requests)
+
+    assert parsed["usd_by_cause"] == {"working": 0.5, "fail_gate1": 0.5}
+    assert parsed["cost_split_source"] == "telemetry"
+
+
 def test_telemetry_missing_a_turn_falls_back_to_the_estimate(
     bench: ModuleType, tmp_path: Path
 ) -> None:
@@ -154,7 +194,7 @@ def test_telemetry_missing_a_turn_falls_back_to_the_estimate(
 
     parsed = bench.parse_transcript(transcript, requests)
 
-    assert parsed["usd_by_cause"] == {"working": 0.3333, "fail_gate1": 0.6667}
+    assert parsed["usd_by_cause"] == {"working": 0.333333, "fail_gate1": 0.666667}
     assert parsed["cost_split_source"] == "estimated"
 
 
@@ -163,7 +203,7 @@ def test_no_telemetry_file_falls_back_to_the_estimate(bench: ModuleType, tmp_pat
 
     parsed = bench.parse_transcript(transcript, tmp_path / "missing.jsonl")
 
-    assert parsed["usd_by_cause"] == {"working": 0.3333, "fail_gate1": 0.6667}
+    assert parsed["usd_by_cause"] == {"working": 0.333333, "fail_gate1": 0.666667}
     assert parsed["cost_split_source"] == "estimated"
 
 
@@ -232,6 +272,33 @@ def test_totals_come_from_each_model_the_run_used(bench: ModuleType, tmp_path: P
     assert parsed["cache_write_tokens"] == 48
     assert parsed["cache_write_5m_tokens"] == 8
     assert parsed["cache_write_1h_tokens"] == 40
+    assert bench.cost_by_token_kind(parsed) == {
+        "uncached_input": 0.048309,
+        "cache_write_5m": 0.087527,
+        "cache_write_1h": 0.036364,
+        "cache_read": 0.019763,
+        "output": 0.308037,
+    }
+
+
+def test_a_cache_write_split_that_names_one_lifetime_gives_the_rest_to_the_other(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    result = {
+        "type": "result",
+        "total_cost_usd": 1.0,
+        "usage": {
+            "cache_creation_input_tokens": 100,
+            "cache_creation": {"ephemeral_1h_input_tokens": 60},
+        },
+    }
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps([result]), encoding="utf-8")
+
+    parsed = bench.parse_transcript(path)
+
+    assert parsed["cache_write_5m_tokens"] == 40
+    assert parsed["cache_write_1h_tokens"] == 60
 
 
 def test_cost_is_split_by_the_kind_of_token_it_paid_for(bench: ModuleType) -> None:
