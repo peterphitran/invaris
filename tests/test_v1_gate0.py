@@ -542,6 +542,17 @@ def test_broken_contract_returns_inconclusive(tmp_path: Path) -> None:
     assert payload["findings"][0]["rule"] == "contract_error"
 
 
+def test_error_verdict_reports_the_short_base_sha_like_every_other_verdict(
+    tmp_path: Path,
+) -> None:
+    repo = _make_synthetic_repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # Gate 3 is off in the default contract, so asking for it ends in an error verdict.
+    refused = verify_patch(repo, max_gate=3)
+    assert refused["findings"][0]["rule"] == "gate3_disabled"
+    assert refused["base_sha"] == head[:12]
+
+
 def test_timeout_returns_inconclusive(tmp_path: Path) -> None:
     repo = _make_synthetic_repo(tmp_path)
     slow_tool = tmp_path / "slow_tool.py"

@@ -19,6 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **Error verdicts report the short base commit like every other verdict.** A verdict that ended early, such as Gate 3 requested while disabled, gave the full 40-character `base_sha`; normal verdicts give 12 characters. The stored run still keeps the full commit.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.

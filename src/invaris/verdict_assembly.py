@@ -150,7 +150,7 @@ def build_error_verdict(
     payload: dict[str, object] = {
         "run_id": run_id,
         "candidate_hash": candidate_hash,
-        "base_sha": base_sha,
+        "base_sha": base_sha[:12],
         "verdict": INCONCLUSIVE,
         "stopped_at_gate": 0,
         "gates": {"gate0_static_integrity": f"INCONCLUSIVE ({rule})"},
