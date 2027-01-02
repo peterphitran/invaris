@@ -330,11 +330,11 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
         if not result_obj and events:
             result_obj = events[-1]
 
-    usage = result_obj.get("usage") if isinstance(result_obj.get("usage"), dict) else {}
-    uncached = int(usage.get("input_tokens") or 0)
-    cache_read = int(usage.get("cache_read_input_tokens") or 0)
-    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-    output = int(usage.get("output_tokens") or 0)
+    totals = _run_totals(result_obj)
+    uncached = totals["uncached_input"]
+    cache_read = totals["cache_read"]
+    cache_write = totals["cache_write_5m"] + totals["cache_write_1h"]
+    output = totals["output"]
     billed = float(result_obj.get("total_cost_usd") or 0.0)
     turns = int(result_obj.get("num_turns") or 0)
     duration_ms = float(result_obj.get("duration_ms") or 0.0)
@@ -386,8 +386,14 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
         "uncached_input_tokens": uncached,
         "cache_read_tokens": cache_read,
         "cache_write_tokens": cache_write,
+        "cache_write_5m_tokens": totals["cache_write_5m"],
+        "cache_write_1h_tokens": totals["cache_write_1h"],
         "output_tokens": output,
         "billed_usd": round(billed, 6),
+        "usd_by_model": {
+            name: round(float(m.get("costUSD") or 0.0), 6)
+            for name, m in _model_usage(result_obj).items()
+        },
         "pretooluse_denials_transcript": guard_denials,
         "raw_verify_bypasses": raw_verify_bypasses,
         "bash_calls": len(bash_calls),
@@ -429,6 +435,33 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
         "cache_read": int(usage.get("cache_read_input_tokens") or 0),
         "output": int(usage.get("output_tokens") or 0),
     }
+
+
+def _model_usage(result_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    models = result_obj.get("modelUsage")
+    if not isinstance(models, dict):
+        return {}
+    return {str(name): m for name, m in models.items() if isinstance(m, dict)}
+
+
+def _run_totals(result_obj: dict[str, Any]) -> dict[str, int]:
+    models = _model_usage(result_obj)
+    if not models:
+        usage = result_obj.get("usage") if isinstance(result_obj.get("usage"), dict) else {}
+        return _usage_counts(usage)
+    totals = dict.fromkeys(TOKEN_PRICE_WEIGHTS, 0)
+    for m in models.values():
+        five_min, one_hour = _cache_write_split(
+            int(m.get("cacheCreationInputTokens") or 0),
+            m.get("cacheCreationEphemeral5mInputTokens"),
+            m.get("cacheCreationEphemeral1hInputTokens"),
+        )
+        totals["uncached_input"] += int(m.get("inputTokens") or 0)
+        totals["cache_write_5m"] += five_min
+        totals["cache_write_1h"] += one_hour
+        totals["cache_read"] += int(m.get("cacheReadInputTokens") or 0)
+        totals["output"] += int(m.get("outputTokens") or 0)
+    return totals
 
 
 def _weighted_tokens(usage: dict[str, Any]) -> float:
