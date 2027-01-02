@@ -51,13 +51,11 @@ TOOLS: list[dict[str, Any]] = [
                         "with staged=true."
                     ),
                 },
-                "scope": {"type": "string", "enum": ["patch", "files"], "default": "patch"},
                 "target_paths": {
                     "type": "array",
                     "items": {"type": "string"},
                     "default": [],
                 },
-                "intent": {"type": "string", "default": ""},
                 "phase": {
                     "type": "string",
                     "enum": ["iterate", "final", "spec"],
