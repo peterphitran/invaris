@@ -255,6 +255,11 @@ class Contract:
             f"mutate_medium = {'true' if self.gate2.mutate_medium else 'false'}",
             f"strict_medium_mutation = {'true' if self.gate2.strict_medium_mutation else 'false'}",
             f"max_workers = {self.gate2.max_workers}",
+            *(
+                [f"per_mutant_timeout_s = {_num(self.gate2.per_mutant_timeout_s)}"]
+                if self.gate2.per_mutant_timeout_s is not None
+                else []
+            ),
             "",
             "[integrity]",
             f"protected_paths = {_arr(self.integrity.protected_paths)}",
