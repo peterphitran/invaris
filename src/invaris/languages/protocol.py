@@ -12,7 +12,7 @@ from invaris.languages.ids import LanguageId
 from invaris.snapshot import Snapshot
 from invaris.verdict import CheckOutcome, Finding
 
-MutantStatus = Literal["killed", "survived", "timeout", "error"]
+MutantStatus = Literal["killed", "survived", "timeout", "error", "unevaluated"]
 
 
 @dataclass(frozen=True)
