@@ -8,7 +8,8 @@ from pathlib import Path
 TEST_DIR_NAMES: tuple[str, ...] = ("tests", "testing", "test")
 
 
-def _read_pyproject(repo_root: Path) -> dict:
+def read_pyproject(repo_root: Path) -> dict:
+    """Parsed `pyproject.toml`, or `{}` when it is missing or unreadable."""
     path = repo_root / "pyproject.toml"
     if not path.is_file():
         return {}
@@ -19,7 +20,8 @@ def _read_pyproject(repo_root: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _table(data: object, *keys: str) -> dict:
+def toml_table(data: object, *keys: str) -> dict:
+    """The table at `keys`, or `{}` when any level is missing or not a table."""
     cur = data
     for key in keys:
         if not isinstance(cur, dict):
@@ -66,7 +68,7 @@ def _glob_dirs(repo_root: Path, pattern: str) -> list[str]:
 
 def workspace_member_dirs(repo_root: Path) -> list[str]:
     """Return repo-relative uv workspace member directories that carry their own pyproject."""
-    uv_ws = _table(_read_pyproject(repo_root), "tool", "uv", "workspace")
+    uv_ws = toml_table(read_pyproject(repo_root), "tool", "uv", "workspace")
     excluded: set[str] = set()
     for pattern in _str_items(uv_ws.get("exclude")):
         excluded.update(_glob_dirs(repo_root, pattern))
@@ -82,14 +84,14 @@ def workspace_member_dirs(repo_root: Path) -> list[str]:
 
 def _configured_package_roots(data: dict) -> list[str]:
     roots: list[object] = []
-    poetry_pkgs = _table(data, "tool", "poetry").get("packages")
+    poetry_pkgs = toml_table(data, "tool", "poetry").get("packages")
     if isinstance(poetry_pkgs, list):
         for entry in poetry_pkgs:
             if isinstance(entry, dict):
                 roots.append(entry.get("from"))
-    pdm_dir = _table(data, "tool", "pdm", "build").get("package-dir")
+    pdm_dir = toml_table(data, "tool", "pdm", "build").get("package-dir")
     roots.append(pdm_dir)
-    find_cfg = _table(data, "tool", "setuptools", "packages", "find")
+    find_cfg = toml_table(data, "tool", "setuptools", "packages", "find")
     roots.extend(_str_items(find_cfg.get("where")))
     return [r for r in (_clean_rel(x) for x in roots) if r is not None]
 
@@ -100,7 +102,7 @@ def import_path_dirs(repo_root: Path) -> list[str]:
     Order is stable: top-level `src`, configured Poetry/PDM/setuptools package roots, then each
     uv workspace member's `src` (or the member directory itself for flat members).
     """
-    data = _read_pyproject(repo_root)
+    data = read_pyproject(repo_root)
     candidates: list[str] = ["src", *_configured_package_roots(data)]
     for member in workspace_member_dirs(repo_root):
         member_src = f"{member}/src"

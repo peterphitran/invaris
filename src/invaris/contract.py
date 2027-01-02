@@ -28,7 +28,13 @@ from invaris.languages.ids import (
     detect_repo_languages,
 )
 from invaris.languages.ts_package import read_package_json, start_script_entrypoint
-from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
+from invaris.layout import (
+    TEST_DIR_NAMES,
+    import_path_dirs,
+    member_test_dirs,
+    read_pyproject,
+    toml_table,
+)
 from invaris.paths import strip_dot_slash
 
 
@@ -723,16 +729,9 @@ def _detect_project_meta(
     pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
     pyproject = repo_root / "pyproject.toml"
     if "python" in languages and pyproject.is_file():
-        try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            return name, pyver
-        proj = data.get("project", {})
-        poetry = (data.get("tool", {}) or {}).get("poetry", {})
-        if not isinstance(proj, dict):
-            proj = {}
-        if not isinstance(poetry, dict):
-            poetry = {}
+        data = read_pyproject(repo_root)
+        proj = toml_table(data, "project")
+        poetry = toml_table(data, "tool", "poetry")
         for candidate in (proj.get("name"), poetry.get("name")):
             if isinstance(candidate, str) and candidate.strip():
                 name = candidate.strip()
@@ -826,12 +825,8 @@ def _split_testpaths(raw: object) -> list[str]:
 def _configured_testpaths(repo_root: Path) -> list[str]:
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
-        try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            data = {}
-        ini = ((data.get("tool", {}) or {}).get("pytest", {}) or {}).get("ini_options", {})
-        if isinstance(ini, dict) and "testpaths" in ini:
+        ini = toml_table(read_pyproject(repo_root), "tool", "pytest", "ini_options")
+        if "testpaths" in ini:
             return _split_testpaths(ini["testpaths"])
     for filename, section in (
         ("pytest.ini", "pytest"),
