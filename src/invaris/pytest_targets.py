@@ -13,10 +13,10 @@ Design rules:
    importing untouched test files) and write the exact selected selectors (one
    per line) to a temporary file passed via `INVARIS_NODEIDS_FILE` for
    `invaris_gate1_plugin.py` to filter in `pytest_collection_modifyitems`.
-3. Hard argv guardrail: if unique parent files exceed `max_argv_targets` (50),
+3. Hard argv guardrail: if unique parent files exceed `max_argv_targets` (30),
    pass no positional file args on `argv` and filter exclusively via
    `INVARIS_NODEIDS_FILE`. `assert_safe_pytest_argv` enforces that no pytest
-   subprocess invocation places parametrized nodeids or >50 positional targets
+   subprocess invocation places parametrized nodeids or >30 positional targets
    on `argv`.
 """
 
@@ -373,7 +373,7 @@ def assert_safe_pytest_argv(
     *,
     max_targets: int = MAX_ARGV_TARGETS,
 ) -> None:
-    """Guardrail verifying pytest argv never carries parametrized nodeids or >50 targets."""
+    """Check that pytest argv has no parametrized nodeids and at most `max_targets` targets."""
     targets = extract_pytest_positional_targets(cmd)
     if len(targets) > max_targets:
         raise ValueError(
