@@ -626,3 +626,22 @@ def test_flaky_once_only_test_is_inconclusive_never_pass(
         assert rc != 0 and second["verdict"] != PASS
     finally:
         marker.unlink(missing_ok=True)
+
+
+def test_init_protects_test_folders_nested_inside_packages(tmp_path: Path) -> None:
+    # Like internetarchive/openlibrary: a top-level tests/ plus tests/ next to each module.
+    repo = _init_git_repo(tmp_path, "nested_tests")
+    _write(repo, "pyproject.toml", '[project]\nname = "app"\n')
+    _write(repo, "tests/test_smoke.py", "def test_smoke() -> None:\n    pass\n")
+    _write(repo, "app/__init__.py", "")
+    _write(repo, "app/catalog/marc/parse.py", "X = 1\n")
+    _write(
+        repo,
+        "app/catalog/marc/tests/test_parse.py",
+        "def test_parse() -> None:\n    pass\n",
+    )
+    init_repo(repo, scaffold_tach=False)
+    globs = load_contract(repo).integrity.protected_test_globs
+    assert contract_mod.matches_any_glob("tests/test_smoke.py", globs)
+    assert contract_mod.matches_any_glob("app/catalog/marc/tests/test_parse.py", globs)
+    assert not contract_mod.matches_any_glob("app/catalog/marc/parse.py", globs)
