@@ -84,6 +84,14 @@ if [ "$ARM" = "invaris" ]; then
     git status --short > "$OUT_DIR/pre_status.txt" 2>&1
 fi
 
+/opt/invaris-runtime/venv/bin/python /run_in/otel_receiver.py "$OUT_DIR/otel_requests.jsonl" \
+    2> "$OUT_DIR/otel_receiver.stderr.log" &
+OTEL_RECEIVER_PID=$!
+export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_LOGS_EXPORT_INTERVAL=500
+sleep 1
+
 PROMPT_TEXT=$(cat "$PROMPT_FILE")
 claude -p "$PROMPT_TEXT" \
     --model "$MODEL" \
@@ -99,6 +107,8 @@ claude -p "$PROMPT_TEXT" \
     < /dev/null > "$OUT_DIR/transcript.json" 2> "$OUT_DIR/claude.stderr.log"
 CLAUDE_RC=$?
 echo "$CLAUDE_RC" > "$OUT_DIR/claude_rc.txt"
+sleep 2
+kill "$OTEL_RECEIVER_PID" 2>/dev/null || true
 
 if [ "$ARM" = "invaris" ]; then
     invaris status --require-final --json \
@@ -702,6 +712,7 @@ def run_arm(
     runner_sh = run_in / "run_arm.sh"
     runner_sh.write_text(_CONTAINER_RUN_SCRIPT, encoding="utf-8")
     runner_sh.chmod(0o755)
+    shutil.copy(Path(__file__).with_name("otel_receiver.py"), run_in / "otel_receiver.py")
 
     t0 = time.perf_counter()
     timed_out = False
