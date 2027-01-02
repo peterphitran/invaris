@@ -92,7 +92,7 @@ def _make_multi_file_high_risk_repo(tmp_path: Path, name: str = "par_repo") -> P
     ctext = ctext.replace("high = []", 'high = ["src/par/**"]')
     ctext = ctext.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "src"]',
     )
     cpath.write_text(ctext, encoding="utf-8")
     _git(repo, "add", ".invaris")
@@ -349,7 +349,7 @@ def test_scoped_ruff_format_ignores_untouched_messy_files_and_scopes_reproducer(
     cpath.write_text(
         cpath.read_text(encoding="utf-8").replace(
             'typecheck = ["pyright", "--outputjson"]',
-            'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+            'typecheck = ["mypy", "--no-error-summary", "src"]',
         ),
         encoding="utf-8",
     )
