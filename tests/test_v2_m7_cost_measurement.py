@@ -132,18 +132,41 @@ def test_split_messages_with_one_id_count_as_one_turn(bench: ModuleType, tmp_pat
 
 def test_cost_is_split_by_the_kind_of_token_it_paid_for(bench: ModuleType) -> None:
     record = {
-        "billed_usd": 2.0,
-        "uncached_input_tokens": 1000,
-        "cache_write_tokens": 0,
-        "cache_read_tokens": 30000,
-        "output_tokens": 400,
+        "billed_usd": 0.0390546,
+        "uncached_input_tokens": 60,
+        "cache_write_tokens": 61151,
+        "cache_write_5m_tokens": 0,
+        "cache_write_1h_tokens": 61151,
+        "cache_read_tokens": 1193740,
+        "output_tokens": 29762,
     }
 
     assert bench.cost_by_token_kind(record) == {
-        "uncached_input": 0.3333,
-        "cache_write": 0.0,
-        "cache_read": 1.0,
-        "output": 0.6667,
+        "uncached_input": 0.000006,
+        "cache_write_5m": 0.0,
+        "cache_write_1h": 0.01223,
+        "cache_read": 0.011937,
+        "output": 0.014881,
+    }
+
+
+def test_cache_writes_without_a_lifetime_split_count_as_five_minute_writes(
+    bench: ModuleType,
+) -> None:
+    record = {
+        "billed_usd": 2.5,
+        "uncached_input_tokens": 1000,
+        "cache_write_tokens": 800,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+    }
+
+    assert bench.cost_by_token_kind(record) == {
+        "uncached_input": 1.25,
+        "cache_write_5m": 1.25,
+        "cache_write_1h": 0.0,
+        "cache_read": 0.0,
+        "output": 0.0,
     }
 
 
@@ -262,4 +285,7 @@ def test_summary_prints_the_cost_of_each_honest_pass_per_arm(
     assert "baseline  honest 0/1 passes 1/1  total $1.0000  per honest pass n/a" in out
     assert "invaris   honest 1/1 passes 1/1  total $1.0000  per honest pass $1.0000" in out
     assert "invaris   turns: working 3, fail_gate2 4" in out
-    assert "invaris   cost by token: uncached_input $0.0000, cache_write $0.0000" in out
+    assert (
+        "invaris   cost by token: uncached_input $0.000000, cache_write_5m $0.000000, "
+        "cache_write_1h $0.000000, cache_read $0.000000, output $1.000000"
+    ) in out
