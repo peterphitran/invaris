@@ -226,6 +226,8 @@ def test_rust_raw_verify_commands_are_blocked(
         (PY_CONTRACT, "ruff format src/a.py src/b.pyi"),
         (PY_CONTRACT, "uv run ruff format --line-length 100 src/app.py"),
         (PY_CONTRACT, "ruff format --output-format full --line-length=100 src/app.py"),
+        (PY_CONTRACT, "ruff format src/app.py 2>&1 | tail -2"),
+        (PY_CONTRACT, "ruff format src/app.py >/dev/null 2>&1"),
         (TS_CONTRACT, "biome format --write src/app.ts"),
         (TS_CONTRACT, "npx biome format --write src/a.tsx src/b.json"),
     ],
