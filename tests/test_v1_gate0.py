@@ -542,6 +542,15 @@ def test_broken_contract_returns_inconclusive(tmp_path: Path) -> None:
     assert payload["findings"][0]["rule"] == "contract_error"
 
 
+def test_default_gate0_budget_fits_a_cold_mypy_run_on_a_large_repo(tmp_path: Path) -> None:
+    # A cold mypy run on internetarchive/openlibrary takes about 12s, and Gate 0 may run it again
+    # on HEAD. A budget that kills it keeps mypy's cache cold, so every later run times out too.
+    repo = _make_synthetic_repo(tmp_path)
+    assert load_contract(repo).budgets.gate0_timeout_s == 60
+    parsed = parse_contract('[project]\nname="x"\n[tools]\nlint = ["ruff"]\n')
+    assert parsed.budgets.gate0_timeout_s == 60
+
+
 def test_timeout_returns_inconclusive(tmp_path: Path) -> None:
     repo = _make_synthetic_repo(tmp_path)
     slow_tool = tmp_path / "slow_tool.py"
@@ -550,7 +559,7 @@ def test_timeout_returns_inconclusive(tmp_path: Path) -> None:
     cpath = repo / ".invaris" / "contract.toml"
     c = load_contract(repo)
     text = cpath.read_text(encoding="utf-8")
-    text = text.replace("gate0_timeout_s = 15", "gate0_timeout_s = 0.2")
+    text = text.replace("gate0_timeout_s = 60", "gate0_timeout_s = 0.2")
     old_tc = "[" + ", ".join(f'"{x}"' for x in c.tools.typecheck or ()) + "]"
     text = text.replace(old_tc, f'["{sys.executable}", "{slow_tool}"]')
     cpath.write_text(text, encoding="utf-8")
