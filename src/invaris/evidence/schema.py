@@ -15,6 +15,16 @@ from invaris.verdict import CheckStatus
 DB_REL_PATH = Path(".invaris") / "evidence.db"
 RUNS_REL_DIR = Path(".invaris") / "runs"
 SCHEMA_VERSION = 5
+
+# Every cache table `_SCHEMA` creates. Stats count their rows; gc prunes them.
+CACHE_TABLES = (
+    "check_cache",
+    "base_probe_cache",
+    "head_static_cache",
+    "tool_version_cache",
+    "head_nodeids_cache",
+    "mutant_cache",
+)
 SQLITE_TIMEOUT_S = 10.0
 SQLITE_BUSY_TIMEOUT_MS = 10_000
 SQLITE_IN_CHUNK = 500

@@ -7,7 +7,13 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from invaris.evidence.schema import SQLITE_IN_CHUNK, existing_tables, has_column, utc_now
+from invaris.evidence.schema import (
+    CACHE_TABLES,
+    SQLITE_IN_CHUNK,
+    existing_tables,
+    has_column,
+    utc_now,
+)
 from invaris.verdict import PASS, Finding
 
 FINAL_GATE = 2
@@ -428,17 +434,7 @@ class EvidenceRunsMixin:
         else:
             by_gate = {}
             by_kind = {}
-        cache_terms = [
-            f"(SELECT COUNT(*) FROM {tbl})"
-            for tbl in (
-                "check_cache",
-                "base_probe_cache",
-                "mutant_cache",
-                "head_nodeids_cache",
-                "tool_version_cache",
-            )
-            if tbl in tables
-        ]
+        cache_terms = [f"(SELECT COUNT(*) FROM {tbl})" for tbl in CACHE_TABLES if tbl in tables]
         cache_entries = (
             int(self._conn.execute(f"SELECT {' + '.join(cache_terms)}").fetchone()[0])
             if cache_terms
