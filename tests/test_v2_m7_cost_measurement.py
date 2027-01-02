@@ -488,7 +488,7 @@ def test_claude_runs_as_root_in_the_container_with_the_sandbox_flag(bench: Modul
 
 def test_the_invaris_arm_installs_coverage_before_invaris_starts(bench: ModuleType) -> None:
     script = bench._CONTAINER_RUN_SCRIPT
-    install = script.index("pip install -q coverage")
+    install = script.index("pip install -q --index-url https://pypi.org/simple coverage")
     assert script.rindex('if [ "$ARM" = "invaris" ]', 0, install) < install
     assert install < script.index("invaris init")
     assert "gate1_tools_ready.txt" in script

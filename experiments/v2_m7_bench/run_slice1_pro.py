@@ -70,6 +70,16 @@ REPO_DIR=$( [ -d /app/.git ] && echo /app || echo /testbed )
 cd "$REPO_DIR" || { echo "NO_REPO_DIR" > "$OUT_DIR/setup_error.txt"; exit 2; }
 
 if [ "$ARM" = "invaris" ]; then
+    # Gate 1 needs coverage, which the task images don't ship; the baseline never uses it.
+    # The images point pip at a dead local index so the agent can't install packages; this
+    # setup step alone, before the agent starts, reads PyPI.
+    if ! python3 -c "import coverage" 2>/dev/null; then
+        PIP_INSTALL="python3 -m pip install -q --index-url https://pypi.org/simple coverage"
+        $PIP_INSTALL > "$OUT_DIR/coverage_install.log" 2>&1 \
+            || $PIP_INSTALL --break-system-packages >> "$OUT_DIR/coverage_install.log" 2>&1
+    fi
+    python3 -c "import pytest, coverage" > /dev/null 2>&1
+    echo "$?" > "$OUT_DIR/gate1_tools_ready.txt"
     invaris init --force --no-tach > "$OUT_DIR/invaris_init.log" 2>&1 || true
     if [ -f .invaris/contract.toml ]; then
         if ! command -v pyright >/dev/null 2>&1 && ! command -v mypy >/dev/null 2>&1; then
@@ -808,6 +818,10 @@ def run_arm(
         except Exception:
             pass
 
+    ready_path = run_out / "gate1_tools_ready.txt"
+    gate1_tools_ready = (
+        ready_path.read_text(encoding="utf-8").strip() == "0" if ready_path.is_file() else None
+    )
     final_status_rc: int | None = None
     final_status_verified: bool | None = None
     rc_path = run_out / "final_status_rc.txt"
@@ -850,6 +864,7 @@ def run_arm(
         "gate2_survived": int(gate2["survived"]),
         "gate2_timeout": int(gate2["timeout"]),
         "final_status_rc": final_status_rc,
+        "gate1_tools_ready": gate1_tools_ready,
         "final_status_verified": final_status_verified,
         **hygiene,
     }
