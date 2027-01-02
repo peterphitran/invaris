@@ -83,7 +83,7 @@ class ProjectConfig:
 
 @dataclass(frozen=True)
 class BudgetsConfig:
-    gate0_timeout_s: float = 15.0
+    gate0_timeout_s: float = 60.0
     gate1_timeout_s: float = 60.0
     gate2_timeout_s: float = 90.0
     max_mutants_per_run: int = 25
@@ -549,12 +549,13 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
         raise ContractError("[project].python_version must be a non-empty string")
 
     bud = _req_dict(raw, "budgets")
+    default = BudgetsConfig()
     budgets = BudgetsConfig(
-        gate0_timeout_s=_pos_float(bud, "gate0_timeout_s", 15.0),
-        gate1_timeout_s=_pos_float(bud, "gate1_timeout_s", 60.0),
-        gate2_timeout_s=_pos_float(bud, "gate2_timeout_s", 90.0),
-        max_mutants_per_run=_pos_int(bud, "max_mutants_per_run", 25),
-        cold_start_max_tests=_pos_int(bud, "cold_start_max_tests", 200),
+        gate0_timeout_s=_pos_float(bud, "gate0_timeout_s", default.gate0_timeout_s),
+        gate1_timeout_s=_pos_float(bud, "gate1_timeout_s", default.gate1_timeout_s),
+        gate2_timeout_s=_pos_float(bud, "gate2_timeout_s", default.gate2_timeout_s),
+        max_mutants_per_run=_pos_int(bud, "max_mutants_per_run", default.max_mutants_per_run),
+        cold_start_max_tests=_pos_int(bud, "cold_start_max_tests", default.cold_start_max_tests),
     )
 
     g1_raw = _req_dict(raw, "gate1")

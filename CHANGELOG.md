@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **The default Gate 0 budget is 60 seconds instead of 15.**
+  - A cold mypy run on internetarchive/openlibrary takes about 12 seconds, and when it finds errors Gate 0 runs it again on the base commit, alongside lint and format. With 15 seconds, mypy was killed every time, so its cache never warmed up and every run ended in a timeout. With a warm cache mypy takes about 3 seconds there.
+  - Contracts written by an earlier `init` keep `gate0_timeout_s = 15`; raise it by hand on larger repos.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
