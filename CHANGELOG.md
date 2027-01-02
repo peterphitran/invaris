@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **`invaris init` adds `--no-pretty` to the mypy command.**
+  - A project that sets `pretty = true` for mypy gets wrapped messages with code snippets under each error. Gate 0 reads one error per line, so it cut messages short and lost the error code. In a SWE-bench Pro run on internetarchive/openlibrary, which sets it, no mypy error matched its copy at the base commit.
+  - Contracts written by an earlier `init` don't have the flag; add it by hand if your project turns on `pretty`.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.

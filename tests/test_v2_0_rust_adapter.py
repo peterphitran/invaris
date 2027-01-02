@@ -1286,7 +1286,7 @@ def _polyglot_repo(tmp_path: Path) -> Path:
     text = text.replace("high = []", 'high = ["crate/src/**"]')
     text = text.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "--no-pretty", "src"]',
     )
     cpath.write_text(text, encoding="utf-8")
     _git(repo, "add", ".invaris")

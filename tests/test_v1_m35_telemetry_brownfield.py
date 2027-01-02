@@ -433,7 +433,7 @@ def test_gate0_lazy_head_static_baseline_multiset_cache_and_config_guards(
     cpath.write_text(
         cpath.read_text(encoding="utf-8").replace(
             'typecheck = ["pyright", "--outputjson"]',
-            'typecheck = ["mypy", "--no-error-summary", "src"]',
+            'typecheck = ["mypy", "--no-error-summary", "--no-pretty", "src"]',
         ),
         encoding="utf-8",
     )
