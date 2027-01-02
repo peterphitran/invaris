@@ -31,6 +31,7 @@ from invaris.pytest_targets import (
     assert_safe_pytest_argv,
     build_pytest_env,
     build_pytest_target_plan,
+    skip_second_paths_args,
 )
 from invaris.snapshot import Snapshot
 from invaris.verdict import CHECK_FAIL, Finding, estimate_tokens
@@ -146,6 +147,7 @@ def collect_pytest_nodeids(
         "no:cacheprovider",
         "-p",
         "no:tach",
+        *skip_second_paths_args(root),
     ]
     assert_safe_pytest_argv(col_cmd)
     col_res = run_cmd(col_cmd, cwd=root, timeout_s=col_remaining, env=col_env)
@@ -266,6 +268,7 @@ def execute_pytest_with_coverage(
         "-p",
         "no:tach",
         "--no-header",
+        *skip_second_paths_args(root),
         *extra_args,
         *target_plan.argv_targets,
     ]

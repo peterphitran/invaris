@@ -29,6 +29,7 @@ from invaris.pytest_targets import (
     assert_safe_pytest_argv,
     build_pytest_env,
     build_pytest_target_plan,
+    skip_second_paths_args,
 )
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, Attribution, CheckOutcome
 
@@ -258,6 +259,7 @@ def run_head_pytest(
             "no:cacheprovider",
             "-p",
             "no:tach",
+            *skip_second_paths_args(worktree.repo_root),
             *plan.argv_targets,
         ]
     )

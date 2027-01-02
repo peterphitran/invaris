@@ -23,6 +23,7 @@ Design rules:
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -384,3 +385,42 @@ def assert_safe_pytest_argv(
             raise ValueError(
                 f"Unsafe pytest argv: parametrized nodeid placed directly on argv ({t!r})."
             )
+
+
+_SUBMODULE_MODE = "160000"
+_SYMLINK_MODE = "120000"
+
+
+def skip_second_paths_args(repo_root: Path) -> list[str]:
+    """`--ignore` args for tracked submodules and links to folders inside the repo.
+
+    A submodule holds another project's code and tests. A link to an in-repo folder is a
+    second path to files collected already, and pytest stops when it loads a conftest twice.
+    """
+    try:
+        listing = subprocess.run(
+            ["git", "ls-files", "--stage", "-z"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if listing.returncode != 0:
+        return []
+    resolved_root = repo_root.resolve()
+    args: list[str] = []
+    for entry in listing.stdout.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        mode = meta.split(" ", 1)[0]
+        if not rel or mode not in (_SUBMODULE_MODE, _SYMLINK_MODE):
+            continue
+        if mode == _SYMLINK_MODE:
+            target = (repo_root / rel).resolve()
+            if not target.is_dir() or not target.is_relative_to(resolved_root):
+                continue
+        args.append(f"--ignore={rel}")
+    return args
