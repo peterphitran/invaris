@@ -16,7 +16,11 @@ from typing import Literal, NamedTuple
 
 from invaris.contract import CONTRACT_REL_PATH, Contract, matches_any_glob, matches_glob
 from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
-from invaris.test_ast_diff import RULE_COUNT_DECREASED, find_assertion_weakenings
+from invaris.test_ast_diff import (
+    RULE_COUNT_DECREASED,
+    assertion_counter,
+    find_assertion_weakenings,
+)
 from invaris.verdict import CHECK_FAIL, CHECK_PASS, CheckOutcome, Finding
 
 INTEGRITY_CHECK_ID = "gate0.integrity"
@@ -30,7 +34,6 @@ _UNITTEST_SKIP_NAMES = frozenset({"skip", "skipIf", "skipUnless", "expectedFailu
 _RUNTIME_SKIP_CALLS = frozenset({"skip", "xfail", "importorskip", "skipTest"})
 _PYTEST_RUNTIME_SKIP_CALLS = frozenset({"skip", "xfail", "importorskip"})
 _CONFTEST_IGNORE_VARS = frozenset({"collect_ignore", "collect_ignore_glob"})
-_ASSERT_CALL_METHODS = frozenset({"raises", "warns", "deprecated_call"})
 
 
 @dataclass
@@ -183,27 +186,10 @@ def _runtime_skip_call_name(call: ast.Call, aliases: _ImportAliases) -> str | No
     return None
 
 
-def _count_assertions(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Count `assert` statements plus pytest/unittest assertion calls inside a test function."""
-    count = 0
-    for node in ast.walk(fn_node):
-        if isinstance(node, ast.Assert):
-            count += 1
-        elif isinstance(node, ast.Call):
-            parts = _call_or_attr_tail(node.func)
-            if not parts:
-                continue
-            tail = parts[-1]
-            if len(parts) >= 2 and parts[-2] == "pytest" and tail in _ASSERT_CALL_METHODS:
-                count += 1
-            elif len(parts) >= 2 and parts[0] == "self" and tail.startswith("assert"):
-                count += 1
-    return count
-
-
 def _extract_test_symbols(tree: ast.Module) -> dict[str, _TestSymbol]:
     """Collect `Test*` classes and `test_*` functions/methods keyed by qualified name."""
     symbols: dict[str, _TestSymbol] = {}
+    count_assertions = assertion_counter(tree)
 
     def _visit_body(body: list[ast.stmt], prefix: str) -> None:
         for node in body:
@@ -216,7 +202,7 @@ def _extract_test_symbols(tree: ast.Module) -> dict[str, _TestSymbol]:
                 if node.name.startswith("test_"):
                     qname = f"{prefix}{node.name}"
                     symbols[qname] = _TestSymbol(
-                        qname, "function", node.lineno, _count_assertions(node)
+                        qname, "function", node.lineno, count_assertions(node)
                     )
 
     _visit_body(tree.body, "")
