@@ -19,8 +19,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,10 +34,11 @@ from invaris.contract import (
 )
 from invaris.contract_location import ContractLocation, find_contract_location
 from invaris.languages.ids import AUTO_LANGUAGES, SUPPORTED_LANGUAGES
-from invaris.paths import strip_dot_slash, to_repo_rel_posix
+from invaris.paths import literal_glob_prefix, strip_dot_slash, to_repo_rel_posix
 
 _OUTPUT_REDIR_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
-_SIMPLE_MUTATORS = frozenset({"tee", "rm", "mv", "truncate", "touch"})
+_SIMPLE_MUTATORS = frozenset({"tee", "rm", "unlink", "mv", "truncate", "touch"})
+_REMOVERS = frozenset({"rm", "unlink"})
 _GIT_MUTATORS = frozenset({"checkout", "restore", "rm", "mv"})
 _INLINE_WRITE_RE = re.compile(
     r"(?:\.(?:write(?:_text|_bytes|lines)?|unlink|truncate)\s*\("
@@ -48,6 +50,9 @@ _INLINE_WRITE_RE = re.compile(
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _REDIR_OP_RE = re.compile(r"^\d*(?:>>?|>\||<<?|<&|>&|<>|&>>?)")
 _SHORT_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+_GLOB_CHARS = frozenset("*?[")
+_CWD_SPELLING_RE = re.compile(r"^(?:\$PWD|\$\{PWD\}|~\+)(?=/|$)")
+_PWD_SUBSTITUTION_RE = re.compile(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`")
 
 _SHELL_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n", "(", ")"})
 _SHELL_KEYWORDS = frozenset(
@@ -161,8 +166,29 @@ class _ShellDir(NamedTuple):
     def resolve_from(self) -> Path | None:
         return self.cd_from if self.entered_by_cd else None
 
+    def operand_read_dirs(self, repo_root: Path | None) -> list[Path]:
+        candidates = (self.resolve_from or repo_root, self.cd_from)
+        return [base for base in dict.fromkeys(candidates) if base is not None]
+
 
 _UNKNOWN_DIR = _ShellDir(None)
+
+
+class _ProtectedHit(NamedTuple):
+    path: str
+    removed: str | None = None
+
+    @property
+    def names_glob_text(self) -> bool:
+        return self.removed is None and not _GLOB_CHARS.isdisjoint(self.path)
+
+    def describe(self) -> str:
+        if self.removed is None:
+            return f"targeting protected path `{self.path}`"
+        return f"removing `{self.removed}`, which covers protected path `{self.path}`"
+
+
+_CoverMatcher = Callable[[str, Sequence[str], Sequence[Path], Sequence[Path]], _ProtectedHit | None]
 
 
 class _DirChange(NamedTuple):
@@ -953,7 +979,7 @@ def _match_protected_token(
     protected_globs: Sequence[str],
     roots: Sequence[Path] = (),
     cwd: Path | None = None,
-) -> str | None:
+) -> _ProtectedHit | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
     if raw.startswith("/") or cwd is not None:
@@ -966,8 +992,118 @@ def _match_protected_token(
     if matches_any_glob(cleaned, protected_globs) or (
         ".invaris/" in cleaned and matches_any_glob(".invaris/contract.toml", protected_globs)
     ):
-        return cleaned
+        return _ProtectedHit(cleaned)
     return None
+
+
+def _shell_glob_covers(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path],
+    bases: Sequence[Path],
+) -> _ProtectedHit | None:
+    if not raw or raw in ("-", "/dev/null"):
+        return None
+    resolved_roots = [root.resolve() for root in roots]
+    for base in bases:
+        target = _operand_abs_path(raw, base)
+        for root in resolved_roots:
+            for glob in protected_globs:
+                fixed = root.joinpath(*literal_glob_prefix(glob)[0])
+                if _parts_cover(target, fixed, _shell_part_matches):
+                    return _ProtectedHit(glob, removed=raw)
+    return None
+
+
+def _git_pathspec_covers(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path],
+    bases: Sequence[Path],
+) -> _ProtectedHit | None:
+    if not raw or raw in ("-", "/dev/null"):
+        return None
+    resolved_roots = [root.resolve() for root in roots]
+    operand = raw
+    if raw.startswith(":/"):
+        operand, bases = raw[2:] or ".", resolved_roots[:1]
+    for base in bases:
+        target = _operand_abs_path(operand, base)
+        for root in resolved_roots:
+            spec = os.path.relpath(target, root)
+            for glob in protected_globs:
+                fixed = literal_glob_prefix(glob)[0]
+                if _parts_cover(target, root.joinpath(*fixed), _pathspec_part_matches) or any(
+                    fnmatchcase("/".join(fixed[:depth]), spec) for depth in range(1, len(fixed) + 1)
+                ):
+                    return _ProtectedHit(glob, removed=raw)
+    return None
+
+
+def _parts_cover(target: Path, fixed: Path, part_matches: Callable[[str, str], bool]) -> bool:
+    return len(target.parts) <= len(fixed.parts) and all(
+        part_matches(name, pattern)
+        for name, pattern in zip(fixed.parts, target.parts, strict=False)
+    )
+
+
+def _pathspec_part_matches(name: str, pattern: str) -> bool:
+    return name == pattern or (not _GLOB_CHARS.isdisjoint(pattern) and fnmatchcase(name, pattern))
+
+
+def _shell_part_matches(name: str, pattern: str) -> bool:
+    hidden_from_wildcard = name.startswith(".") and not pattern.startswith(".")
+    return name == pattern or (
+        not _GLOB_CHARS.isdisjoint(pattern)
+        and not hidden_from_wildcard
+        and fnmatchcase(name, pattern)
+    )
+
+
+def _operand_abs_path(raw: str, base: Path) -> Path:
+    expanded = os.path.expanduser(_CWD_SPELLING_RE.sub(".", raw))
+    # Resolve symlinks in the parent only: removing a symlink removes the link, not its target.
+    head, name = os.path.split(os.path.normpath(os.path.join(base, expanded)))
+    return Path(os.path.realpath(head), name)
+
+
+def _mv_sources(args: Sequence[str]) -> list[str]:
+    operands: list[str] = []
+    target_given = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            operands.extend(args[i:])
+            break
+        if tok == "--target-directory" or tok.startswith("--target-directory="):
+            target_given = True
+            i += 0 if "=" in tok else 1
+        elif tok.startswith("-") and not tok.startswith("--") and "t" in tok[1:]:
+            target_given = True
+            i += 0 if tok[1:].split("t", 1)[1] else 1
+        elif not tok.startswith("-"):
+            operands.append(tok)
+    return operands if target_given else operands[:-1]
+
+
+def _find_deleted_roots(args: Sequence[str]) -> list[str]:
+    deletes = any(
+        tok == "-delete"
+        or (tok in ("-exec", "-execdir", "-ok", "-okdir") and _bin_name(nxt) in _REMOVERS)
+        for tok, nxt in zip(args, [*args[1:], ""], strict=True)
+    )
+    if not deletes:
+        return []
+    roots: list[str] = []
+    for tok in args:
+        if tok in ("-H", "-L", "-P") and not roots:
+            continue
+        if tok.startswith("-") or tok in ("(", "!"):
+            break
+        roots.append(tok)
+    return roots or ["."]
 
 
 def _in_place_edit_targets(editor: _InPlaceEditor, args: Sequence[str]) -> list[str]:
@@ -1012,19 +1148,44 @@ def _segment_mutator_hit(
     argv: Sequence[str],
     protected_globs: Sequence[str],
     roots: Sequence[Path],
-    cwd: Path | None = None,
-) -> str | None:
-    def _first(tokens: Sequence[str], *, skip_flags: bool = True) -> str | None:
+    here: _ShellDir,
+) -> _ProtectedHit | None:
+    cwd = here.resolve_from
+    bases = here.operand_read_dirs(roots[0] if roots else None)
+
+    def _overwritten(tok: str) -> _ProtectedHit | None:
+        return _match_protected_token(tok, protected_globs, roots, cwd)
+
+    def _removed_by(covers: _CoverMatcher) -> Callable[[str], _ProtectedHit | None]:
+        def removed(tok: str) -> _ProtectedHit | None:
+            hit = _overwritten(tok)
+            if hit is not None and not hit.names_glob_text:
+                return hit
+            inside = covers(tok, protected_globs, roots, bases) if roots else None
+            return inside or hit
+
+        return removed
+
+    _removed, _git_removed = _removed_by(_shell_glob_covers), _removed_by(_git_pathspec_covers)
+
+    def _first(
+        tokens: Sequence[str],
+        match: Callable[[str], _ProtectedHit | None] = _overwritten,
+        *,
+        skip_flags: bool = True,
+    ) -> _ProtectedHit | None:
         for tok in tokens:
-            if not (skip_flags and tok.startswith("-")) and (
-                hit := _match_protected_token(tok, protected_globs, roots, cwd)
-            ):
+            if not (skip_flags and tok.startswith("-")) and (hit := match(tok)):
                 return hit
         return None
 
     head, args = _bin_name(argv[0]), argv[1:]
+    if head == "mv":
+        return _first(_mv_sources(args), _removed, skip_flags=False) or _first(args)
     if head in _SIMPLE_MUTATORS:
-        return _first(args)
+        return _first(args, _removed if head in _REMOVERS else _overwritten)
+    if head == "find":
+        return _first(_find_deleted_roots(args), _removed, skip_flags=False)
     if head == "cp":
         pos = [tok for tok in args if not tok.startswith("-")]
         if len(pos) < 2:
@@ -1044,7 +1205,15 @@ def _segment_mutator_hit(
             return hit
     if head == "git":
         sub, sub_idx = _first_subcommand(argv, value_flags=frozenset({"-C", "-c"}))
-        return _first(argv[sub_idx + 1 :]) if sub in _GIT_MUTATORS else None
+        if sub not in _GIT_MUTATORS:
+            return None
+        rest = argv[sub_idx + 1 :]
+        if sub == "mv":
+            return _first(_mv_sources(rest), _git_removed, skip_flags=False) or _first(rest)
+        # `git rm --cached` only unstages: the files stay on disk.
+        return _first(
+            rest, _git_removed if sub == "rm" and "--cached" not in rest else _overwritten
+        )
     if _is_python_bin(head) or head in ("node", "ruby", "perl"):
         for i, tok in enumerate(args):
             if tok in ("-c", "-e", "--eval") and i + 1 < len(args):
@@ -1057,7 +1226,7 @@ def _inline_script_hit(
     protected_globs: Sequence[str],
     roots: Sequence[Path],
     cwd: Path | None = None,
-) -> str | None:
+) -> _ProtectedHit | None:
     if not _INLINE_WRITE_RE.search(script):
         return None
     for tok in re.findall(r"""[^\s'"`;&|><(),=:+]+""", script):
@@ -1107,9 +1276,10 @@ def _bash_targets_protected(
     _depth: int = 0,
     *,
     here: _ShellDir = _UNKNOWN_DIR,
-) -> str | None:
+) -> _ProtectedHit | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
+    command = _PWD_SUBSTITUTION_RE.sub("$PWD", command)
     command, substitutions, scripts = _without_heredoc_bodies(command)
     for sub in substitutions:
         if hit := _bash_targets_protected(sub, protected_globs, roots, _depth + 1):
@@ -1163,11 +1333,7 @@ def _bash_targets_protected(
         if nested is not None:
             hit = _bash_targets_protected(nested, protected_globs, roots, _depth + 1, here=here)
         else:
-            hit = (
-                _segment_mutator_hit(argv, protected_globs, roots, here.resolve_from)
-                if argv
-                else None
-            )
+            hit = _segment_mutator_hit(argv, protected_globs, roots, here) if argv else None
         if hit is not None:
             return hit
 
@@ -1221,7 +1387,7 @@ def evaluate_claude_pre_tool_use(
     if not isinstance(tool_input, dict):
         return True, "allowed", {}
 
-    blocked_path: str | None = None
+    blocked: _ProtectedHit | None = None
     if tool_name in ("Edit", "Write", "MultiEdit"):
         candidates: list[str] = []
         for key in ("file_path", "path"):
@@ -1235,23 +1401,27 @@ def evaluate_claude_pre_tool_use(
         for raw in candidates:
             rel = _normalize_target_path(raw, roots)
             if matches_any_glob(rel, protected):
-                blocked_path = rel
+                blocked = _ProtectedHit(rel)
                 break
     elif tool_name == "Bash":
         raw_cmd = tool_input.get("command")
         cmd = raw_cmd if isinstance(raw_cmd, str) else ""
-        here = _ShellDir(shell_cwd or contract_root.resolve())
-        blocked_path = _bash_targets_protected(cmd, protected, roots, here=here)
-        if blocked_path is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
+        blocked = _bash_targets_protected(
+            cmd,
+            protected,
+            roots,
+            here=_ShellDir(shell_cwd or contract_root.resolve()),
+        )
+        if blocked is None and contract.hooks.pre_tool_use.enabled and cmd.strip():
             active_languages = resolve_guard_languages(contract_root, contract)
             blocked_cmd = find_blocked_command(cmd, active_languages, contract.hooks.pre_tool_use)
             if blocked_cmd is not None:
                 reason = format_block_reason(blocked_cmd)
                 return False, reason, deny_response(reason)
 
-    if blocked_path is not None:
+    if blocked is not None:
         reason = (
-            f"Invaris guard: blocked {tool_name} targeting protected path `{blocked_path}` "
+            f"Invaris guard: blocked {tool_name} {blocked.describe()} "
             "(declared in .invaris/contract.toml)."
         )
         return False, reason, deny_response(reason)

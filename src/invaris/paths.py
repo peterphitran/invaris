@@ -28,6 +28,16 @@ def normalize_posix_path(raw: str, *, strip_leading_slash: bool = False) -> str:
     return norm
 
 
+def literal_glob_prefix(pattern: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    segs = [s for s in normalize_posix_path(pattern).split("/") if s]
+    prefix: list[str] = []
+    for seg in segs:
+        if any(ch in seg for ch in ("*", "?", "[")):
+            break
+        prefix.append(seg)
+    return tuple(prefix), tuple(segs[len(prefix) :])
+
+
 def to_repo_rel_posix(
     raw_path: str,
     repo_root: Path,

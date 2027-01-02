@@ -516,6 +516,251 @@ def test_protected_path_guard_blocks_same_segment_mutations(
 
 
 @pytest.mark.parametrize(
+    ("command", "removed"),
+    [
+        ("rm -rf .invaris", ".invaris"),
+        ("rm -rf .", "."),
+        ("rm -rf ./", "./"),
+        ("mv .invaris /tmp/old-invaris", ".invaris"),
+        ("mv -t /tmp/attic .invaris", ".invaris"),
+        ("mv --target-directory=/tmp/attic src .invaris", ".invaris"),
+        ("git rm -r -q .invaris", ".invaris"),
+        ("git mv .invaris old-invaris", ".invaris"),
+        ("cd .invaris && cd .. && rm -rf .invaris", ".invaris"),
+    ],
+)
+def test_protected_path_guard_blocks_removing_a_directory_that_holds_one(
+    tmp_path: Path, command: str, removed: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-tree", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        "`.invaris/contract.toml` (declared in .invaris/contract.toml)."
+    )
+
+
+def test_protected_path_guard_blocks_removing_the_fixed_part_of_a_glob(tmp_path: Path) -> None:
+    contract = PY_CONTRACT.replace('"pyproject.toml"', '"config/**"')
+    repo = _make_repo(tmp_path, "py-config", contract)
+    allowed, reason, _ = _eval_bash(repo, "rm -rf config")
+    assert allowed is False
+    assert reason == (
+        "Invaris guard: blocked Bash removing `config`, which covers protected path "
+        "`config/**` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "allowed_expected"),
+    [("rm -rf src", True), ("rm -rf src/tests", True), ("rm src/a.test.ts", False)],
+)
+def test_protected_path_guard_matches_a_leading_wildcard_glob_file_by_file(
+    tmp_path: Path, command: str, allowed_expected: bool
+) -> None:
+    contract = TS_CONTRACT.replace('.toml"]', '.toml", "**/*.test.ts"]')
+    repo = _make_repo(tmp_path, "ts-tests", contract)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is allowed_expected, reason
+    if not allowed_expected:
+        assert reason == (
+            "Invaris guard: blocked Bash targeting protected path `src/a.test.ts` "
+            "(declared in .invaris/contract.toml)."
+        )
+
+
+@pytest.mark.parametrize(
+    ("command", "cwd", "removed"),
+    [
+        ("rm -rf ..", "sub", ".."),
+        ("rm -rf ../.invaris", "sub", "../.invaris"),
+        ("rm -rf ..", ".", ".."),
+        ("rm -rf ../py-up", ".", "../py-up"),
+        ("rm -rf {repo}", ".", "{repo}"),
+        ("rm -rf {repo}/", "sub", "{repo}/"),
+        ("rm -rf {parent}", ".", "{parent}"),
+        ("rm -rf /", ".", "/"),
+        ("rm -rf ~", ".", "~"),
+        ("rm -rf ~/py-up", "sub", "~/py-up"),
+    ],
+)
+def test_protected_path_guard_blocks_removing_the_repo_root_or_an_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, cwd: str, removed: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-up", PY_CONTRACT)
+    (repo / "sub").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = {"repo": str(repo), "parent": str(tmp_path)}
+    payload = {
+        "tool_name": "Bash",
+        "cwd": str(repo / cwd),
+        "tool_input": {"command": command.format(**paths)},
+    }
+    allowed, reason, _ = evaluate_claude_pre_tool_use(payload, Path("."), repo_explicit=False)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed.format(**paths)}`, which covers "
+        "protected path `.invaris/contract.toml` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "removed", "protected"),
+    [
+        ("rm -rf .inv*", ".inv*", ".invaris/contract.toml"),
+        ("rm -rf ./.invari?/", "./.invari?/", ".invaris/contract.toml"),
+        ("rm -rf .[i]nvaris", ".[i]nvaris", ".invaris/contract.toml"),
+        ("rm -rf .??*", ".??*", ".invaris/contract.toml"),
+        ("rm -rf .*", ".*", ".invaris/contract.toml"),
+        ("rm .invaris/*.toml", ".invaris/*.toml", ".invaris/contract.toml"),
+        ("rm -rf *", "*", "pyproject.toml"),
+        ("rm pyproject.*", "pyproject.*", "pyproject.toml"),
+        ("git rm -r '*'", "*", ".invaris/contract.toml"),
+        ("git rm '*.toml'", "*.toml", ".invaris/contract.toml"),
+    ],
+)
+def test_protected_path_guard_blocks_removing_a_glob_that_covers_one(
+    tmp_path: Path, command: str, removed: str, protected: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-glob", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        f"`{protected}` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf *",
+        "rm -rf src/*.pyc",
+        "rm -f .coverage*",
+        "rm -rf build/* .pytest_cache",
+        "git rm 'src/*.py'",
+    ],
+)
+def test_protected_path_guard_allows_removing_a_glob_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "ts-glob", TS_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("command", "removed"),
+    [
+        ("rm -rf $PWD", "$PWD"),
+        ('rm -rf "${PWD}/.invaris"', "${PWD}/.invaris"),
+        ("rm -rf ~+", "~+"),
+        ("rm -rf ~+/.invaris", "~+/.invaris"),
+        ("rm -rf $(pwd)", "$PWD"),
+        ("rm -rf `pwd`/.invaris", "$PWD/.invaris"),
+        ("git rm -r :/", ":/"),
+        ("git rm -r -q ':/.invaris'", ":/.invaris"),
+    ],
+)
+def test_protected_path_guard_reads_the_current_directory_and_git_root_spellings(
+    tmp_path: Path, command: str, removed: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-pwd", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command, use_cwd=True)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == (
+        f"Invaris guard: blocked Bash removing `{removed}`, which covers protected path "
+        "`.invaris/contract.toml` (declared in .invaris/contract.toml)."
+    )
+
+
+@pytest.mark.parametrize("command", ["rm -rf $PWD/build", "rm -rf ~+/dist", "git rm -r :/src"])
+def test_protected_path_guard_allows_current_directory_spellings_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-pwd-ok", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command, use_cwd=True)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
+    ("command", "blocked"),
+    [
+        ("unlink pyproject.toml", "targeting protected path `pyproject.toml`"),
+        ("find . -delete", "removing `.`, which covers protected path `.invaris/contract.toml`"),
+        ("find -delete", "removing `.`, which covers protected path `.invaris/contract.toml`"),
+        (
+            "find .invaris -exec rm {} +",
+            "removing `.invaris`, which covers protected path `.invaris/contract.toml`",
+        ),
+        (
+            "find -L src .invaris -type f -execdir /bin/rm -f {} \\;",
+            "removing `.invaris`, which covers protected path `.invaris/contract.toml`",
+        ),
+    ],
+)
+def test_protected_path_guard_blocks_unlink_and_find_removals(
+    tmp_path: Path, command: str, blocked: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-find", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is False, f"expected block for {command!r}"
+    assert reason == f"Invaris guard: blocked Bash {blocked} (declared in .invaris/contract.toml)."
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "unlink src/a.py",
+        "find src -name '*.pyc' -delete",
+        "find . -name '*.pyc'",
+        "find .invaris -type f",
+        "find build -exec cat {} +",
+    ],
+)
+def test_protected_path_guard_allows_unlink_and_find_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-find-ok", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize("command", ["rm -rf ../other", "rm -rf {parent}/other", "rm -rf /tmp/x"])
+def test_protected_path_guard_allows_removing_outside_the_repo(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-out", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command.format(parent=tmp_path), use_cwd=True)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf node_modules dist",
+        "rm -rf src",
+        "mv build /tmp/old-build",
+        "mv /tmp/file.txt .",
+        "mv src/a.py ./",
+        "mv -t . src/a.py",
+        "mv --target-directory . src/a.py",
+        "git mv src/a.py .",
+        "mv sub .invaris",
+        "git rm -r --cached .",
+        "git rm --cached -r -q .invaris",
+    ],
+)
+def test_protected_path_guard_allows_removing_a_directory_without_one(
+    tmp_path: Path, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "py-tree-ok", PY_CONTRACT)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed is True, f"unexpectedly blocked {command!r}: {reason}"
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "sed -i 's/init .invaris\\/contract.toml/x/' src/cli.py",

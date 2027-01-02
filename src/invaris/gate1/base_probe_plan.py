@@ -12,7 +12,12 @@ from typing import Literal
 
 from invaris.contract import Contract, matches_any_glob
 from invaris.import_graph import _module_names_for_file, detect_source_roots
-from invaris.paths import is_under_any_dir, normalize_posix_path, paths_overlap
+from invaris.paths import (
+    is_under_any_dir,
+    literal_glob_prefix,
+    normalize_posix_path,
+    paths_overlap,
+)
 from invaris.snapshot import Snapshot, sha256_file
 
 BaseProbeStatus = Literal["skipped", "discriminating", "tautological_new_tests", "inconclusive"]
@@ -50,26 +55,16 @@ class BaseProbeResult:
     artifact_path: str = ""
 
 
-def _literal_glob_prefix(pattern: str) -> tuple[list[str], tuple[str, ...]]:
-    segs = [s for s in normalize_posix_path(pattern).split("/") if s]
-    prefix: list[str] = []
-    for seg in segs:
-        if any(ch in seg for ch in ("*", "?", "[")):
-            break
-        prefix.append(seg)
-    return prefix, tuple(segs[len(prefix) :])
-
-
 def derive_test_dirs(contract: Contract) -> list[str]:
     prod_roots: set[str] = {"src"}
     for pat in (*contract.risk_tiers.high, *contract.risk_tiers.medium):
-        prefix, _tail = _literal_glob_prefix(pat)
+        prefix, _tail = literal_glob_prefix(pat)
         if prefix:
             prod_roots.add("/".join(prefix))
 
     dirs: set[str] = set()
     for pat in contract.integrity.protected_test_globs:
-        prefix, tail = _literal_glob_prefix(pat)
+        prefix, tail = literal_glob_prefix(pat)
         if not prefix or tail not in _WHOLE_DIR_GLOB_TAILS:
             continue
         candidate = "/".join(prefix)
