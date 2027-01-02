@@ -178,6 +178,10 @@ class _ProtectedHit(NamedTuple):
     path: str
     removed: str | None = None
 
+    @property
+    def names_glob_text(self) -> bool:
+        return self.removed is None and not _GLOB_CHARS.isdisjoint(self.path)
+
     def describe(self) -> str:
         if self.removed is None:
             return f"targeting protected path `{self.path}`"
@@ -1154,10 +1158,11 @@ def _segment_mutator_hit(
 
     def _removed_by(covers: _CoverMatcher) -> Callable[[str], _ProtectedHit | None]:
         def removed(tok: str) -> _ProtectedHit | None:
+            hit = _overwritten(tok)
+            if hit is not None and not hit.names_glob_text:
+                return hit
             inside = covers(tok, protected_globs, roots, bases) if roots else None
-            if _GLOB_CHARS.isdisjoint(tok):
-                return _overwritten(tok) or inside
-            return inside or _overwritten(tok)
+            return inside or hit
 
         return removed
 
