@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **Gate 0 no longer blames the agent for formatting a file already had.**
+  - Lint and type errors in a changed file were compared with the base commit, but formatting was not. A file that was unformatted before the change failed Gate 0 as if the agent broke it, and the fix it suggested, formatting the whole file, rewrites lines the agent never touched. In a SWE-bench Pro run on internetarchive/openlibrary, which formats with black, ruff would reformat 297 of 380 files, and the agent ran out of turns.
+  - Formatting findings now go through the same base-commit comparison. A file that was already unformatted is reported as pre-existing; a file the change leaves unformatted still fails.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.

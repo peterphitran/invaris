@@ -44,7 +44,7 @@ from invaris.verdict import (
     estimate_tokens,
 )
 
-_HEAD_STATIC_ATTRIBUTION_CHECKS = frozenset({"gate0.typecheck", "gate0.lint"})
+_HEAD_STATIC_ATTRIBUTION_CHECKS = frozenset({"gate0.format", "gate0.lint", "gate0.typecheck"})
 _TYPECHECK_CONFIG_FILES = frozenset(
     {"pyproject.toml", "pyrightconfig.json", "mypy.ini", ".mypy.ini", "setup.cfg"}
 )

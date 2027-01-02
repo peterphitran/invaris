@@ -271,6 +271,28 @@ def test_format_violation_fails_with_location_rule_and_reproducer(
     assert repro_data["file_path"] == "src/acme/core.py"
 
 
+def test_format_finding_in_a_file_unformatted_at_base_is_pre_existing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_synthetic_repo(tmp_path)
+    core = repo / "src" / "acme" / "core.py"
+    core.write_text("def add(a:int,b:int)->int:\n    return a+b\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "core.py was never formatted")
+    core.write_text("def add(a:int,b:int)->int:\n    return b+a\n", encoding="utf-8")
+
+    rc, payload = _run_cli_json(
+        ["verify", "--repo", str(repo), "--max-gate", "0", "--json"], capsys
+    )
+
+    assert payload["verdict"] == PASS, payload["findings"]
+    assert rc == 0
+    assert [
+        (f["location"].split(":")[0], f["rule"])
+        for f in payload["pre_existing_failures"]
+        if f["kind"] == "format"
+    ] == [("src/acme/core.py", "unformatted")]
+
+
 def test_lint_violation_fails_with_exact_file_line_and_rule(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
