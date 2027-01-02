@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **Gate 1 skips submodules and links to folders in the repo when pytest collects.**
+  - Gate 1 collected from the repo root. A repo whose submodule has its own `conftest.py` and is also reachable through a link, like `infogami -> vendor/infogami/infogami` in internetarchive/openlibrary, made pytest load that conftest twice and stop with "Plugin name already registered", so no test ran.
+  - Tracked submodule paths and tracked links to in-repo folders are now passed as `--ignore` when Gate 1 and the base-commit checkout run pytest. Openlibrary's own test command ignores the same paths.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
