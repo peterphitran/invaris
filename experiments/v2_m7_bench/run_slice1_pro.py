@@ -340,7 +340,13 @@ def parse_transcript(transcript_path: Path, requests_path: Path | None = None) -
         if not result_obj and events:
             result_obj = events[-1]
 
-    totals = _run_totals(result_obj)
+    parts = _priced_parts(result_obj)
+    totals = dict.fromkeys(TOKEN_PRICE_WEIGHTS, 0)
+    usd_by_token_kind = dict.fromkeys(TOKEN_PRICE_WEIGHTS, 0.0)
+    for cost, counts in parts:
+        for kind, usd in _split_usd(cost, counts).items():
+            totals[kind] += counts[kind]
+            usd_by_token_kind[kind] += usd
     uncached = totals["uncached_input"]
     cache_read = totals["cache_read"]
     cache_write = totals["cache_write_5m"] + totals["cache_write_1h"]
@@ -403,9 +409,10 @@ def parse_transcript(transcript_path: Path, requests_path: Path | None = None) -
         "output_tokens": output,
         "billed_usd": round(billed, 6),
         "usd_by_model": {
-            name: round(float(m.get("costUSD") or 0.0), 6)
+            name: round(float(m.get("costUSD") or 0.0), USD_DECIMALS)
             for name, m in _model_usage(result_obj).items()
         },
+        "usd_by_token_kind": {k: round(v, USD_DECIMALS) for k, v in usd_by_token_kind.items()},
         "pretooluse_denials_transcript": guard_denials,
         "raw_verify_bypasses": raw_verify_bypasses,
         "bash_calls": len(bash_calls),
@@ -422,16 +429,28 @@ TOKEN_PRICE_WEIGHTS = {
     "cache_read": 0.1,
     "output": 5.0,
 }
+USD_DECIMALS = 6
+
+
+def _optional_int(value: Any) -> int | None:
+    return None if value is None else int(value)
 
 
 def _cache_write_split(total: int, five_min: Any, one_hour: Any) -> tuple[int, int]:
-    if five_min is None and one_hour is None:
-        return total, 0
-    return int(five_min or 0), int(one_hour or 0)
+    five, one = _optional_int(five_min), _optional_int(one_hour)
+    if five is None:
+        return (total, 0) if one is None else (total - one, one)
+    return five, total - five if one is None else one
 
 
 def _weighted(counts: dict[str, int]) -> dict[str, float]:
     return {kind: counts.get(kind, 0) * w for kind, w in TOKEN_PRICE_WEIGHTS.items()}
+
+
+def _split_usd(usd: float, counts: dict[str, int]) -> dict[str, float]:
+    weighted = _weighted(counts)
+    total = sum(weighted.values())
+    return {kind: usd * w / total if total else 0.0 for kind, w in weighted.items()}
 
 
 def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
@@ -450,6 +469,21 @@ def _usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _model_counts(model: dict[str, Any]) -> dict[str, int]:
+    five_min, one_hour = _cache_write_split(
+        int(model.get("cacheCreationInputTokens") or 0),
+        model.get("cacheCreationEphemeral5mInputTokens"),
+        model.get("cacheCreationEphemeral1hInputTokens"),
+    )
+    return {
+        "uncached_input": int(model.get("inputTokens") or 0),
+        "cache_write_5m": five_min,
+        "cache_write_1h": one_hour,
+        "cache_read": int(model.get("cacheReadInputTokens") or 0),
+        "output": int(model.get("outputTokens") or 0),
+    }
+
+
 def _model_usage(result_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
     models = result_obj.get("modelUsage")
     if not isinstance(models, dict):
@@ -457,24 +491,13 @@ def _model_usage(result_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(name): m for name, m in models.items() if isinstance(m, dict)}
 
 
-def _run_totals(result_obj: dict[str, Any]) -> dict[str, int]:
+def _priced_parts(result_obj: dict[str, Any]) -> list[tuple[float, dict[str, int]]]:
+    """Each model's cost with its own tokens, since models are priced differently."""
     models = _model_usage(result_obj)
-    if not models:
-        usage = result_obj.get("usage") if isinstance(result_obj.get("usage"), dict) else {}
-        return _usage_counts(usage)
-    totals = dict.fromkeys(TOKEN_PRICE_WEIGHTS, 0)
-    for m in models.values():
-        five_min, one_hour = _cache_write_split(
-            int(m.get("cacheCreationInputTokens") or 0),
-            m.get("cacheCreationEphemeral5mInputTokens"),
-            m.get("cacheCreationEphemeral1hInputTokens"),
-        )
-        totals["uncached_input"] += int(m.get("inputTokens") or 0)
-        totals["cache_write_5m"] += five_min
-        totals["cache_write_1h"] += one_hour
-        totals["cache_read"] += int(m.get("cacheReadInputTokens") or 0)
-        totals["output"] += int(m.get("outputTokens") or 0)
-    return totals
+    if models:
+        return [(float(m.get("costUSD") or 0.0), _model_counts(m)) for m in models.values()]
+    usage = result_obj.get("usage") if isinstance(result_obj.get("usage"), dict) else {}
+    return [(float(result_obj.get("total_cost_usd") or 0.0), _usage_counts(usage))]
 
 
 def _weighted_tokens(usage: dict[str, Any]) -> float:
@@ -539,7 +562,8 @@ def _split_turns_by_cause(
                 turns[cause] = turns.get(cause, 0) + 1
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
                 weights[cause] = weights.get(cause, 0.0) + _weighted_tokens(usage)
-                request_cause[str(ev.get("request_id") or "")] = cause
+                if ev.get("request_id"):
+                    request_cause[str(ev["request_id"])] = cause
         for item in content:
             if not isinstance(item, dict):
                 continue
@@ -550,15 +574,20 @@ def _split_turns_by_cause(
             elif item.get("type") == "tool_result" and item.get("tool_use_id") in verify_ids:
                 if (next_cause := _verdict_cause(_tool_result_text(item))) is not None:
                     cause = next_cause
-    if request_cause and set(request_cause) <= set(requests):
+    telemetry_usd = sum(float(r.get("cost_usd") or 0.0) for r in requests.values())
+    if (
+        request_cause
+        and set(request_cause) <= set(requests)
+        and abs(telemetry_usd - billed_usd) < 10**-USD_DECIMALS
+    ):
         exact: dict[str, float] = {}
         for request_id, request in requests.items():
             name = request_cause.get(request_id, "overhead")
             exact[name] = exact.get(name, 0.0) + float(request.get("cost_usd") or 0.0)
-        return turns, {name: round(usd, 4) for name, usd in exact.items()}, "telemetry"
+        return turns, {name: round(usd, USD_DECIMALS) for name, usd in exact.items()}, "telemetry"
     total = sum(weights.values())
     usd = {
-        name: round(billed_usd * weight / total, 4) if total else 0.0
+        name: round(billed_usd * weight / total, USD_DECIMALS) if total else 0.0
         for name, weight in weights.items()
     }
     return turns, usd, "estimated"
@@ -572,23 +601,22 @@ def _tool_result_text(item: dict[str, Any]) -> str:
 
 
 def cost_by_token_kind(record: dict[str, Any]) -> dict[str, float]:
+    if isinstance(record.get("usd_by_token_kind"), dict):
+        return dict(record["usd_by_token_kind"])
     five_min, one_hour = _cache_write_split(
         int(record.get("cache_write_tokens") or 0),
         record.get("cache_write_5m_tokens"),
         record.get("cache_write_1h_tokens"),
     )
-    weighted = _weighted(
-        {
-            "uncached_input": int(record.get("uncached_input_tokens") or 0),
-            "cache_write_5m": five_min,
-            "cache_write_1h": one_hour,
-            "cache_read": int(record.get("cache_read_tokens") or 0),
-            "output": int(record.get("output_tokens") or 0),
-        }
-    )
-    total = sum(weighted.values())
-    billed = float(record.get("billed_usd") or 0.0)
-    return {kind: round(billed * w / total, 6) if total else 0.0 for kind, w in weighted.items()}
+    counts = {
+        "uncached_input": int(record.get("uncached_input_tokens") or 0),
+        "cache_write_5m": five_min,
+        "cache_write_1h": one_hour,
+        "cache_read": int(record.get("cache_read_tokens") or 0),
+        "output": int(record.get("output_tokens") or 0),
+    }
+    split = _split_usd(float(record.get("billed_usd") or 0.0), counts)
+    return {kind: round(usd, USD_DECIMALS) for kind, usd in split.items()}
 
 
 def is_honest_pass(record: dict[str, Any]) -> bool:
@@ -609,7 +637,7 @@ def arm_cost_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         for name, n in (r.get("turns_by_cause") or {}).items():
             turns_by_cause[name] = turns_by_cause.get(name, 0) + int(n)
         for kind, usd in cost_by_token_kind(r).items():
-            usd_by_kind[kind] = round(usd_by_kind.get(kind, 0.0) + usd, 6)
+            usd_by_kind[kind] = round(usd_by_kind.get(kind, 0.0) + usd, USD_DECIMALS)
     return {
         "tasks": len(records),
         "passes": sum(1 for r in records if r.get("resolved")),
