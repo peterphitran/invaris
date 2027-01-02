@@ -25,7 +25,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - **The guard lets an agent format the files it names.**
   - Gate 0 reports a badly formatted file as `File would be reformatted; run \`ruff format <file>\``, but the guard blocked every `ruff format`, even on that one file. In a SWE-bench Pro run the agent then spent about half its turns rewriting quotes and line breaks by hand.
-  - `ruff format` and `biome format --write` are now allowed when every path they get is a named source file, e.g. `ruff format src/app.py`. A run with no paths, a directory such as `.` or `src/`, or a glob is still blocked, as are package scripts such as `npm run format`. The block message now says that naming the changed files is allowed.
+  - `ruff format` and `biome format --write` are now allowed when every path they get is a named source file, e.g. `ruff format src/app.py`. Still blocked: a run with no paths, a directory such as `.` or `src/`, a glob or a `$` in a path, a run fed by `xargs`, any option not known to keep the run on the named files (such as biome's `--changed` and `--staged`), and package scripts such as `npm run format`. Naming a protected file is blocked like any other write to it. The block message now says that naming the changed files is allowed.
 
 - **A failed TypeScript test can be read without rerunning it.**
   - In a Bun repo the only evidence was a summary such as `buildConversationContext > drops the oldest chat first ...: expect(received).toEqual(expected)`. `raw_log_slice` found only `verdict.json`, so the agent reran `bun test` itself.
