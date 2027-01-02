@@ -19,6 +19,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **`invaris init` tells mypy to skip submodules and links to in-repo folders.** mypy found a linked package by both paths and stopped with "Duplicate module named", so Gate 0 ended `INCONCLUSIVE` on every run. The generated mypy command now adds an `--exclude` for each such path, from the same Git index scan Gate 1 uses. mypy adds these to the project's own `exclude` setting and does not replace it.
 - **Gate 1 skips submodules and links to folders in the repo when pytest collects.**
   - Gate 1 collected from the repo root. A repo whose submodule has its own `conftest.py` and is also reachable through a link, like `infogami -> vendor/infogami/infogami` in internetarchive/openlibrary, made pytest load that conftest twice and stop with "Plugin name already registered", so no test ran.
   - Tracked submodule paths and tracked links to in-repo folders are now passed as `--ignore` when Gate 1 and the base-commit checkout run pytest. Openlibrary's own test command ignores the same paths.

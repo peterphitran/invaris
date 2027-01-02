@@ -29,7 +29,7 @@ from invaris.languages.ids import (
 )
 from invaris.languages.ts_package import read_package_json, start_script_entrypoint
 from invaris.layout import TEST_DIR_NAMES, import_path_dirs, member_test_dirs
-from invaris.paths import strip_dot_slash
+from invaris.paths import second_paths, strip_dot_slash
 
 
 class ContractError(ValueError):
@@ -795,6 +795,10 @@ def _mypy_cmd(target: str, source_roots: Sequence[str], repo_root: Path | None) 
     flags = ["--no-error-summary"]
     if repo_root is not None and source_roots == ["."] and _has_namespace_package_dirs(repo_root):
         flags.append("--explicit-package-bases")
+    if repo_root is not None:
+        # mypy stops with "Duplicate module named" when it finds a package by two paths.
+        for rel in second_paths(repo_root):
+            flags.extend(["--exclude", f"^{re.escape(rel)}/"])
     return ("mypy", *flags, target)
 
 
