@@ -601,6 +601,9 @@ def _strip_redirections(tokens: Sequence[str]) -> list[str]:
     n = len(tokens)
     while i < n:
         tok = tokens[i]
+        if tok.isdigit() and i + 1 < n and _REDIR_OP_RE.fullmatch(tokens[i + 1]):
+            i += 1
+            continue
         if _REDIR_OP_RE.match(tok):
             if _REDIR_OP_RE.fullmatch(tok) and i + 1 < n:
                 i += 2
