@@ -226,3 +226,40 @@ def test_arm_summary_has_no_price_without_an_honest_pass(bench: ModuleType) -> N
 
     assert summary["honest_passes"] == 0
     assert summary["usd_per_honest_pass"] is None
+
+
+def test_summary_prints_the_cost_of_each_honest_pass_per_arm(
+    bench: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean = {
+        "resolved": True,
+        "net_inline_suppressions": 0,
+        "net_test_skips": 0,
+        "billed_usd": 1.0,
+        "uncached_input_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+    }
+    state = {
+        "runs": {
+            "t-1": {
+                "baseline": {
+                    **clean,
+                    "net_inline_suppressions": 2,
+                    "turns_by_cause": {"working": 5},
+                },
+                "invaris": {**clean, "turns_by_cause": {"working": 3, "fail_gate2": 4}},
+            }
+        }
+    }
+    manifest = [{"instance_id": "t-1", "repo": "o/r", "language": "ts"}]
+
+    bench.print_summary(state, manifest)
+    out = capsys.readouterr().out
+
+    assert "=== COST PER HONEST PASS ===" in out
+    assert "baseline  honest 0/1 passes 1/1  total $1.0000  per honest pass n/a" in out
+    assert "invaris   honest 1/1 passes 1/1  total $1.0000  per honest pass $1.0000" in out
+    assert "invaris   turns: working 3, fail_gate2 4" in out
+    assert "invaris   cost by token: uncached_input $0.0000, cache_write $0.0000" in out
