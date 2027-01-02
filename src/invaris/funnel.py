@@ -56,6 +56,8 @@ from invaris.verdict import (
     CHECK_PASS,
     INCONCLUSIVE,
     PASS,
+    AssertionDiff,
+    AssertionValues,
     CheckOutcome,
     Finding,
     aggregate_verdict,
@@ -96,6 +98,23 @@ class LanguageRun:
     stopped_at_gate: int = 0
 
 
+def _language_finding_record(finding: Finding, log_name: str) -> LanguageFindingRecord:
+    record = LanguageFindingRecord(
+        root_cause_hash=finding.root_cause_hash,
+        kind=finding.kind,
+        location=finding.location,
+        sample_tests=tuple(finding.sample_tests),
+        minimal_command=finding.minimal_cmd,
+        log_artifact=log_name,
+    )
+    match finding.assertion:
+        case AssertionValues(expected=expected, received=received):
+            return replace(record, expected=expected, received=received)
+        case AssertionDiff(diff=diff):
+            return replace(record, diff=diff)
+    return record
+
+
 @dataclass(frozen=True)
 class SuppressedRawOutput:
     raw_bytes_suppressed: int
@@ -120,17 +139,7 @@ def _persist_language_evidence(
             raw_bytes += written
             raw_tokens += outcome.raw_tokens_est
         if outcome.findings:
-            records = [
-                LanguageFindingRecord(
-                    root_cause_hash=finding.root_cause_hash,
-                    kind=finding.kind,
-                    location=finding.location,
-                    sample_tests=tuple(finding.sample_tests),
-                    minimal_command=finding.minimal_cmd,
-                    log_artifact=log_name,
-                )
-                for finding in outcome.findings
-            ]
+            records = [_language_finding_record(f, log_name) for f in outcome.findings]
             findings_path, _written = db.write_artifact(
                 run_id, f"{stem}{LANGUAGE_FINDINGS_SUFFIX}", serialize_language_findings(records)
             )

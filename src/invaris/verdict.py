@@ -67,6 +67,31 @@ def make_root_cause_hash(*parts: str) -> str:
     return h.hexdigest()[:16]
 
 
+@dataclass(frozen=True)
+class AssertionValues:
+    expected: str
+    received: str
+
+
+@dataclass(frozen=True)
+class AssertionDiff:
+    diff: str
+
+
+Assertion = AssertionValues | AssertionDiff
+
+
+def assertion_from_dict(data: object) -> Assertion | None:
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("diff"), str):
+        return AssertionDiff(data["diff"])
+    expected, received = data.get("expected"), data.get("received")
+    if isinstance(expected, str) and isinstance(received, str):
+        return AssertionValues(expected, received)
+    return None
+
+
 @dataclass
 class Finding:
     gate: int
@@ -83,6 +108,7 @@ class Finding:
     affected_tests: int | None = None
     sample_tests: list[str] = field(default_factory=list)
     minimal_cmd: str = ""
+    assertion: Assertion | None = None
 
     def __post_init__(self) -> None:
         if not self.file_path and self.location:
@@ -127,7 +153,7 @@ class Finding:
 
     @classmethod
     def from_cache_dict(cls, data: dict) -> Finding:
-        return cls(**data)
+        return cls(**{**data, "assertion": assertion_from_dict(data.get("assertion"))})
 
 
 @dataclass

@@ -8,6 +8,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
 from typing import Final
 from urllib.parse import unquote, urlparse
@@ -15,9 +16,21 @@ from urllib.parse import unquote, urlparse
 from invaris.languages.protocol import CoverageReport
 from invaris.languages.ts_lexer import executable_lines, line_starts, scan, utf16_converter
 from invaris.paths import to_repo_rel_posix
-from invaris.verdict import Finding
+from invaris.verdict import (
+    Assertion,
+    AssertionDiff,
+    AssertionValues,
+    Finding,
+    FindingKind,
+    make_root_cause_hash,
+)
 
 MAX_FAILURE_FINDINGS: Final = 25
+MAX_DETAIL_CHARS: Final = 4000
+MAX_SUMMARY_VALUE_CHARS: Final = 80
+_VALUE_LINE_RE: Final = re.compile(r"^(?P<side>Expected|Received)(?: [a-z ]+)?: ?(?P<value>.*)$")
+_DIFF_LEGEND_RE: Final = re.compile(r"^[-+] (?:Expected|Received)\s+[-+] \d+$")
+_STACK_LINE_RE: Final = re.compile(r"^\s+at \S")
 _IGNORED_SEGMENT: Final = "node_modules"
 _VITEST_TOTALS_RE: Final = re.compile(r"^\s*Tests\s+(?P<body>.+)$", re.MULTILINE)
 _JEST_TOTALS_RE: Final = re.compile(r"^\s*Tests:\s+(?P<body>.+)$", re.MULTILINE)
@@ -232,34 +245,88 @@ class TestResults:
         return [failure.finding for failure in self.failures]
 
 
-def _first_line(messages: object) -> str:
+def _message_text(messages: object) -> str:
     if isinstance(messages, list) and messages:
-        text = str(messages[0])
-    elif isinstance(messages, str):
-        text = messages
-    else:
-        return ""
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
+        return str(messages[0])
+    return messages if isinstance(messages, str) else ""
+
+
+def _split_first_line(message: str) -> tuple[str, list[str]]:
+    lines = message.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip():
+            return line.strip(), lines[index + 1 :]
+    return "", []
+
+
+def _read_assertion(message: str) -> Assertion | None:
+    body = takewhile(lambda line: not _STACK_LINE_RE.match(line), _split_first_line(message)[1])
+    lines = [line.rstrip() for line in body]
+    return _read_diff(lines) or _read_values(lines)
+
+
+def _read_diff(lines: list[str]) -> AssertionDiff | None:
+    legend = [line for line in lines if _DIFF_LEGEND_RE.match(line)]
+    if len(legend) != 2:
+        return None
+    diff = "\n".join(line for line in lines if line not in legend).strip("\n")
+    return AssertionDiff(_capped(diff)) if diff else None
+
+
+def _read_values(lines: list[str]) -> AssertionValues | None:
+    values: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        match = _VALUE_LINE_RE.match(line)
+        if match is None or match.group("side").lower() in values:
+            continue
+        rest = takewhile(lambda more: more and not _VALUE_LINE_RE.match(more), lines[index + 1 :])
+        values[match.group("side").lower()] = _capped("\n".join([match.group("value"), *rest]))
+    if values.keys() != {"expected", "received"}:
+        return None
+    return AssertionValues(values["expected"], values["received"])
+
+
+def _capped(text: str) -> str:
+    return text[:MAX_DETAIL_CHARS]
+
+
+def _short(text: str) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= MAX_SUMMARY_VALUE_CHARS:
+        return flat
+    return flat[: MAX_SUMMARY_VALUE_CHARS - 3] + "..."
+
+
+def _assertion_note(assertion: Assertion | None) -> str:
+    if isinstance(assertion, AssertionDiff):
+        changed = [line for line in assertion.diff.splitlines() if line.startswith(("-", "+"))]
+        return f"diff (- expected, + received): {_short(' '.join(changed))}"
+    if isinstance(assertion, AssertionValues):
+        return f"expected {_short(assertion.expected)}, received {_short(assertion.received)}"
     return ""
 
 
 def _test_failure(
-    rel: str, name: str, detail: str, kind: str, rule: str, rerunnable: TestId | None
+    rel: str, name: str, message: str, kind: str, rule: str, rerunnable: TestId | None
 ) -> TestFailure:
-    label = f"{name}: {detail}" if detail else name
+    detail = _split_first_line(message)[0]
+    assertion = _read_assertion(message) if kind != "suite" else None
+    identity = (f"{name}: {detail}" if detail else name)[:240]
+    note = _assertion_note(assertion)
+    summary = f"{identity}; {note}" if note else identity
     sample = rerunnable.filter_name if rerunnable is not None else name
+    finding_kind: FindingKind = "collection_error" if kind == "suite" else "test_failure"
     finding = Finding(
         gate=1,
-        kind="collection_error" if kind == "suite" else "test_failure",
+        kind=finding_kind,
         attribution="patch_introduced",
         location=rel,
         rule=rule,
-        summary=label[:240],
+        summary=summary[:240],
         file_path=rel,
+        root_cause_hash=make_root_cause_hash("1", finding_kind, rule, rel, identity),
         sample_tests=[f"{rel}::{sample}"] if kind != "suite" else [],
+        assertion=assertion,
     )
     return TestFailure(finding, rerunnable)
 
@@ -298,7 +365,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
                     _test_failure(
                         rel,
                         name,
-                        _first_line(assertion.get("failureMessages")),
+                        _message_text(assertion.get("failureMessages")),
                         "test",
                         "test_failure",
                         TestId(rel, name) if rel else None,
@@ -312,7 +379,7 @@ def parse_test_results_json(payload: str, repo_root: Path) -> TestResults:
                     _test_failure(
                         rel,
                         "test suite failed to run",
-                        _first_line(suite.get("message")),
+                        _message_text(suite.get("message")),
                         "suite",
                         "collection_error",
                         None,
@@ -369,10 +436,10 @@ def parse_junit_results_xml(payload: str, repo_root: Path) -> TestResults:
         if rel and rel not in failing_files:
             failing_files.append(rel)
         if len(failures) < MAX_FAILURE_FINDINGS:
-            detail = _first_line(problem.attrib.get("message") or problem.text or "")
+            message = problem.attrib.get("message") or problem.text or ""
             rerunnable = TestId(rel, " ".join((*describes, tc_name))) if rel else None
             failures.append(
-                _test_failure(rel or "tests", name, detail, "test", "test_failure", rerunnable)
+                _test_failure(rel or "tests", name, message, "test", "test_failure", rerunnable)
             )
     return TestResults(total, passed, failed, 0, failures, failing_files, failing_tests)
 

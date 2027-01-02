@@ -86,9 +86,12 @@ class LanguageFindingRecord:
     sample_tests: tuple[str, ...]
     minimal_command: str
     log_artifact: str
+    expected: str = ""
+    received: str = ""
+    diff: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "root_cause_hash": self.root_cause_hash,
             "kind": self.kind,
             "location": self.location,
@@ -96,6 +99,14 @@ class LanguageFindingRecord:
             "minimal_command": self.minimal_command,
             "log_artifact": self.log_artifact,
         }
+        for key, value in (
+            ("expected", self.expected),
+            ("received", self.received),
+            ("diff", self.diff),
+        ):
+            if value:
+                out[key] = value
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LanguageFindingRecord:
@@ -108,6 +119,9 @@ class LanguageFindingRecord:
             sample_tests=tests,
             minimal_command=str(data.get("minimal_command") or ""),
             log_artifact=str(data.get("log_artifact") or ""),
+            expected=str(data.get("expected") or ""),
+            received=str(data.get("received") or ""),
+            diff=str(data.get("diff") or ""),
         )
 
 
