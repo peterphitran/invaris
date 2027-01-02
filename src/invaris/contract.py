@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import importlib.util
 import os
 import re
 import shutil
@@ -648,7 +649,12 @@ def parse_contract(text: str, source_path: Path | None = None) -> Contract:
 
 
 def resolve_repo_python(repo_root: Path, contract: Contract) -> str:
-    """Choose the target repo's Python interpreter (configured > .venv > venv > sys.executable)."""
+    """Choose the target repo's Python interpreter.
+
+    Configured > `.venv` > `venv` > Invaris's own Python when it has pytest and coverage >
+    `python3` on PATH > Invaris's own Python. An isolated install of Invaris (uv tool, pipx)
+    has neither test tool, while the project's dependencies live in the PATH interpreter.
+    """
     if contract.tools.python:
         p = Path(contract.tools.python)
         if not p.is_absolute():
@@ -660,6 +666,9 @@ def resolve_repo_python(repo_root: Path, contract: Contract) -> str:
         candidate = repo_root / rel
         if candidate.is_file():
             return str(candidate)
+    has_test_tools = all(importlib.util.find_spec(m) is not None for m in ("pytest", "coverage"))
+    if not has_test_tools and (path_python := shutil.which("python3")):
+        return path_python
     return sys.executable
 
 

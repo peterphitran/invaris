@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **Gate 1 finds the project's Python when Invaris is installed on its own.**
+  - Without `[tools] python` or a `.venv`/`venv` in the repo, Gate 1 used the Python Invaris runs on. An isolated install (uv tool, pipx) has no pytest or coverage, so Gate 1 ended `INCONCLUSIVE` (`tool_missing`) even when the project's Python had pytest. In a SWE-bench Pro run this happened on every Python task.
+  - When Invaris's own Python lacks pytest or coverage, the `python3` on PATH is used instead. An explicit `[tools] python` and a repo venv still come first, and setups where Invaris's Python has both tools are unchanged.
+
 - **A failed TypeScript test can be read without rerunning it.**
   - In a Bun repo the only evidence was a summary such as `buildConversationContext > drops the oldest chat first ...: expect(received).toEqual(expected)`. `raw_log_slice` found only `verdict.json`, so the agent reran `bun test` itself.
   - Gate 1 now keeps the test runner's output as `typescript.gate1.log` in the run directory, and `invaris repro` names it, e.g. `invaris query raw_log_slice --run-id <run> --artifact typescript.gate1.log --pattern Received`. The typecheck and lint output is kept the same way (`typescript.typecheck.log`, `typescript.lint.log`). Like Python's gate logs, the files count toward `raw_output_tokens_est` and are removed with their run by `invaris gc`.
