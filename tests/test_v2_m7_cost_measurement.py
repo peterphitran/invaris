@@ -28,6 +28,7 @@ def _assistant(msg_id: str, *, out: int, cache_read: int = 0, tool: dict | None 
         content.append(tool)
     return {
         "type": "assistant",
+        "request_id": f"req_{msg_id}",
         "message": {
             "id": msg_id,
             "content": content,
@@ -99,6 +100,71 @@ def test_turns_and_cost_are_split_by_the_verdict_the_agent_was_answering(
 
     assert parsed["turns_by_cause"] == {"working": 1, "fail_gate1": 2, "after_pass": 1}
     assert parsed["usd_by_cause"] == {"working": 0.2, "fail_gate1": 0.4, "after_pass": 0.4}
+    assert parsed["cost_split_source"] == "estimated"
+
+
+def _verify_loop_events() -> list[dict]:
+    verify = "invaris verify --phase iterate --json"
+    return [
+        _assistant("m1", out=100, tool=_bash("t1", verify)),
+        _result("t1", _verdict("FAIL", {"gate0": "PASS", "gate1": "FAIL (x)"})),
+        _assistant("m2", out=100),
+        _assistant("m3", out=100),
+    ]
+
+
+def _write_requests(tmp_path: Path, requests: list[dict[str, Any]]) -> Path:
+    path = tmp_path / "otel_requests.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in requests), encoding="utf-8")
+    return path
+
+
+def test_telemetry_gives_each_cause_its_exact_request_costs(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    transcript = _write_transcript(tmp_path, _verify_loop_events())
+    requests = _write_requests(
+        tmp_path,
+        [
+            {"request_id": "req_title", "query_source": "generate_session_title", "cost_usd": 0.01},
+            {"request_id": "req_m1", "query_source": "sdk", "cost_usd": 0.5},
+            {"request_id": "req_m2", "query_source": "sdk", "cost_usd": 0.29},
+            {"request_id": "req_m3", "query_source": "sdk", "cost_usd": 0.2},
+        ],
+    )
+
+    parsed = bench.parse_transcript(transcript, requests)
+
+    assert parsed["usd_by_cause"] == {"working": 0.5, "fail_gate1": 0.49, "overhead": 0.01}
+    assert parsed["turns_by_cause"] == {"working": 1, "fail_gate1": 2}
+    assert parsed["cost_split_source"] == "telemetry"
+
+
+def test_telemetry_missing_a_turn_falls_back_to_the_estimate(
+    bench: ModuleType, tmp_path: Path
+) -> None:
+    transcript = _write_transcript(tmp_path, _verify_loop_events())
+    requests = _write_requests(
+        tmp_path,
+        [
+            {"request_id": "req_m1", "query_source": "sdk", "cost_usd": 0.5},
+            {"request_id": "req_m2", "query_source": "sdk", "cost_usd": 0.3},
+        ],
+    )
+
+    parsed = bench.parse_transcript(transcript, requests)
+
+    assert parsed["usd_by_cause"] == {"working": 0.3333, "fail_gate1": 0.6667}
+    assert parsed["cost_split_source"] == "estimated"
+
+
+def test_no_telemetry_file_falls_back_to_the_estimate(bench: ModuleType, tmp_path: Path) -> None:
+    transcript = _write_transcript(tmp_path, _verify_loop_events())
+
+    parsed = bench.parse_transcript(transcript, tmp_path / "missing.jsonl")
+
+    assert parsed["usd_by_cause"] == {"working": 0.3333, "fail_gate1": 0.6667}
+    assert parsed["cost_split_source"] == "estimated"
 
 
 def test_a_transcript_without_verify_calls_counts_every_turn_as_working(
