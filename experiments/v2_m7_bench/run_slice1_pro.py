@@ -84,15 +84,19 @@ if [ "$ARM" = "invaris" ]; then
     git status --short > "$OUT_DIR/pre_status.txt" 2>&1
 fi
 
-/opt/invaris-runtime/venv/bin/python /run_in/otel_receiver.py "$OUT_DIR/otel_requests.jsonl" \
-    2> "$OUT_DIR/otel_receiver.stderr.log" &
+OTEL_PORT=4318
+/opt/invaris-runtime/venv/bin/python /run_in/otel_receiver.py \
+    "$OUT_DIR/otel_requests.jsonl" "$OTEL_PORT" 2> "$OUT_DIR/otel_receiver.stderr.log" &
 OTEL_RECEIVER_PID=$!
-export CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-export OTEL_LOGS_EXPORT_INTERVAL=500
-sleep 1
+for _ in $(seq 100); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$OTEL_PORT") 2>/dev/null && break
+    sleep 0.1
+done
 
 PROMPT_TEXT=$(cat "$PROMPT_FILE")
+CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none \
+OTEL_EXPORTER_OTLP_PROTOCOL=http/json OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:$OTEL_PORT" \
+OTEL_LOGS_EXPORT_INTERVAL=500 \
 claude -p "$PROMPT_TEXT" \
     --model "$MODEL" \
     --output-format json \

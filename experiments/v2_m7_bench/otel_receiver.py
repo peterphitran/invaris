@@ -12,18 +12,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-KEPT_FIELDS = {
-    "event.sequence": "sequence",
-    "request_id": "request_id",
-    "query_source": "query_source",
-    "model": "model",
-    "cost_usd": "cost_usd",
-    "input_tokens": "input_tokens",
-    "output_tokens": "output_tokens",
-    "cache_read_tokens": "cache_read_tokens",
-    "cache_creation_5m_tokens": "cache_creation_5m_tokens",
-    "cache_creation_1h_tokens": "cache_creation_1h_tokens",
-}
+KEPT_FIELDS = (
+    "request_id",
+    "query_source",
+    "model",
+    "cost_usd",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_5m_tokens",
+    "cache_creation_1h_tokens",
+)
 
 
 def _value(value: dict[str, Any]) -> Any:
@@ -41,7 +40,8 @@ def api_requests(payload: dict[str, Any]) -> list[dict[str, Any]]:
             for record in scope.get("logRecords") or []:
                 attrs = {a["key"]: _value(a["value"]) for a in record.get("attributes") or []}
                 if attrs.get("event.name") == "api_request":
-                    requests.append({kept: attrs.get(key) for key, kept in KEPT_FIELDS.items()})
+                    request = {key: attrs.get(key) for key in KEPT_FIELDS}
+                    requests.append({"sequence": attrs.get("event.sequence"), **request})
     return requests
 
 
@@ -51,9 +51,10 @@ def make_server(out_path: Path, port: int) -> HTTPServer:
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             try:
                 requests = api_requests(json.loads(body))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                print(f"unreadable OTLP export: {type(exc).__name__}", file=sys.stderr)
                 requests = []
-            with Path(out_path).open("a", encoding="utf-8") as fh:
+            with out_path.open("a", encoding="utf-8") as fh:
                 fh.writelines(json.dumps(r) + "\n" for r in requests)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -67,4 +68,4 @@ def make_server(out_path: Path, port: int) -> HTTPServer:
 
 
 if __name__ == "__main__":
-    make_server(Path(sys.argv[1]), 4318).serve_forever()
+    make_server(Path(sys.argv[1]), int(sys.argv[2])).serve_forever()
