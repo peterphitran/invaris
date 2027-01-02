@@ -861,9 +861,34 @@ def _detect_test_globs(repo_root: Path) -> tuple[str, ...]:
     for rel in member_test_dirs(repo_root):
         if rel not in dirs:
             dirs.append(rel)
-    if not dirs:
-        return ("tests/**/*.py",)
-    return tuple(f"{d}/**/*.py" for d in dirs)
+    globs = [f"{d}/**/*.py" for d in dirs] if dirs else ["tests/**/*.py"]
+    globs.extend(f"**/{name}/**/*.py" for name in _nested_test_dir_names(repo_root, dirs))
+    return tuple(globs)
+
+
+_TEST_SCAN_SKIP = frozenset(
+    {"__pycache__", "node_modules", "venv", "build", "dist", "site-packages", "vendor"}
+)
+
+
+def _nested_test_dir_names(repo_root: Path, known_dirs: Sequence[str]) -> list[str]:
+    """Names of test folders inside packages that `known_dirs` does not already cover."""
+    found: list[str] = []
+    for dirpath, dirnames, _ in os.walk(repo_root):
+        here = Path(dirpath)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d not in _TEST_SCAN_SKIP
+            and (here / d).relative_to(repo_root).as_posix() not in known_dirs
+        ]
+        if here == repo_root:
+            continue
+        for name in TEST_DIR_NAMES:
+            if name in dirnames and name not in found:
+                found.append(name)
+    return found
 
 
 def _detect_protected_paths(repo_root: Path, languages: Sequence[LanguageId]) -> tuple[str, ...]:
