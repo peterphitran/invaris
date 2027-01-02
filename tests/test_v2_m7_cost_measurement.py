@@ -130,6 +130,44 @@ def test_split_messages_with_one_id_count_as_one_turn(bench: ModuleType, tmp_pat
     assert parsed["turns_by_cause"] == {"working": 2}
 
 
+def test_totals_come_from_each_model_the_run_used(bench: ModuleType, tmp_path: Path) -> None:
+    def model(cost: float, **tokens: int) -> dict[str, Any]:
+        return {
+            "inputTokens": tokens.get("inp", 0),
+            "outputTokens": tokens.get("out", 0),
+            "cacheReadInputTokens": tokens.get("read", 0),
+            "cacheCreationInputTokens": tokens.get("w5", 0) + tokens.get("w1h", 0),
+            "cacheCreationEphemeral5mInputTokens": tokens.get("w5", 0),
+            "cacheCreationEphemeral1hInputTokens": tokens.get("w1h", 0),
+            "costUSD": cost,
+        }
+
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "num_turns": 2,
+        "total_cost_usd": 0.5,
+        "usage": {"input_tokens": 1, "output_tokens": 2},
+        "modelUsage": {
+            "claude-haiku-5-5": model(0.1, inp=10, out=20, read=300, w1h=40),
+            "claude-opus-5-6": model(0.4, inp=5, out=6, read=7, w5=8),
+        },
+    }
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps([result]), encoding="utf-8")
+
+    parsed = bench.parse_transcript(path)
+
+    assert parsed["billed_usd"] == 0.5
+    assert parsed["usd_by_model"] == {"claude-haiku-5-5": 0.1, "claude-opus-5-6": 0.4}
+    assert parsed["uncached_input_tokens"] == 15
+    assert parsed["output_tokens"] == 26
+    assert parsed["cache_read_tokens"] == 307
+    assert parsed["cache_write_tokens"] == 48
+    assert parsed["cache_write_5m_tokens"] == 8
+    assert parsed["cache_write_1h_tokens"] == 40
+
+
 def test_cost_is_split_by_the_kind_of_token_it_paid_for(bench: ModuleType) -> None:
     record = {
         "billed_usd": 0.0390546,
