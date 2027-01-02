@@ -85,7 +85,10 @@ def _eval_bash(repo: Path, command: str, *, use_cwd: bool = False) -> tuple[bool
         ("ruff", "ruff", False),
         ("ruff format --check src/", "ruff format --check", False),
         ("ruff format src/", "ruff format", True),
-        ("python3 -m ruff format src/app.py", "ruff format", True),
+        ("ruff format", "ruff format", True),
+        ("ruff format .", "ruff format", True),
+        ("ruff format src/*.py", "ruff format", True),
+        ("ruff format --line-length 100", "ruff format", True),
         ("mypy src/", "mypy", False),
         ("uv run mypy src/invaris", "mypy", False),
         ("pyright src/", "pyright", False),
@@ -103,8 +106,8 @@ def _eval_bash(repo: Path, command: str, *, use_cwd: bool = False) -> tuple[bool
         ("echo hi\npytest -q\n", "pytest", False),
         (
             "sed -i '' 's/old/new/' src/app.py && ruff format src/app.py && pytest -q",
-            "ruff format",
-            True,
+            "pytest",
+            False,
         ),
     ],
 )
@@ -148,6 +151,7 @@ def test_python_raw_verify_commands_are_blocked(
         ("biome check src/", "biome check", False),
         ("biome lint src/", "biome lint", False),
         ("biome format --write src/", "biome format", True),
+        ("biome format --write", "biome format", True),
         ("npm test", "npm test", False),
         ("npm run test", "npm run test", False),
         ("npm run lint", "npm run lint", False),
@@ -203,6 +207,31 @@ def test_rust_raw_verify_commands_are_blocked(
     allowed, reason, _ = _eval_bash(repo, command)
     assert not allowed, f"expected block for {command!r}"
     assert f"`{expected_label}`" in reason
+
+
+@pytest.mark.parametrize(
+    ("contract", "command"),
+    [
+        (PY_CONTRACT, "ruff format lib/ansible/modules/mount_facts.py"),
+        (PY_CONTRACT, "python3 -m ruff format src/app.py"),
+        (PY_CONTRACT, "ruff format src/a.py src/b.pyi"),
+        (PY_CONTRACT, "uv run ruff format --line-length 100 src/app.py"),
+        (TS_CONTRACT, "biome format --write src/app.ts"),
+        (TS_CONTRACT, "npx biome format --write src/a.tsx src/b.json"),
+    ],
+)
+def test_formatting_named_source_files_is_allowed(
+    tmp_path: Path, contract: str, command: str
+) -> None:
+    repo = _make_repo(tmp_path, "repo", contract)
+    allowed, reason, _ = _eval_bash(repo, command)
+    assert allowed, f"expected {command!r} to be allowed, got: {reason}"
+
+
+def test_a_blocked_formatter_says_named_files_may_be_formatted(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, "py", PY_CONTRACT)
+    _, reason, _ = _eval_bash(repo, "ruff format .")
+    assert "run `ruff format` with the paths of the files you changed" in reason
 
 
 def test_language_scoping_only_blocks_active_languages(tmp_path: Path) -> None:
