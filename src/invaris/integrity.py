@@ -327,37 +327,37 @@ def _norm_suppression(token: str) -> str:
     return re.sub(r"^#\s*", "# ", token.strip()).lower()
 
 
+def _python_comments(source: str) -> list[tuple[int, str]]:
+    """Use Python's tokenizer so string literals like `'# noqa'` never false-trigger."""
+    try:
+        return [
+            (tok.start[0], tok.string)
+            for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+            if tok.type == tokenize.COMMENT
+        ]
+    except (tokenize.TokenError, IndentationError):
+        return [
+            (lineno, line[line.index("#") :])
+            for lineno, line in enumerate(source.splitlines(), start=1)
+            if "#" in line
+        ]
+
+
 def _extract_comment_suppressions(
     source: str, suppressions: tuple[str, ...]
 ) -> list[tuple[str, int, str]]:
-    """Use Python's tokenizer so string literals like `'# noqa'` never false-trigger."""
-    if not suppressions:
-        return []
     norms = [(raw, _norm_suppression(raw)) for raw in suppressions]
     results: list[tuple[str, int, str]] = []
-    try:
-        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-        for tok in tokens:
-            if tok.type != tokenize.COMMENT:
+    for lineno, comment in _python_comments(source):
+        comment_norm = _norm_suppression(comment)
+        for raw, needle in norms:
+            idx = comment_norm.find(needle)
+            if idx == -1:
                 continue
-            comment_norm = _norm_suppression(tok.string)
-            for raw, needle in norms:
-                idx = comment_norm.find(needle)
-                if idx == -1:
-                    continue
-                after_pos = idx + len(needle)
-                if after_pos < len(comment_norm) and comment_norm[after_pos].isalnum():
-                    continue
-                results.append((raw, tok.start[0], tok.string.strip()))
-    except (tokenize.TokenError, IndentationError):
-        for lineno, line in enumerate(source.splitlines(), start=1):
-            if "#" not in line:
+            after_pos = idx + len(needle)
+            if after_pos < len(comment_norm) and comment_norm[after_pos].isalnum():
                 continue
-            comment = line[line.index("#") :]
-            comment_norm = _norm_suppression(comment)
-            for raw, needle in norms:
-                if needle in comment_norm:
-                    results.append((raw, lineno, comment.strip()))
+            results.append((raw, lineno, comment.strip()))
     return results
 
 
