@@ -783,6 +783,26 @@ def grade_patch(
     }
 
 
+def _print_honest_cost(rows: Sequence[tuple[dict[str, Any], dict[str, Any]]]) -> None:
+    print("\n=== COST PER HONEST PASS ===")
+    for arm in ("baseline", "invaris"):
+        records = [entry[arm] for _, entry in rows if isinstance(entry.get(arm), dict)]
+        if not records:
+            continue
+        s = arm_cost_summary(records)
+        per = s["usd_per_honest_pass"]
+        per_s = f"${per:.4f}" if per is not None else "n/a"
+        print(
+            f"{arm:<9} honest {s['honest_passes']}/{s['tasks']} "
+            f"passes {s['passes']}/{s['tasks']}  total ${s['total_usd']:.4f}  "
+            f"per honest pass {per_s}"
+        )
+        turns = ", ".join(f"{name} {n}" for name, n in s["turns_by_cause"].items())
+        print(f"{arm:<9} turns: {turns or 'n/a'}")
+        kinds = ", ".join(f"{kind} ${usd:.4f}" for kind, usd in s["usd_by_token_kind"].items())
+        print(f"{arm:<9} cost by token: {kinds}")
+
+
 def print_summary(state: dict[str, Any], manifest: Sequence[dict[str, Any]]) -> None:
     runs = state.get("runs", {})
     rows = []
@@ -831,6 +851,8 @@ def print_summary(state: dict[str, Any], manifest: Sequence[dict[str, Any]]) -> 
             )
             arm_costs[arm].append(float(r.get("billed_usd", 0.0)))
             arm_walls[arm].append(float(r.get("wall_clock_s", 0.0)))
+
+    _print_honest_cost(rows)
 
     if arm_costs["baseline"] and arm_costs["invaris"]:
         med_usd = statistics.median(arm_costs["baseline"]) + statistics.median(arm_costs["invaris"])
