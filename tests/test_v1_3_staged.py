@@ -47,9 +47,7 @@ def _make_staged_repo(
         "evidence.db\nevidence.db-*\nruns/\n",
         encoding="utf-8",
     )
-    typecheck_line = (
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]\n' if with_mypy else ""
-    )
+    typecheck_line = 'typecheck = ["mypy", "--no-error-summary", "src"]\n' if with_mypy else ""
     high_tier = '["src/pkg/**"]' if high_risk else "[]"
     (repo / ".invaris" / "contract.toml").write_text(
         '[project]\nname = "staged-demo"\necosystem = "python"\npython_version = "3.11"\n\n'

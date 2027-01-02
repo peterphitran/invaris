@@ -58,7 +58,7 @@ def _make_high_risk_repo(tmp_path: Path, name: str = "twophase") -> Path:
     ctext = ctext.replace("high = []", 'high = ["src/pkg/**"]')
     ctext = ctext.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "src"]',
     )
     cpath.write_text(ctext, encoding="utf-8")
     _git(repo, "add", ".invaris")

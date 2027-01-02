@@ -19,6 +19,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **`invaris init` no longer passes `--output=json` to mypy.**
+  - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
+  - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
+
 - **Gate 1 finds the project's Python when Invaris is installed on its own.**
   - Without `[tools] python` or a `.venv`/`venv` in the repo, Gate 1 used the Python Invaris runs on. An isolated install (uv tool, pipx) has no pytest or coverage, so Gate 1 ended `INCONCLUSIVE` (`tool_missing`) even when the project's Python had pytest. In a SWE-bench Pro run this happened on every Python task.
   - When Invaris's own Python lacks pytest or coverage, the `python3` on PATH is used instead. An explicit `[tools] python` and a repo venv still come first, and setups where Invaris's Python has both tools are unchanged.

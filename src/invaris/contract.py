@@ -792,7 +792,7 @@ def _has_namespace_package_dirs(repo_root: Path) -> bool:
 
 
 def _mypy_cmd(target: str, source_roots: Sequence[str], repo_root: Path | None) -> tuple[str, ...]:
-    flags = ["--output=json", "--no-error-summary"]
+    flags = ["--no-error-summary"]
     if repo_root is not None and source_roots == ["."] and _has_namespace_package_dirs(repo_root):
         flags.append("--explicit-package-bases")
     return ("mypy", *flags, target)

@@ -318,7 +318,7 @@ def make_rig(
     text = text.replace("high = []", 'high = ["web/**"]')
     text = text.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "src"]',
     )
     text = text.replace('new_test_base_probe = "advisory"', f'new_test_base_probe = "{probe_mode}"')
     cpath.write_text(text + extra_contract, encoding="utf-8")

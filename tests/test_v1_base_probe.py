@@ -93,7 +93,7 @@ def _make_probe_repo(
         )
     ctext = ctext.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "src"]',
     )
     ctext = ctext.replace("mutate_medium = true", "mutate_medium = false")
     cpath.write_text(ctext, encoding="utf-8")
@@ -437,7 +437,7 @@ def test_flat_layout_test_globs_never_overlay_production_and_preserve_dotdirs(
     ctext = ctext.replace('new_test_base_probe = "advisory"', 'new_test_base_probe = "strict"')
     ctext = ctext.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--output=json", "--no-error-summary", "."]',
+        'typecheck = ["mypy", "--no-error-summary", "."]',
     )
     cpath.write_text(ctext, encoding="utf-8")
     _git(repo, "add", ".invaris")
@@ -1017,7 +1017,7 @@ def test_first_commit_onboarding_allows_tach_and_blocks_base_ref_tamper_bypass(
     cpath.write_text(
         cpath.read_text(encoding="utf-8").replace(
             'typecheck = ["pyright", "--outputjson"]',
-            'typecheck = ["mypy", "--output=json", "--no-error-summary", "src"]',
+            'typecheck = ["mypy", "--no-error-summary", "src"]',
         ),
         encoding="utf-8",
     )
