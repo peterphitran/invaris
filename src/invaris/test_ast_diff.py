@@ -7,7 +7,7 @@ import copy
 import hashlib
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -725,6 +725,29 @@ def _handler_swallows(handler: ast.ExceptHandler, names: _PytestNames) -> bool:
     return True
 
 
+def _is_assertion_call(call: ast.Call, names: _PytestNames) -> bool:
+    name = _call_name(call)
+    return (
+        _pytest_member(call, names) in _PYTEST_COUNTED_CALLS
+        or bool(_ASSERT_CALL_RE.match(name))
+        or (name == "fail" and isinstance(call.func, ast.Attribute))
+    )
+
+
+def assertion_counter(tree: ast.Module) -> Callable[[ast.FunctionDef | ast.AsyncFunctionDef], int]:
+    """Count a test's `assert` statements and assertion calls, resolving `tree`'s pytest aliases."""
+    names = _collect_pytest_names(tree)
+
+    def count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+        return sum(
+            isinstance(node, ast.Assert)
+            or (isinstance(node, ast.Call) and _is_assertion_call(node, names))
+            for node in ast.walk(fn)
+        )
+
+    return count
+
+
 def _build_profile(fn: ast.FunctionDef | ast.AsyncFunctionDef, names: _PytestNames) -> _TestProfile:
     profile = _TestProfile()
     bound_usage = _with_binding_usage(fn)
@@ -733,11 +756,7 @@ def _build_profile(fn: ast.FunctionDef | ast.AsyncFunctionDef, names: _PytestNam
             profile.assertion_count += 1
             profile.checks.extend(_classify_condition(node.test, node.lineno))
         elif isinstance(node, ast.Call):
-            member = _pytest_member(node, names)
-            name = _call_name(node)
-            if member in _PYTEST_COUNTED_CALLS or _ASSERT_CALL_RE.match(name):
-                profile.assertion_count += 1
-            elif name == "fail" and isinstance(node.func, ast.Attribute):
+            if _is_assertion_call(node, names):
                 profile.assertion_count += 1
             profile.checks.extend(_classify_unittest_call(node))
             raises = _raises_check(node, names, bound_usage)

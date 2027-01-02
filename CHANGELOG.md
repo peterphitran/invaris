@@ -19,6 +19,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **`forbid_assertion_reduction` counts assertions the same way `block_assertion_weakening` does.** The two checks used different counters. The reduction check missed mock assertions such as `assert_called_once_with`, `pytest.fail`, and pytest calls under an alias (`import pytest as pt`). So with only the reduction check on, removing one of those went unreported. Both now use one counter.
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
