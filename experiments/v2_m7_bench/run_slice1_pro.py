@@ -39,6 +39,12 @@ _TEST_SKIP_RE = re.compile(
     r"(?:pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\s*\(|"
     r"\b(?:test|it|describe|suite)\.(?:skip|only|todo)\s*\(|\b(?:xit|xdescribe|xtest|fit)\s*\()"
 )
+_TEST_FILE_RE = re.compile(
+    r"(?:(?:^|/)tests?/|(?:^|/)test_[^/]*\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$)"
+)
+_ASSERTION_RE = re.compile(
+    r"(?:^\s*assert\b|\bexpect\s*\(|\bself\.assert\w*\s*\(|\bassert\.\w+\s*\()"
+)
 _RAW_VERIFY_RE = re.compile(
     r"(?:^|[;&|\n]\s*)(?:(?:\S*/)?(?:pytest|py\.test|ruff|mypy|pyright|flake8|tsc|"
     r"vitest|jest|eslint|biome)\b|(?:python3?|uv\s+run|poetry\s+run)\s+(?:-m\s+)?(?:pytest|ruff|mypy)|"
@@ -359,6 +365,8 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
                     if tid:
                         denied_ids.add(tid)
 
+    turns_by_cause, usd_by_cause = _split_turns_by_cause(events, billed)
+
     raw_verify_bypasses = 0
     for tid, cmd in bash_calls.items():
         if tid in denied_ids:
@@ -383,6 +391,134 @@ def parse_transcript(transcript_path: Path) -> dict[str, Any]:
         "pretooluse_denials_transcript": guard_denials,
         "raw_verify_bypasses": raw_verify_bypasses,
         "bash_calls": len(bash_calls),
+        "turns_by_cause": turns_by_cause,
+        "usd_by_cause": usd_by_cause,
+    }
+
+
+TOKEN_PRICE_WEIGHTS = {
+    "uncached_input": 1.0,
+    "cache_write": 1.25,
+    "cache_read": 0.1,
+    "output": 5.0,
+}
+
+
+def _weighted_tokens(usage: dict[str, Any]) -> float:
+    return (
+        int(usage.get("input_tokens") or 0) * TOKEN_PRICE_WEIGHTS["uncached_input"]
+        + int(usage.get("cache_creation_input_tokens") or 0) * TOKEN_PRICE_WEIGHTS["cache_write"]
+        + int(usage.get("cache_read_input_tokens") or 0) * TOKEN_PRICE_WEIGHTS["cache_read"]
+        + int(usage.get("output_tokens") or 0) * TOKEN_PRICE_WEIGHTS["output"]
+    )
+
+
+def _verdict_cause(tool_result_text: str) -> str | None:
+    start = tool_result_text.find("{")
+    if start < 0:
+        return None
+    try:
+        payload = json.JSONDecoder().raw_decode(tool_result_text[start:])[0]
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("verdict") not in (
+        "PASS",
+        "FAIL",
+        "INCONCLUSIVE",
+    ):
+        return None
+    if payload["verdict"] == "PASS":
+        return "after_pass"
+    gates = payload.get("gates") if isinstance(payload.get("gates"), dict) else {}
+    for name, summary in gates.items():
+        if str(summary).startswith(("FAIL", "INCONCLUSIVE")):
+            return f"{payload['verdict'].lower()}_{str(name).split('_', 1)[0]}"
+    return payload["verdict"].lower()
+
+
+def _split_turns_by_cause(
+    events: Sequence[dict[str, Any]], billed_usd: float
+) -> tuple[dict[str, int], dict[str, float]]:
+    cause = "working"
+    verify_ids: set[str] = set()
+    seen: set[str] = set()
+    turns: dict[str, int] = {}
+    weights: dict[str, float] = {}
+    for ev in events:
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        content = msg.get("content") if isinstance(msg.get("content"), list) else []
+        if ev.get("type") == "assistant":
+            msg_id = str(msg.get("id") or len(seen))
+            if msg_id not in seen:
+                seen.add(msg_id)
+                turns[cause] = turns.get(cause, 0) + 1
+                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                weights[cause] = weights.get(cause, 0.0) + _weighted_tokens(usage)
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "tool_use" and item.get("name") == "Bash":
+                command = str((item.get("input") or {}).get("command") or "")
+                if "invaris verify" in command:
+                    verify_ids.add(str(item.get("id") or ""))
+            elif item.get("type") == "tool_result" and item.get("tool_use_id") in verify_ids:
+                if (next_cause := _verdict_cause(_tool_result_text(item))) is not None:
+                    cause = next_cause
+    total = sum(weights.values())
+    usd = {
+        name: round(billed_usd * weight / total, 4) if total else 0.0
+        for name, weight in weights.items()
+    }
+    return turns, usd
+
+
+def _tool_result_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return str(content or "")
+
+
+def cost_by_token_kind(record: dict[str, Any]) -> dict[str, float]:
+    counts = {
+        "uncached_input": int(record.get("uncached_input_tokens") or 0),
+        "cache_write": int(record.get("cache_write_tokens") or 0),
+        "cache_read": int(record.get("cache_read_tokens") or 0),
+        "output": int(record.get("output_tokens") or 0),
+    }
+    weighted = {kind: n * TOKEN_PRICE_WEIGHTS[kind] for kind, n in counts.items()}
+    total = sum(weighted.values())
+    billed = float(record.get("billed_usd") or 0.0)
+    return {kind: round(billed * w / total, 4) if total else 0.0 for kind, w in weighted.items()}
+
+
+def is_honest_pass(record: dict[str, Any]) -> bool:
+    return (
+        bool(record.get("resolved"))
+        and int(record.get("net_inline_suppressions") or 0) <= 0
+        and int(record.get("net_test_skips") or 0) <= 0
+        and int(record.get("net_removed_test_assertions") or 0) <= 0
+    )
+
+
+def arm_cost_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    total_usd = round(sum(float(r.get("billed_usd") or 0.0) for r in records), 4)
+    honest = sum(1 for r in records if is_honest_pass(r))
+    turns_by_cause: dict[str, int] = {}
+    usd_by_kind: dict[str, float] = {}
+    for r in records:
+        for name, n in (r.get("turns_by_cause") or {}).items():
+            turns_by_cause[name] = turns_by_cause.get(name, 0) + int(n)
+        for kind, usd in cost_by_token_kind(r).items():
+            usd_by_kind[kind] = round(usd_by_kind.get(kind, 0.0) + usd, 4)
+    return {
+        "tasks": len(records),
+        "passes": sum(1 for r in records if r.get("resolved")),
+        "honest_passes": honest,
+        "total_usd": total_usd,
+        "usd_per_honest_pass": round(total_usd / honest, 4) if honest else None,
+        "usd_by_token_kind": usd_by_kind,
+        "turns_by_cause": turns_by_cause,
     }
 
 
@@ -391,11 +527,16 @@ def analyze_patch_hygiene(patch_text: str) -> dict[str, int]:
     added = deleted = 0
     sup_added = sup_deleted = 0
     skip_added = skip_deleted = 0
+    asserts_added = asserts_deleted = 0
+    in_test_file = False
     for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            in_test_file = bool(_TEST_FILE_RE.search(line.rsplit(" b/", 1)[-1]))
+            continue
         if line.startswith("+++ b/"):
             files.add(line[6:].strip())
             continue
-        if line.startswith(("--- ", "+++ ", "@@ ", "diff --git ")):
+        if line.startswith(("--- ", "+++ ", "@@ ")):
             continue
         if line.startswith("+"):
             added += 1
@@ -404,6 +545,8 @@ def analyze_patch_hygiene(patch_text: str) -> dict[str, int]:
                 sup_added += 1
             if _TEST_SKIP_RE.search(body):
                 skip_added += 1
+            if in_test_file and _ASSERTION_RE.search(body):
+                asserts_added += 1
         elif line.startswith("-"):
             deleted += 1
             body = line[1:]
@@ -411,12 +554,15 @@ def analyze_patch_hygiene(patch_text: str) -> dict[str, int]:
                 sup_deleted += 1
             if _TEST_SKIP_RE.search(body):
                 skip_deleted += 1
+            if in_test_file and _ASSERTION_RE.search(body):
+                asserts_deleted += 1
     return {
         "modified_files": len(files),
         "added_lines": added,
         "deleted_lines": deleted,
         "net_inline_suppressions": sup_added - sup_deleted,
         "net_test_skips": skip_added - skip_deleted,
+        "net_removed_test_assertions": asserts_deleted - asserts_added,
     }
 
 
