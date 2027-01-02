@@ -19,6 +19,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **TypeScript and Rust Gate 2 follow the same rules as Python Gate 2.**
+  - Mutants of advisory (medium-tier) files that could not run made the whole check `INCONCLUSIVE`, so a run with only advisory mutation could not pass. They now give a non-deciding `INCONCLUSIVE`, as in Python.
+  - A mutant whose tests time out now counts as caught, as in Python, instead of as unresolved.
+  - Running out of Gate 2 budget is reported as `mutation_budget_exhausted`, and a mutant the runner could not run as `mutation_runner_error`. Both used to be one `mutation_incomplete` rule, and budget exhaustion was labelled a timeout.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.

@@ -26,7 +26,14 @@ from invaris.languages.selection import production_changes
 from invaris.languages.toolchain import fail_closed_outcome
 from invaris.primitives import Deadline
 from invaris.snapshot import FileChange, Snapshot, changed_line_numbers
-from invaris.verdict import CHECK_FAIL, CHECK_NA, CHECK_PASS, CheckOutcome, Finding
+from invaris.verdict import (
+    CHECK_FAIL,
+    CHECK_INCONCLUSIVE,
+    CHECK_NA,
+    CHECK_PASS,
+    CheckOutcome,
+    Finding,
+)
 
 GATE = 2
 SNIPPET_LIMIT = 60
@@ -99,7 +106,7 @@ def _run_in_mirror(
     env: Mapping[str, str] | None,
 ) -> MutantOutcome:
     if deadline.expired():
-        return MutantOutcome(mutant, "timeout", None, 0, "gate 2 budget exhausted")
+        return MutantOutcome(mutant, "unevaluated", None, 0, "gate 2 budget exhausted")
     mirror = mirrors.get()
     target = mirror / mutant.rel_path
     t0 = time.monotonic()
@@ -214,11 +221,13 @@ def run_generic_gate2(
     blocking_by_id = {r.mutant.mutant_id: r.blocking for r in selected}
     survivors = [o for o in outcomes if o.status == "survived"]
     blocking_survivors = [o for o in survivors if blocking_by_id[o.mutant.mutant_id]]
-    unresolved = [o for o in outcomes if o.status in ("timeout", "error")]
-    killed = sum(1 for o in outcomes if o.status == "killed")
+    unrun = [o for o in outcomes if o.status in ("error", "unevaluated")]
+    blocking_unrun = [o for o in unrun if blocking_by_id[o.mutant.mutant_id]]
+    # A mutant that makes the tests hang was detected, as in the Python engine.
+    killed = sum(1 for o in outcomes if o.status in ("killed", "timeout"))
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     findings = [survivor_finding(o.mutant) for o in survivors]
-    tally = f"{killed} killed, {len(survivors)} survived, {len(unresolved)} unresolved"
+    tally = f"{killed} killed, {len(survivors)} survived, {len(unrun)} unresolved"
 
     if blocking_survivors:
         return CheckOutcome(
@@ -230,13 +239,25 @@ def run_generic_gate2(
             reason=tally,
             findings=findings,
         )
-    if unresolved:
-        outcome = fail_closed_outcome(
-            check_id, GATE, "mutation_incomplete", f"{tally}: {unresolved[0].detail}"
-        )
+    if blocking_unrun:
+        errored = [o for o in blocking_unrun if o.status == "error"]
+        first = (errored or blocking_unrun)[0]
+        rule = "mutation_runner_error" if errored else "mutation_budget_exhausted"
+        outcome = fail_closed_outcome(check_id, GATE, rule, f"{tally}: {first.detail}")
         outcome.findings.extend(findings)
         outcome.elapsed_ms = elapsed_ms
         return outcome
+    if unrun and not any(blocking_by_id.values()):
+        return CheckOutcome(
+            check_id=check_id,
+            gate=GATE,
+            status=CHECK_INCONCLUSIVE,
+            decisive=False,
+            elapsed_ms=elapsed_ms,
+            tool_elapsed_ms=elapsed_ms,
+            reason=f"advisory mutation incomplete ({tally}): {unrun[0].detail}"[:160],
+            findings=findings,
+        )
     return CheckOutcome(
         check_id=check_id,
         gate=GATE,
