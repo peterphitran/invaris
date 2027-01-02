@@ -716,7 +716,7 @@ def test_gate0_missing_cargo_fails_closed(tmp_path: Path, no_cargo) -> None:
     assert check.status == CHECK_INCONCLUSIVE
     assert clippy.status == CHECK_INCONCLUSIVE
     assert check.findings[0].rule == "tool_missing"
-    probe = RUST_ADAPTER.probe_toolchain(repo, _contract())
+    probe = RUST_ADAPTER.probe_toolchain(_snapshot(repo), _contract())
     assert probe.ok is False
     assert probe.missing_reason is not None
 

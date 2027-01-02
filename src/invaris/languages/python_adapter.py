@@ -253,11 +253,11 @@ class PythonLanguageAdapter:
 
     def probe_toolchain(
         self,
-        repo_root: Path,
+        snapshot: Snapshot,
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        return PythonLanguageRunner().probe_toolchain(repo_root, contract, env)
+        return PythonLanguageRunner().probe_toolchain(snapshot.repo_root, contract, env)
 
 
 PYTHON_ADAPTER = PythonLanguageAdapter()

@@ -794,12 +794,13 @@ class TypeScriptLanguageAdapter:
 
     def probe_toolchain(
         self,
-        repo_root: Path,
+        snapshot: Snapshot,
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
+        repo_root = snapshot.repo_root
         command, _configured = typecheck_command(contract)
-        argv = resolve_argv(command, [repo_root], env)
+        argv = resolve_argv(command, _prepare_roots(snapshot), env)
         runner_probe = TypeScriptLanguageRunner().probe_toolchain(repo_root, contract, env)
         if argv is not None:
             return ToolchainProbe(

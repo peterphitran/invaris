@@ -1333,12 +1333,12 @@ def test_adapter_probe_is_ok_when_any_component_resolves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = make_rig(tmp_path)
-    assert TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with()).ok
+    assert TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with()).ok
     (rig.repo / "node_modules" / ".bin" / "tsc").unlink()
-    assert TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with()).ok
+    assert TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with()).ok
     (rig.repo / "node_modules" / ".bin" / "vitest").unlink()
     hermetic_path(tmp_path, monkeypatch)
-    probe = TYPESCRIPT_ADAPTER.probe_toolchain(rig.repo, contract_with())
+    probe = TYPESCRIPT_ADAPTER.probe_toolchain(snapshot_for(rig.repo), contract_with())
     assert not probe.ok and "`tsc`" in (probe.missing_reason or "")
     assert "`vitest`" in (probe.missing_reason or "")
 
@@ -1499,6 +1499,19 @@ def test_verify_patch_gate1_missing_runner_is_inconclusive(
     assert verdict["verdict"] == INCONCLUSIVE, verdict
     assert verdict["gates"]["typescript:gate1_behavior_coverage"].startswith(INCONCLUSIVE)
     assert any(f["rule"] == "toolchain_missing" for f in verdict["findings"])
+
+
+def test_verify_patch_staged_finds_tools_installed_only_in_node_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rig(tmp_path)
+    rig.write_patch()
+    _git(rig.repo, "add", MATH_PATH, MATH_TEST_PATH)
+    (rig.repo / "web" / "seed.ts").write_text("export const seed = 2;\n", encoding="utf-8")
+    hermetic_path(tmp_path, monkeypatch)
+    verdict = run_funnel(rig, 1, staged=True)
+    assert verdict["verdict"] == PASS, verdict
+    assert verdict["gates"]["typescript:gate1_behavior_coverage"].startswith(PASS)
 
 
 def test_verify_patch_gate1_inconclusive_when_runner_crashes_or_reports_no_coverage(

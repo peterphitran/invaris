@@ -597,11 +597,11 @@ class RustLanguageAdapter:
 
     def probe_toolchain(
         self,
-        repo_root: Path,
+        snapshot: Snapshot,
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        return probe_executable("cargo", repo_root, env)
+        return probe_executable("cargo", snapshot.repo_root, env)
 
 
 RUST_ADAPTER = RustLanguageAdapter()
