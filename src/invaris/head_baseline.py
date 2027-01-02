@@ -134,6 +134,33 @@ def _sanitized_base_env(repo_root: Path, env: Mapping[str, str] | None) -> dict[
     return base
 
 
+def _submodule_commits(checkout: Path, *paths: str) -> dict[str, str]:
+    """Map each submodule path in `checkout`'s index to the commit it records."""
+    listing = _git_cmd(checkout, "ls-files", "--stage", "-z", "--", *paths)
+    if listing.returncode != 0:
+        return {}
+    commits: dict[str, str] = {}
+    for entry in listing.stdout.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        mode, _, rest = meta.partition(" ")
+        if mode == "160000" and rel:
+            commits[rel] = rest.split(" ", 1)[0]
+    return commits
+
+
+def _live_submodule_commit(repo_root: Path, rel: str) -> str | None:
+    """The commit the live checkout has at submodule `rel`.
+
+    A checked-out submodule reports its own HEAD. Files copied in without `.git`
+    are taken to be the commit the project's index records for that path.
+    """
+    live = repo_root / rel
+    if (live / ".git").exists():
+        head = _git_cmd(live, "rev-parse", "HEAD")
+        return head.stdout.strip() if head.returncode == 0 else None
+    return _submodule_commits(repo_root, rel).get(rel)
+
+
 class _HeadWorktree:
     """Lazy detached `git worktree` manager with startup isolation and guarded cleanup."""
 
@@ -180,7 +207,28 @@ class _HeadWorktree:
         if add_res.returncode != 0:
             return f"git worktree add failed: {add_res.stderr.strip()}"
         self.created = True
+        self._reuse_checked_out_submodules()
         return ""
+
+    def _reuse_checked_out_submodules(self) -> None:
+        """Link each empty submodule dir to the live checkout's copy at the same commit.
+
+        `git worktree add` leaves submodules empty, and cloning them may need the network.
+        """
+        if self.wt_dir is None:
+            return
+        for rel, base_commit in _submodule_commits(self.wt_dir).items():
+            live = self.repo_root / rel
+            target = self.wt_dir / rel
+            if (
+                _live_submodule_commit(self.repo_root, rel) == base_commit
+                and live.is_dir()
+                and any(live.iterdir())
+                and target.is_dir()
+                and not any(target.iterdir())
+            ):
+                target.rmdir()
+                target.symlink_to(live.resolve(), target_is_directory=True)
 
     def close(self) -> None:
         if self.add_attempted and self.wt_dir is not None:
