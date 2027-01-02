@@ -29,7 +29,6 @@ def normalize_posix_path(raw: str, *, strip_leading_slash: bool = False) -> str:
 
 
 def literal_glob_prefix(pattern: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Split a glob into its leading wildcard-free components and the rest."""
     segs = [s for s in normalize_posix_path(pattern).split("/") if s]
     prefix: list[str] = []
     for seg in segs:

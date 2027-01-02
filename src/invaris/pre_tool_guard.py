@@ -171,8 +171,6 @@ _UNKNOWN_DIR = _ShellDir(None)
 
 
 class _ProtectedHit(NamedTuple):
-    """A protected path a command would change, and the operand that removes it, if any."""
-
     path: str
     removed: str | None = None
 
@@ -994,13 +992,6 @@ def _protected_path_inside(
     bases: Sequence[Path],
     git_pathspec: bool,
 ) -> _ProtectedHit | None:
-    """Return the first protected path whose fixed part lies inside `raw`, read from any base.
-
-    A glob's fixed part is its components up to the first wildcard. A glob with none has the
-    checkout root as its fixed part, so removing a root or an ancestor of it always counts. A
-    wildcard in `raw` matches one component, as the shell expands it; in a git pathspec it
-    also matches dotfiles and, as the whole pathspec, across `/`.
-    """
     if not raw or raw in ("-", "/dev/null"):
         return None
     resolved_roots = [root.resolve() for root in roots]
@@ -1042,7 +1033,6 @@ def _operand_abs_path(raw: str, base: Path) -> Path:
 
 
 def _mv_sources(args: Sequence[str]) -> list[str]:
-    """Return the operands mv moves away: all but the last, or all of them after `-t DIR`."""
     operands: list[str] = []
     target_given = False
     i = 0
@@ -1064,7 +1054,6 @@ def _mv_sources(args: Sequence[str]) -> list[str]:
 
 
 def _find_deleted_roots(args: Sequence[str]) -> list[str]:
-    """Return the start paths of a find that deletes what it finds, with -delete or -exec rm."""
     deletes = any(
         tok == "-delete"
         or (tok in ("-exec", "-execdir", "-ok", "-okdir") and _bin_name(nxt) in _REMOVERS)
@@ -1127,8 +1116,6 @@ def _segment_mutator_hit(
     here: _ShellDir,
 ) -> _ProtectedHit | None:
     cwd = here.resolve_from
-    # Before any `cd` a relative operand is read from the repo root, the long-standing default,
-    # and also from the shell's real directory, so `rm -rf ..` in a subdirectory counts.
     bases = [
         base
         for base in dict.fromkeys((cwd or (roots[0] if roots else None), here.cd_from))
@@ -1145,7 +1132,6 @@ def _segment_mutator_hit(
                 if roots
                 else None
             )
-            # For a glob operand, name the protected path it covers, not the glob text.
             if _GLOB_CHARS.isdisjoint(tok):
                 return _overwritten(tok) or inside
             return inside or _overwritten(tok)
@@ -1265,7 +1251,6 @@ def _bash_targets_protected(
 ) -> _ProtectedHit | None:
     if not command.strip() or not protected_globs or _depth >= _MAX_RECURSION_DEPTH:
         return None
-    # The tokenizer splits `$(pwd)` apart; spelled as `$PWD`, it reads as the current directory.
     command = _PWD_SUBSTITUTION_RE.sub("$PWD", command)
     command, substitutions, scripts = _without_heredoc_bodies(command)
     for sub in substitutions:
