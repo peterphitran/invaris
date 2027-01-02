@@ -180,6 +180,9 @@ class _ProtectedHit(NamedTuple):
         return f"removing `{self.removed}`, which covers protected path `{self.path}`"
 
 
+_CoverMatcher = Callable[[str, Sequence[str], Sequence[Path], Sequence[Path]], _ProtectedHit | None]
+
+
 class _DirChange(NamedTuple):
     changes_dir: bool
     new_dir: Path | None
@@ -985,18 +988,36 @@ def _match_protected_token(
     return None
 
 
-def _protected_path_inside(
+def _shell_glob_covers(
     raw: str,
     protected_globs: Sequence[str],
     roots: Sequence[Path],
     bases: Sequence[Path],
-    git_pathspec: bool,
+) -> _ProtectedHit | None:
+    if not raw or raw in ("-", "/dev/null"):
+        return None
+    resolved_roots = [root.resolve() for root in roots]
+    for base in bases:
+        target = _operand_abs_path(raw, base)
+        for root in resolved_roots:
+            for glob in protected_globs:
+                fixed = root.joinpath(*literal_glob_prefix(glob)[0])
+                if _parts_cover(target, fixed, _shell_part_matches):
+                    return _ProtectedHit(glob, removed=raw)
+    return None
+
+
+def _git_pathspec_covers(
+    raw: str,
+    protected_globs: Sequence[str],
+    roots: Sequence[Path],
+    bases: Sequence[Path],
 ) -> _ProtectedHit | None:
     if not raw or raw in ("-", "/dev/null"):
         return None
     resolved_roots = [root.resolve() for root in roots]
     operand = raw
-    if git_pathspec and raw.startswith(":/"):
+    if raw.startswith(":/"):
         operand, bases = raw[2:] or ".", resolved_roots[:1]
     for base in bases:
         target = _operand_abs_path(operand, base)
@@ -1004,25 +1025,31 @@ def _protected_path_inside(
             spec = os.path.relpath(target, root)
             for glob in protected_globs:
                 fixed = literal_glob_prefix(glob)[0]
-                fixed_parts = root.joinpath(*fixed).parts
-                if len(target.parts) <= len(fixed_parts) and all(
-                    _glob_part_matches(name, pattern, git_pathspec)
-                    for name, pattern in zip(fixed_parts, target.parts, strict=False)
-                ):
-                    return _ProtectedHit(glob, removed=raw)
-                if git_pathspec and any(
+                if _parts_cover(target, root.joinpath(*fixed), _pathspec_part_matches) or any(
                     fnmatchcase("/".join(fixed[:depth]), spec) for depth in range(1, len(fixed) + 1)
                 ):
                     return _ProtectedHit(glob, removed=raw)
     return None
 
 
-def _glob_part_matches(name: str, pattern: str, git_pathspec: bool) -> bool:
-    if name == pattern or _GLOB_CHARS.isdisjoint(pattern):
-        return name == pattern
-    # The shell's wildcards skip a leading dot unless the pattern starts with one.
-    skips_dotfile = not git_pathspec and name.startswith(".") and not pattern.startswith(".")
-    return not skips_dotfile and fnmatchcase(name, pattern)
+def _parts_cover(target: Path, fixed: Path, part_matches: Callable[[str, str], bool]) -> bool:
+    return len(target.parts) <= len(fixed.parts) and all(
+        part_matches(name, pattern)
+        for name, pattern in zip(fixed.parts, target.parts, strict=False)
+    )
+
+
+def _pathspec_part_matches(name: str, pattern: str) -> bool:
+    return name == pattern or (not _GLOB_CHARS.isdisjoint(pattern) and fnmatchcase(name, pattern))
+
+
+def _shell_part_matches(name: str, pattern: str) -> bool:
+    hidden_from_wildcard = name.startswith(".") and not pattern.startswith(".")
+    return name == pattern or (
+        not _GLOB_CHARS.isdisjoint(pattern)
+        and not hidden_from_wildcard
+        and fnmatchcase(name, pattern)
+    )
 
 
 def _operand_abs_path(raw: str, base: Path) -> Path:
@@ -1125,20 +1152,16 @@ def _segment_mutator_hit(
     def _overwritten(tok: str) -> _ProtectedHit | None:
         return _match_protected_token(tok, protected_globs, roots, cwd)
 
-    def _removed_by(git_pathspec: bool) -> Callable[[str], _ProtectedHit | None]:
+    def _removed_by(covers: _CoverMatcher) -> Callable[[str], _ProtectedHit | None]:
         def removed(tok: str) -> _ProtectedHit | None:
-            inside = (
-                _protected_path_inside(tok, protected_globs, roots, bases, git_pathspec)
-                if roots
-                else None
-            )
+            inside = covers(tok, protected_globs, roots, bases) if roots else None
             if _GLOB_CHARS.isdisjoint(tok):
                 return _overwritten(tok) or inside
             return inside or _overwritten(tok)
 
         return removed
 
-    _removed, _git_removed = _removed_by(git_pathspec=False), _removed_by(git_pathspec=True)
+    _removed, _git_removed = _removed_by(_shell_glob_covers), _removed_by(_git_pathspec_covers)
 
     def _first(
         tokens: Sequence[str],
