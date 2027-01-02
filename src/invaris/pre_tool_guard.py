@@ -166,6 +166,10 @@ class _ShellDir(NamedTuple):
     def resolve_from(self) -> Path | None:
         return self.cd_from if self.entered_by_cd else None
 
+    def operand_read_dirs(self, repo_root: Path | None) -> list[Path]:
+        candidates = (self.resolve_from or repo_root, self.cd_from)
+        return [base for base in dict.fromkeys(candidates) if base is not None]
+
 
 _UNKNOWN_DIR = _ShellDir(None)
 
@@ -1143,11 +1147,7 @@ def _segment_mutator_hit(
     here: _ShellDir,
 ) -> _ProtectedHit | None:
     cwd = here.resolve_from
-    bases = [
-        base
-        for base in dict.fromkeys((cwd or (roots[0] if roots else None), here.cd_from))
-        if base is not None
-    ]
+    bases = here.operand_read_dirs(roots[0] if roots else None)
 
     def _overwritten(tok: str) -> _ProtectedHit | None:
         return _match_protected_token(tok, protected_globs, roots, cwd)
