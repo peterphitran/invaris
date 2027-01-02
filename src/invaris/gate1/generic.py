@@ -183,7 +183,9 @@ def execute_generic_gate1(
             [fail_closed_outcome(check_id, GATE, "no_tests", "no tests were discovered")]
         )
     result = runner.run_tests_with_coverage(snapshot, contract, targets, env=env)
-    run = _judge_test_run(adapter, snapshot, contract, env, check_id, probe.version, t0, result)
+    run = _judge_test_run(
+        adapter, snapshot, contract, env, check_id, runner_probe.version, t0, result
+    )
     return _with_runner_output(run, check_id, result.raw_output)
 
 
