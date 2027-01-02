@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from invaris.layout import toml_table
 from invaris.paths import is_under_any_dir, normalize_posix_path
 
 PYTEST_CONFIG_FILES = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
@@ -48,8 +49,8 @@ def _configured_source_roots(repo_root: Path) -> set[tuple[str, ...]]:
             parts = parts[:-1]
         roots.add(parts)
 
-    pytest_ini = (tool.get("pytest") or {}).get("ini_options")
-    if isinstance(pytest_ini, dict):
+    pytest_ini = toml_table(tool, "pytest", "ini_options")
+    if pytest_ini:
         pypath = pytest_ini.get("pythonpath")
         if isinstance(pypath, str):
             for tok in pypath.split():
@@ -82,9 +83,7 @@ def _configured_source_roots(repo_root: Path) -> set[tuple[str, ...]]:
             for val in pkg_dir.values():
                 _add_path(val)
 
-    hatch_pkgs = (
-        ((tool.get("hatch") or {}).get("build") or {}).get("targets", {}).get("wheel", {})
-    ).get("packages")
+    hatch_pkgs = toml_table(tool, "hatch", "build", "targets", "wheel").get("packages")
     if isinstance(hatch_pkgs, list):
         for pkg in hatch_pkgs:
             _add_path(pkg, use_parent=True)

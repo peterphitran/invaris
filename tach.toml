@@ -95,7 +95,7 @@ depends_on = [
 
 [[modules]]
 path = "invaris.import_graph"
-depends_on = ["invaris.paths"]
+depends_on = ["invaris.layout", "invaris.paths"]
 
 [[modules]]
 path = "invaris.pytest_targets"
