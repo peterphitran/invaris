@@ -71,8 +71,13 @@ depends_on = ["invaris.languages.ids"]
 # ---------------------------------------------------------------------------
 
 [[modules]]
+path = "invaris.contract_location"
+depends_on = []
+
+[[modules]]
 path = "invaris.contract"
 depends_on = [
+    "invaris.contract_location",
     "invaris.languages.ids",
     "invaris.languages.ts_package",
     "invaris.layout",
@@ -81,7 +86,12 @@ depends_on = [
 
 [[modules]]
 path = "invaris.pre_tool_guard"
-depends_on = ["invaris.contract", "invaris.languages.ids", "invaris.paths"]
+depends_on = [
+    "invaris.contract",
+    "invaris.contract_location",
+    "invaris.languages.ids",
+    "invaris.paths",
+]
 
 [[modules]]
 path = "invaris.import_graph"
@@ -703,6 +713,7 @@ depends_on = [
     "invaris.adapters.pytest_cov",
     "invaris.base_probe",
     "invaris.contract",
+    "invaris.contract_location",
     "invaris.env_file",
     "invaris.evidence.schema",
     "invaris.evidence.store",
