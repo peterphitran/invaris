@@ -208,6 +208,7 @@ class FakeRunner:
 class FakeBackend:
     survivors: frozenset[int] = frozenset()
     crashes: frozenset[int] = frozenset()
+    hangs: frozenset[int] = frozenset()
     seen_roots: list[Path] = field(default_factory=list)
     mirror_matched: list[bool] = field(default_factory=list)
 
@@ -253,6 +254,8 @@ class FakeBackend:
             raise RuntimeError("backend crashed")
         if mutant.line in self.survivors:
             return MutantOutcome(mutant, "survived", None, 1)
+        if mutant.line in self.hangs:
+            return MutantOutcome(mutant, "timeout", None, 1, "test run timed out")
         return MutantOutcome(mutant, "killed", test_targets[0] if test_targets else None, 1)
 
 
@@ -777,6 +780,35 @@ def test_gate2_not_applicable_without_eligible_changes_and_medium_opt_in(tmp_pat
 
     strict = replace(opted, gate2=replace(opted.gate2, strict_medium_mutation=True))
     assert run_generic_gate2(survivors, snap, strict, cov, "r").status == CHECK_FAIL
+
+
+def test_gate2_counts_a_mutant_whose_tests_time_out_as_caught(tmp_path: Path) -> None:
+    # Same as the Python engine: a mutant that makes the tests hang was detected.
+    repo, snap = _gate2_repo(tmp_path)
+    hangs = FakeAdapter(mutation_backend=FakeBackend(hangs=frozenset({2})))
+    outcome = run_generic_gate2(hangs, snap, _contract(), _coverage({1, 2}), "r")
+    assert (outcome.status, outcome.findings) == (CHECK_PASS, [])
+
+
+def test_gate2_budget_exhaustion_is_reported_as_budget_not_timeout(tmp_path: Path) -> None:
+    repo, snap = _gate2_repo(tmp_path)
+    expired = _contract(budgets=replace(_contract().budgets, gate2_timeout_s=0.000001))
+    outcome = run_generic_gate2(FakeAdapter(), snap, expired, _coverage({1, 2}), "r")
+    assert outcome.status == CHECK_INCONCLUSIVE and outcome.decisive
+    assert [f.rule for f in outcome.findings] == ["mutation_budget_exhausted"]
+
+
+def test_gate2_advisory_only_mutants_left_unrun_do_not_decide_the_verdict(
+    tmp_path: Path,
+) -> None:
+    # Medium-tier files with mutate_medium on are advisory, as in the Python engine.
+    repo, snap = _gate2_repo(tmp_path)
+    medium = _contract(risk_tiers=replace(_contract().risk_tiers, high=(), medium=("web/**",)))
+    advisory = replace(medium, gate2=replace(medium.gate2, mutate_medium=True))
+    crashes = FakeAdapter(mutation_backend=FakeBackend(crashes=frozenset({1})))
+    outcome = run_generic_gate2(crashes, snap, advisory, _coverage({1, 2}), "r")
+    assert outcome.status == CHECK_INCONCLUSIVE
+    assert outcome.decisive is False
 
 
 PARITY_SOURCE = (

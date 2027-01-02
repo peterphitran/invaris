@@ -1850,7 +1850,7 @@ def test_gate2_inconclusive_when_mutants_cannot_run(
     assert coverage is not None
     outcome = run_generic_gate2(TYPESCRIPT_ADAPTER, snapshot, contract_with(), coverage, "run_g2")
     assert outcome.status == CHECK_INCONCLUSIVE
-    assert outcome.findings[0].rule == "mutation_incomplete"
+    assert outcome.findings[0].rule == "mutation_runner_error"
 
 
 def test_run_mutant_applies_mutation_in_mirror_and_restores_file(tmp_path: Path) -> None:
