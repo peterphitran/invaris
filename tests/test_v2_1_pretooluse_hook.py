@@ -296,6 +296,21 @@ def test_auto_languages_uses_repo_markers_without_subprocesses(tmp_path: Path) -
     assert _eval_bash(repo, "pytest -q")[0] is True
 
 
+def test_auto_languages_guards_a_language_whose_marker_sits_in_a_subfolder(
+    tmp_path: Path,
+) -> None:
+    # `invaris verify` checks the TypeScript in web/ here, so raw vitest must be blocked too.
+    auto_contract = '[project]\nname = "auto-demo"\nlanguages = ["auto"]\n'
+    repo = _make_repo(tmp_path, "py-with-web", auto_contract)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "web").mkdir()
+    (repo / "web" / "package.json").write_text('{"name": "web"}\n', encoding="utf-8")
+
+    assert _eval_bash(repo, "vitest run")[0] is False
+    assert _eval_bash(repo, "pytest -q")[0] is False
+    assert _eval_bash(repo, "cargo test")[0] is True
+
+
 @pytest.mark.parametrize(
     "command",
     [

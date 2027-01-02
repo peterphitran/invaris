@@ -19,6 +19,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
+- **The guard finds a project's languages the same way `verify` does.** With `languages = ["auto"]`, the guard looked for marker files only in the repo root, while `verify` also looks one folder down. A Python repo with its TypeScript in `web/` was verified as both, but raw `vitest` and `tsc` runs were not blocked. The guard now uses the shared detection, and its own marker list is gone.
+
 - **`invaris init` no longer passes `--output=json` to mypy.**
   - Older mypy versions have no `--output` flag and exit with "unrecognized arguments", so Gate 0 ended `INCONCLUSIVE` and Gate 1 never ran. In a SWE-bench Pro run this left the agent with no test feedback on a Python task.
   - The generated command now uses mypy's text output, which every version prints and Invaris already parses. Contracts written by an earlier `init` keep the flag: remove it by hand if your mypy rejects it.
