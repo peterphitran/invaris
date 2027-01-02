@@ -49,8 +49,8 @@ def _write_basic_contract(
     if typecheck_cmd is not None:
         for old in (
             'typecheck = ["pyright", "--outputjson"]',
-            'typecheck = ["mypy", "--no-error-summary", "src"]',
-            'typecheck = ["mypy", "--no-error-summary", "."]',
+            'typecheck = ["mypy", "--no-error-summary", "--no-pretty", "src"]',
+            'typecheck = ["mypy", "--no-error-summary", "--no-pretty", "."]',
         ):
             text = text.replace(old, f"typecheck = {json.dumps(typecheck_cmd)}")
     if high_globs is not None:
@@ -112,7 +112,7 @@ def test_finding1_head_collection_error_never_masks_candidate_call_failure(
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
         probe_mode="strict",
     )
     _git(repo, "add", ".invaris")
@@ -179,7 +179,7 @@ def test_finding1_matching_pre_existing_collect_error_still_attributed_pre_exist
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -232,7 +232,7 @@ def test_finding2_non_python_only_patch_invalidates_cache_and_runs_tests(
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -376,7 +376,7 @@ def test_finding3_end_to_end_importorskip_cannot_mask_regression(tmp_path: Path)
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -421,7 +421,7 @@ def test_finding4_gate0_catches_deleted_module_and_pyi_stub_importers(tmp_path: 
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -489,7 +489,7 @@ def test_finding4_import_graph_supports_lib_and_monorepo_layouts(tmp_path: Path)
     _git(repo, "commit", "-m", "initial")
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "lib"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "lib"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -538,7 +538,7 @@ def test_finding5_gate2_budget_exhaustion_is_inconclusive_never_fake_timeout_pas
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "src"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "src"],
         high_globs=["src/auth/**"],
         gate2_timeout_s=2.0,
         max_workers=1,
@@ -615,7 +615,7 @@ def test_finding6_exitfirst_flags_never_cache_unexecuted_tests_as_pass(tmp_path:
     _write_basic_contract(
         repo,
         test_cmd=["pytest", "-q", "-x"],
-        typecheck_cmd=["mypy", "--no-error-summary", "pkg"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "pkg"],
     )
     _git(repo, "add", ".invaris")
     _git(repo, "commit", "-m", "contract")
@@ -679,7 +679,7 @@ def test_medium_mutator_mirror_blocks_external_symlink_escape(tmp_path: Path) ->
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "src"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "src"],
         high_globs=["src/auth/**"],
     )
     _git(repo, "add", ".invaris")
@@ -763,7 +763,7 @@ def test_medium_advisory_gate2_errors_record_gap_not_inconclusive(
 
     _write_basic_contract(
         repo,
-        typecheck_cmd=["mypy", "--no-error-summary", "src"],
+        typecheck_cmd=["mypy", "--no-error-summary", "--no-pretty", "src"],
         mutate_medium=True,
         strict_medium_mutation=False,
     )

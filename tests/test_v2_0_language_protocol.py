@@ -969,7 +969,7 @@ def _polyglot_repo(tmp_path: Path, languages: str = '["python", "typescript"]') 
     text = text.replace("high = []", 'high = ["web/**"]')
     text = text.replace(
         'typecheck = ["pyright", "--outputjson"]',
-        'typecheck = ["mypy", "--no-error-summary", "src"]',
+        'typecheck = ["mypy", "--no-error-summary", "--no-pretty", "src"]',
     )
     cpath.write_text(text, encoding="utf-8")
     _git(repo, "add", ".invaris")
