@@ -89,6 +89,10 @@ def _eval_bash(repo: Path, command: str, *, use_cwd: bool = False) -> tuple[bool
         ("ruff format .", "ruff format", True),
         ("ruff format src/*.py", "ruff format", True),
         ("ruff format --line-length 100", "ruff format", True),
+        ("git ls-files '*.py' | xargs ruff format x.py", "ruff format", True),
+        ('X=". a"; ruff format $X.py', "ruff format", True),
+        ('ruff format "$@".py', "ruff format", True),
+        ("ruff format `cat list`.py", "ruff format", True),
         ("mypy src/", "mypy", False),
         ("uv run mypy src/invaris", "mypy", False),
         ("pyright src/", "pyright", False),
@@ -152,6 +156,11 @@ def test_python_raw_verify_commands_are_blocked(
         ("biome lint src/", "biome lint", False),
         ("biome format --write src/", "biome format", True),
         ("biome format --write", "biome format", True),
+        ("biome format --write --changed --since=HEAD~1000 a.ts", "biome format", True),
+        ("biome format --write --staged a.ts", "biome format", True),
+        ("biome format a.ts", "biome format", True),
+        ("git ls-files | xargs biome format --write a.ts", "biome format", True),
+        ("biome format --write $X.ts", "biome format", True),
         ("npm test", "npm test", False),
         ("npm run test", "npm run test", False),
         ("npm run lint", "npm run lint", False),
@@ -216,6 +225,7 @@ def test_rust_raw_verify_commands_are_blocked(
         (PY_CONTRACT, "python3 -m ruff format src/app.py"),
         (PY_CONTRACT, "ruff format src/a.py src/b.pyi"),
         (PY_CONTRACT, "uv run ruff format --line-length 100 src/app.py"),
+        (PY_CONTRACT, "ruff format --output-format full --line-length=100 src/app.py"),
         (TS_CONTRACT, "biome format --write src/app.ts"),
         (TS_CONTRACT, "npx biome format --write src/a.tsx src/b.json"),
     ],
@@ -226,6 +236,14 @@ def test_formatting_named_source_files_is_allowed(
     repo = _make_repo(tmp_path, "repo", contract)
     allowed, reason, _ = _eval_bash(repo, command)
     assert allowed, f"expected {command!r} to be allowed, got: {reason}"
+
+
+def test_formatting_a_named_protected_file_is_blocked(tmp_path: Path) -> None:
+    contract = PY_CONTRACT.replace('"pyproject.toml"]', '"pyproject.toml", "tests/**"]')
+    repo = _make_repo(tmp_path, "py", contract)
+    allowed, reason, _ = _eval_bash(repo, "ruff format tests/test_a.py")
+    assert not allowed
+    assert "tests/test_a.py" in reason
 
 
 def test_a_blocked_formatter_says_named_files_may_be_formatted(tmp_path: Path) -> None:
