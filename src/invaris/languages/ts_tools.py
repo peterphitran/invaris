@@ -18,6 +18,13 @@ LintKind = Literal["biome", "eslint"]
 
 RUNNER_KINDS: Final[tuple[RunnerKind, ...]] = ("vitest", "jest")
 BUN_LOCKFILES: Final = ("bun.lock", "bun.lockb")
+INSTALL_COMMANDS: Final = (
+    ("bun.lock", "bun install"),
+    ("bun.lockb", "bun install"),
+    ("pnpm-lock.yaml", "pnpm install"),
+    ("yarn.lock", "yarn install"),
+    ("package-lock.json", "npm install"),
+)
 _BUN_X_TOOLS: Final = frozenset({"tsc", "biome", "eslint"})
 LANGUAGE_KEY: Final = "typescript"
 DEFAULT_TYPECHECK: Final = ("tsc", "--noEmit", "--pretty", "false")
@@ -179,6 +186,21 @@ def _declared_dependencies(package: Mapping[str, object]) -> set[str]:
         if isinstance(deps, dict):
             names.update(str(k) for k in deps)
     return names
+
+
+def dependencies_not_installed(repo_root: Path) -> bool:
+    declared = _declared_dependencies(read_package_json(repo_root))
+    return bool(declared) and not (repo_root / NODE_MODULES).is_dir()
+
+
+def install_command(repo_root: Path) -> str:
+    for lockfile, command in INSTALL_COMMANDS:
+        if (repo_root / lockfile).is_file():
+            return command
+    by_manager = {command.split()[0]: command for _lockfile, command in INSTALL_COMMANDS}
+    declared = read_package_json(repo_root).get("packageManager")
+    manager = declared.partition("@")[0].lower() if isinstance(declared, str) else ""
+    return by_manager.get(manager, by_manager["npm"])
 
 
 def detect_test_command(

@@ -47,10 +47,14 @@ from invaris.languages.ts_mutator import generate_ts_mutants
 from invaris.languages.ts_tools import (
     TS_SOURCE_SUFFIXES,
     TSCONFIG,
+    LintCommand,
     RunnerKind,
+    TestCommand,
     build_test_argv,
+    dependencies_not_installed,
     detect_lint_command,
     detect_test_command,
+    install_command,
     link_node_modules,
     resolve_argv,
     run_environment,
@@ -171,6 +175,51 @@ def _missing_tool_reason(name: str) -> str:
     return f"`{name}` was not found in node_modules/.bin or on PATH"
 
 
+def _unresolved_reason(repo_root: Path, names: Sequence[str], reasons: Sequence[str]) -> str:
+    if names and dependencies_not_installed(repo_root):
+        listed = ", ".join(f"`{name}`" for name in names)
+        return (
+            "package.json dependencies are not installed "
+            f"(no node_modules; {listed} not found); run `{install_command(repo_root)}`"
+        )
+    return "; ".join(reasons)
+
+
+def _unresolved_probe(
+    repo_root: Path, missing: list[str], runner: ToolchainProbe, test: TestCommand
+) -> ToolchainProbe:
+    names = list(missing)
+    reasons = [_missing_tool_reason(name) for name in names]
+    if not runner.ok and test.kind is not None:
+        names.append(runner.tool)
+        reasons.append(_missing_tool_reason(runner.tool))
+    elif not runner.ok:
+        reasons.append(runner.missing_reason or "no test runner available")
+    return ToolchainProbe(
+        ok=False,
+        tool=", ".join(names) or runner.tool,
+        missing_reason=_unresolved_reason(repo_root, names, reasons),
+    )
+
+
+@dataclass(frozen=True)
+class GateCommands:
+    typecheck: tuple[str, ...] | None
+    lint: LintCommand | None
+    test: TestCommand
+
+
+def plan_gate_commands(
+    repo_root: Path, contract: Contract, env: Mapping[str, str] | None
+) -> GateCommands:
+    command, configured = typecheck_command(contract)
+    return GateCommands(
+        typecheck=command if configured or (repo_root / TSCONFIG).is_file() else None,
+        lint=detect_lint_command(repo_root, contract),
+        test=detect_test_command([repo_root], contract, env=env),
+    )
+
+
 def _merge_reports(reports: Sequence[CoverageReport]) -> CoverageReport:
     covered: dict[str, set[int]] = {}
     executable: dict[str, set[int]] = {}
@@ -278,22 +327,23 @@ class TypeScriptStaticRunner:
         if not owned:
             return []
         roots = _prepare_roots(snapshot)
+        plan = plan_gate_commands(snapshot.repo_root, contract, env)
         return [
-            self._typecheck(snapshot, contract, owned, roots, env),
-            self._lint(snapshot, contract, owned, roots, env),
+            self._typecheck(snapshot, plan.typecheck, contract, owned, roots, env),
+            self._lint(snapshot, plan.lint, contract, owned, roots, env),
         ]
 
     def _typecheck(
         self,
         snapshot: Snapshot,
+        command: tuple[str, ...] | None,
         contract: Contract,
         owned: Sequence[FileChange],
         roots: Sequence[Path],
         env: Mapping[str, str] | None,
     ) -> CheckOutcome:
         check_id = namespaced_check_id(LANGUAGE, "typecheck")
-        command, configured = typecheck_command(contract)
-        if not configured and not (snapshot.repo_root / TSCONFIG).is_file():
+        if command is None:
             if any(c.path.endswith(TS_SOURCE_SUFFIXES) for c in owned):
                 return fail_closed_outcome(
                     check_id,
@@ -358,13 +408,13 @@ class TypeScriptStaticRunner:
     def _lint(
         self,
         snapshot: Snapshot,
+        lint: LintCommand | None,
         contract: Contract,
         owned: Sequence[FileChange],
         roots: Sequence[Path],
         env: Mapping[str, str] | None,
     ) -> CheckOutcome:
         check_id = namespaced_check_id(LANGUAGE, "lint")
-        lint = detect_lint_command(snapshot.repo_root, contract)
         if lint is None:
             return CheckOutcome(
                 check_id=check_id, gate=0, status=CHECK_NA, reason="no biome or eslint config"
@@ -481,13 +531,37 @@ def resolve_runner(
     contract: Contract,
     env: Mapping[str, str] | None,
 ) -> ResolvedRunner | str:
-    command = detect_test_command([repo_root], contract, env=env)
+    command = plan_gate_commands(repo_root, contract, env).test
     if command.kind is None:
         return "no supported test runner (vitest, jest, or bun) is configured"
     argv = resolve_argv(command.argv, roots, env)
     if argv is None:
         return _missing_tool_reason(command.argv[0])
     return ResolvedRunner(command.kind, argv, command.argv[0])
+
+
+def _probe_runner(
+    command: TestCommand,
+    repo_root: Path,
+    roots: Sequence[Path],
+    env: Mapping[str, str] | None,
+) -> ToolchainProbe:
+    if command.kind is None:
+        name = command.argv[0] if command.argv else "vitest"
+        reason = (
+            f"unsupported test runner `{name}`; configure vitest, jest, or bun"
+            if command.argv
+            else "no vitest or jest (or bun) test runner detected"
+        )
+        return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
+    name = command.argv[0]
+    argv = resolve_argv(command.argv, roots, env)
+    if argv is None:
+        reason = _unresolved_reason(repo_root, [name], [_missing_tool_reason(name)])
+        return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
+    return ToolchainProbe(
+        ok=True, tool=name, version=get_tool_version(argv[:1], repo_root, env=env)
+    )
 
 
 def _results_filename(kind: RunnerKind) -> str:
@@ -502,22 +576,8 @@ class TypeScriptLanguageRunner:
         contract: Contract,
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
-        command = detect_test_command([repo_root], contract, env=env)
-        if command.kind is None:
-            name = command.argv[0] if command.argv else "vitest"
-            reason = (
-                f"unsupported test runner `{name}`; configure vitest, jest, or bun"
-                if command.argv
-                else "no vitest or jest (or bun) test runner detected"
-            )
-            return ToolchainProbe(ok=False, tool=name, missing_reason=reason)
-        argv = resolve_argv(command.argv, [repo_root], env)
-        if argv is None:
-            return ToolchainProbe(
-                ok=False, tool=command.argv[0], missing_reason=_missing_tool_reason(command.argv[0])
-            )
-        version = get_tool_version(argv[:1], repo_root, env=env)
-        return ToolchainProbe(ok=True, tool=command.argv[0], version=version)
+        command = plan_gate_commands(repo_root, contract, env).test
+        return _probe_runner(command, repo_root, [repo_root], env)
 
     def discover_tests(self, snapshot: Snapshot, contract: Contract) -> list[str]:
         selected: set[str] = set()
@@ -799,23 +859,23 @@ class TypeScriptLanguageAdapter:
         env: Mapping[str, str] | None = None,
     ) -> ToolchainProbe:
         repo_root = snapshot.repo_root
-        command, _configured = typecheck_command(contract)
-        argv = resolve_argv(command, _prepare_roots(snapshot), env)
-        runner_probe = TypeScriptLanguageRunner().probe_toolchain(repo_root, contract, env)
-        if argv is not None:
-            return ToolchainProbe(
-                ok=True, tool=command[0], version=get_tool_version(argv[:1], repo_root, env=env)
-            )
-        if runner_probe.ok:
-            return runner_probe
-        return ToolchainProbe(
-            ok=False,
-            tool=command[0],
-            missing_reason=(
-                f"{_missing_tool_reason(command[0])}; "
-                f"{runner_probe.missing_reason or 'no test runner available'}"
-            ),
-        )
+        roots = _prepare_roots(snapshot)
+        plan = plan_gate_commands(repo_root, contract, env)
+        lint = plan.lint.argv if plan.lint is not None else None
+        static = [(cmd[0], resolve_argv(cmd, roots, env)) for cmd in (plan.typecheck, lint) if cmd]
+        usable = [(name, argv) for name, argv in static if argv is not None]
+        missing = [name for name, argv in static if argv is None]
+        runner = _probe_runner(plan.test, repo_root, roots, env)
+        gate0_tool_uninstalled = bool(missing) and dependencies_not_installed(repo_root)
+        if gate0_tool_uninstalled:
+            return _unresolved_probe(repo_root, missing, runner, plan.test)
+        if usable:
+            name, argv = usable[0]
+            version = get_tool_version(argv[:1], repo_root, env=env)
+            return ToolchainProbe(ok=True, tool=name, version=version)
+        if runner.ok:
+            return runner
+        return _unresolved_probe(repo_root, missing, runner, plan.test)
 
 
 TYPESCRIPT_ADAPTER = TypeScriptLanguageAdapter()
